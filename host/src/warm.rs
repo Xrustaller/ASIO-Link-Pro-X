@@ -9,6 +9,7 @@ use windows::{
     core::HSTRING,
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Foundation::PROPERTYKEY,
         Media::Audio::*,
         System::Com::{StructuredStorage::*, *},
     },
@@ -17,10 +18,27 @@ use windows::{
 pub struct Endpoint {
     pub name: String,
     id: String,
+    slot: Option<usize>,
 }
-unsafe fn device_name(device: &IMMDevice) -> windows::core::Result<String> {
-    let store = device.OpenPropertyStore(STGM_READ)?;
-    let mut v = store.GetValue(&PKEY_Device_FriendlyName)?;
+const KS_PATH: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x233164c8_1b2c_4c7d_bc68_b671687a2567),
+    pid: 1,
+};
+const ADAPTER: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
+    pid: 6,
+};
+/// Zero-based ASIOVADPRO slot. Disabled endpoints leave holes in the numbering.
+pub fn wave_index(path: &str) -> Option<usize> {
+    let leaf = path.rsplit('\\').next()?.to_ascii_lowercase();
+    let n = leaf.strip_prefix("wave")?.parse::<usize>().ok()?;
+    (1..=16).contains(&n).then(|| n - 1)
+}
+unsafe fn property(
+    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
+    key: &PROPERTYKEY,
+) -> windows::core::Result<String> {
+    let mut v = store.GetValue(key)?;
     let p = PropVariantToStringAlloc(&v);
     let _ = PropVariantClear(&mut v);
     let p = p?;
@@ -39,14 +57,25 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
     let mut choices = Vec::new();
     for i in 0..devices.GetCount()? {
         let d = devices.Item(i)?;
-        let Ok(name) = device_name(&d) else { continue };
-        if !name.to_ascii_lowercase().contains("asiovadpro") {
+        let Ok(store) = d.OpenPropertyStore(STGM_READ) else {
+            continue;
+        };
+        if !property(&store, &ADAPTER).is_ok_and(|s| s.eq_ignore_ascii_case("ASIOVADPRO Driver")) {
             continue;
         }
+        let slot = property(&store, &KS_PATH)
+            .ok()
+            .and_then(|path| wave_index(&path));
+        let name =
+            property(&store, &PKEY_Device_FriendlyName).unwrap_or_else(|_| "ASIOVADPRO".into());
         let p = d.GetId()?;
         let id = p.to_string();
         CoTaskMemFree(Some(p.0.cast()));
-        choices.push(Endpoint { name, id: id? });
+        choices.push(Endpoint {
+            name,
+            id: id?,
+            slot,
+        });
     }
     Ok(choices)
 }
@@ -131,7 +160,7 @@ unsafe fn pump(
 ) -> windows::core::Result<()> {
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let d = en.GetDevice(&HSTRING::from(&endpoint.id))?;
-    if device_name(&d)? != endpoint.name {
+    if property(&d.OpenPropertyStore(STGM_READ)?, &PKEY_Device_FriendlyName)? != endpoint.name {
         return Err(windows::core::Error::from(
             windows::Win32::Foundation::E_INVALIDARG,
         ));
@@ -182,6 +211,26 @@ mod tests {
         Endpoint {
             name: "ASIOVADPRO".into(),
             id: id.into(),
+            slot: None,
+        }
+    }
+    #[test]
+    #[ignore = "read-only check of the local Windows endpoint properties"]
+    fn inspect_active_slots() {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            for flow in [eRender, eCapture] {
+                let devices = enumerate(flow).unwrap();
+                println!(
+                    "flow {} active slots {:?}",
+                    flow.0,
+                    devices
+                        .iter()
+                        .map(|d| d.slot.map(|i| i + 1))
+                        .collect::<Vec<_>>()
+                );
+            }
+            CoUninitialize();
         }
     }
     #[test]

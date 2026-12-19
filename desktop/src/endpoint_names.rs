@@ -9,11 +9,7 @@ const DESCRIPTION: PCWSTR = w!("{a45c254e-df1c-4efd-8020-67d146a850e0},2");
 const ADAPTER: PCWSTR = w!("{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
 const KS_PATH: PCWSTR = w!("{233164c8-1b2c-4c7d-bc68-b671687a2567},1");
 
-fn wave_index(path: &str) -> Option<usize> {
-    let leaf = path.rsplit('\\').next()?.to_ascii_lowercase();
-    let n = leaf.strip_prefix("wave")?.parse::<usize>().ok()?;
-    (1..=16).contains(&n).then(|| n - 1)
-}
+use asio_link_host::warm::wave_index;
 
 unsafe fn string(key: HKEY, path: &HSTRING, id: PCWSTR) -> Option<String> {
     let mut buf = [0u16; 1024];

@@ -351,8 +351,8 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
         },
         if wdm && settings.default_audio {
             asio_link_host::tr!(
-                "\nASIOVADPRO станет устройством по умолчанию до остановки.",
-                "\nASIOVADPRO will be the default device until stopped."
+                "\nЕсли оба устройства ASIOVADPRO 01 доступны, они станут основными до остановки ASIO.",
+                "\nIf both ASIOVADPRO 01 devices are available, they will be the defaults until ASIO stops."
             )
         } else {
             ""

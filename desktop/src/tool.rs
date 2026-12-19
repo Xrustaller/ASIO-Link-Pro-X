@@ -521,7 +521,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
             29,
             16,
             255,
-            asio_link_host::tr!("ASIOVADPRO по умолчанию", "Use ASIOVADPRO by default"),
+            asio_link_host::tr!("ASIOVADPRO 01 по умолчанию", "Use ASIOVADPRO 01 by default"),
         ),
         (
             30,
@@ -852,8 +852,8 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
                     },
                     if p.wdm && p.default_audio {
                         asio_link_host::tr!(
-                            "\nASIOVADPRO станет устройством по умолчанию.",
-                            "\nASIOVADPRO will be the default device."
+                            "\nЕсли оба устройства ASIOVADPRO 01 доступны, они станут основными до остановки ASIO.",
+                            "\nIf both ASIOVADPRO 01 devices are available, they will be the defaults until ASIO stops."
                         )
                     } else {
                         ""

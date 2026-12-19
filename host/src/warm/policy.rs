@@ -33,6 +33,15 @@ fn first(name: &str) -> bool {
             || s.split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|n| n == "wave1" || n == "mix1"))
 }
+// Never guess a default from a user-editable label or change just one side.
+fn default_pair<'a>(render: &'a [Endpoint], capture: &'a [Endpoint]) -> Option<[&'a str; 2]> {
+    fn unique(devices: &[Endpoint]) -> Option<&str> {
+        let mut matches = devices.iter().filter(|d| d.slot == Some(0));
+        let id = matches.next()?.id.as_str();
+        matches.next().is_none().then_some(id)
+    }
+    Some([unique(render)?, unique(capture)?])
+}
 fn update(b: &mut [u8], rate: u32, bits: u16) -> Result<(), String> {
     let channels = u16::from_le_bytes([b[2], b[3]]);
     let tag = u16::from_le_bytes([b[0], b[1]]);
@@ -93,6 +102,12 @@ impl PolicySession {
         if !format && !default {
             return Ok(None);
         }
+        let render = enumerate(eRender).map_err(|e| e.to_string())?;
+        let capture = enumerate(eCapture).map_err(|e| e.to_string())?;
+        let defaults = default_pair(&render, &capture).filter(|_| default);
+        if defaults.is_none() && (!format || (render.is_empty() && capture.is_empty())) {
+            return Ok(None);
+        }
         let mut raw = null_mut();
         check(create_policy(
             &GUID::from_u128(0x294935ce_f637_4e7c_a41b_ab255460b862),
@@ -109,46 +124,30 @@ impl PolicySession {
             previous: vec![],
             changed: vec![],
         };
-        for flow in [eRender, eCapture] {
-            let devices = enumerate(flow).map_err(|e| e.to_string())?;
-            if devices.is_empty() {
-                return Err(crate::tr!(
-                    "Нет активных устройств ASIOVADPRO",
-                    "No active ASIOVADPRO devices"
-                )
-                .into());
-            }
-            if format {
-                for device in &devices {
-                    let id = HSTRING::from(&device.id);
-                    let mut ptr: *mut u8 = null_mut();
-                    check(
-                        call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
-                    )?;
-                    if ptr.is_null() {
-                        return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
-                    }
-                    let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
-                    let original = std::slice::from_raw_parts(ptr, n).to_vec();
-                    CoTaskMemFree(Some(ptr.cast()));
-                    let mut next = original.clone();
-                    update(&mut next, rate, bits)?;
-                    if next != original {
-                        s.format(&id, &next)?;
-                        s.changed.push((id, original))
-                    }
+        if format {
+            for device in render.iter().chain(&capture) {
+                let id = HSTRING::from(&device.id);
+                let mut ptr: *mut u8 = null_mut();
+                check(
+                    call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
+                )?;
+                if ptr.is_null() {
+                    return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
+                }
+                let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
+                let original = std::slice::from_raw_parts(ptr, n).to_vec();
+                CoTaskMemFree(Some(ptr.cast()));
+                let mut next = original.clone();
+                update(&mut next, rate, bits)?;
+                if next != original {
+                    s.format(&id, &next)?;
+                    s.changed.push((id, original))
                 }
             }
-            if default {
-                let mut candidates = devices.iter().filter(|d| first(&d.name));
-                let id = candidates
-                    .next()
-                    .filter(|_| candidates.next().is_none())
-                    .ok_or(crate::tr!(
-                        "Не удалось однозначно определить ASIOVADPRO 01",
-                        "Could not identify a unique ASIOVADPRO 01"
-                    ))?;
-                let id = HSTRING::from(&id.id);
+        }
+        if let Some(ids) = defaults {
+            for (flow, id) in [eRender, eCapture].into_iter().zip(ids) {
+                let id = HSTRING::from(id);
                 let old = default_id(flow)?;
                 if old != id {
                     s.set_default(&id)?;
@@ -275,6 +274,34 @@ impl Drop for WaveTone {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_requires_both_unique_wave1_endpoints() {
+        let endpoint = |path: &str, id: &str, name: &str| Endpoint {
+            slot: wave_index(path),
+            id: id.into(),
+            name: name.into(),
+        };
+        let render = [
+            endpoint(r"root\wave2", "r2", "Speakers 01"),
+            endpoint(r"root\WAVE1", "r1", "SOUND++"),
+        ];
+        let capture = [
+            endpoint(r"root\wave2", "c2", "ONLY_MIC 02"),
+            endpoint(r"root\wave1", "c1", "MIC"),
+        ];
+        assert_eq!(default_pair(&render, &capture), Some(["r1", "c1"]));
+        assert_eq!(default_pair(&render[..1], &capture[..1]), None);
+        assert_eq!(default_pair(&render, &capture[..1]), None);
+        assert_eq!(default_pair(&[], &capture), None);
+        assert_eq!(
+            default_pair(&[render[1].clone(), render[1].clone()], &capture),
+            None
+        );
+        assert_eq!(
+            default_pair(&render, &[endpoint("", "unknown", "Mix 01")]),
+            None
+        );
+    }
     #[test]
     fn format_and_wave() {
         let mut b = [0u8; 40];
