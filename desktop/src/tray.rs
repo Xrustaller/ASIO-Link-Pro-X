@@ -11,6 +11,7 @@ const ID: usize = 1;
 
 thread_local! {
     static CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 pub fn available(win: HWND) -> bool {
@@ -24,11 +25,22 @@ fn data(win: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     }
 }
+pub unsafe fn set_running(win: HWND, running: bool) {
+    if RUNNING.replace(running) == running || !available(win) {
+        return;
+    }
+    let mut info = data(win);
+    info.uFlags = NIF_ICON;
+    info.hIcon = theme::tray_icon(GetSystemMetrics(SM_CXSMICON).max(16), running);
+    if !Shell_NotifyIconW(NIM_MODIFY, &info).as_bool() {
+        install(win);
+    }
+}
 pub unsafe fn install(win: HWND) {
     let mut info = data(win);
     info.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     info.uCallbackMessage = CALLBACK;
-    info.hIcon = theme::icon(GetSystemMetrics(SM_CXSMICON).max(16));
+    info.hIcon = theme::tray_icon(GetSystemMetrics(SM_CXSMICON).max(16), RUNNING.get());
     GetWindowTextW(win, &mut info.szTip);
     if Shell_NotifyIconW(NIM_ADD, &info).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &info).as_bool()
     {
@@ -40,6 +52,7 @@ pub unsafe fn install(win: HWND) {
     }
 }
 pub unsafe fn remove(win: HWND) {
+    RUNNING.set(false);
     let _ = KillTimer(Some(win), RETRY);
     if available(win) {
         OWNER.set(HWND::default());
@@ -99,4 +112,17 @@ pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         _ => {}
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn start_and_stop_update_tray_state_without_explorer() {
+    unsafe {
+        let w = HWND::default();
+        assert!(!available(w));
+        set_running(w, true);
+        assert!(RUNNING.get());
+        set_running(w, false);
+        assert!(!RUNNING.get());
+    }
 }

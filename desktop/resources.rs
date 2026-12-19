@@ -33,6 +33,27 @@ pub fn embed(dll: bool) {
         .unwrap()
         .replace("ASIO_VERSION_NUM", &format!("{numeric},0"))
         .replace("ASIO_VERSION_TEXT", &format!(r#""{version}\0""#));
+    let mut source = source;
+    if !dll {
+        // Keep the idle icon's original pixels and transparency in both sizes.
+        // Only change the magenta accent in the 4-bit DIB palettes.
+        let mut active = fs::read(dir.join("asiolink.ico")).unwrap();
+        let count = u16::from_le_bytes(active[4..6].try_into().unwrap());
+        for i in 0..usize::from(count) {
+            let at = 6 + 16 * i + 12;
+            let dib = u32::from_le_bytes(active[at..at + 4].try_into().unwrap()) as usize;
+            assert_eq!(active[dib + 14], 4);
+            for color in active[dib + 40..dib + 104].chunks_exact_mut(4) {
+                if color == [255, 0, 255, 0] {
+                    color.copy_from_slice(&[0, 255, 0, 0]);
+                }
+            }
+        }
+        let icon = out.with_file_name("running.ico");
+        fs::write(&icon, active).unwrap();
+        source.push_str("\n102 ICON \"running.ico\"\n");
+        cmd.arg("/i").arg(out.parent().unwrap());
+    }
     let input = out.with_extension("rc");
     fs::write(&input, source).unwrap();
     assert!(cmd

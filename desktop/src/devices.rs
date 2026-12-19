@@ -489,7 +489,10 @@ pub unsafe fn handle(win: HWND, act: Action) {
                         .into(),
                     );
                     items.push(
-                        if l.recover {
+                        if live::daw_running(a) {
+                            // The primary DAW handles resets. Keep the WDM menu IDs stable.
+                            ""
+                        } else if l.recover {
                             asio_link_host::tr!(
                                 "Отключить восстановление ASIO",
                                 "Disable ASIO recovery"
@@ -503,7 +506,9 @@ pub unsafe fn handle(win: HWND, act: Action) {
                         .into(),
                     );
                     if l.wdm {
-                        items.push(asio_link_host::tr!("Начало звука WDM…", "WDM startup…").into());
+                        items.push(
+                            asio_link_host::tr!("Диагностика WDM…", "WDM diagnostics…").into(),
+                        );
                         items.push(asio_link_host::local_format!(
                             "Короткие звуки · WASAPI ({})…",
                             "Short sounds · WASAPI ({})…",
@@ -534,7 +539,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
                 Some(2) => clients(win),
                 Some(3) => extra(win, false),
                 Some(4) => extra(win, true),
-                Some(5) => {
+                Some(5) if !app(|a| live::daw_running(a)) => {
                     let enabled = app(|a| a.live.as_ref().is_some_and(|l| l.recover));
                     if enabled
                         || confirm(
@@ -559,12 +564,26 @@ pub unsafe fn handle(win: HWND, act: Action) {
                         let l = a.live.as_ref()?;
                         let stats = l.activity.wdm?;
                         let mut text = asio_link_host::local_format!(
-                            "Ошибки чтения — {} · Ошибки формата — {}\nВремя до первого сигнала\n",
-                            "Read errors — {} · Format errors — {}\nTime to first signal\n",
+                            "Чтение — {} · Запись — {} · Формат — {} (ошибки)\nВремя до первого сигнала\n",
+                            "Read errors — {} · Write errors — {} · Format errors — {}\nTime to first signal\n",
                             stats.failed_reads,
+                            stats.failed_writes,
                             stats.invalid_formats
                         );
                         for (i, r) in stats.runs[..stats.devices].iter().enumerate() {
+                            if let Some(hz) = stats.mix_mismatched_hz[i] {
+                                text.push_str(&format!(
+                                    "\nMIX {:02}   {hz} Hz · ASIO {} Hz",
+                                    i + 1,
+                                    l.stream().rate()
+                                ));
+                            } else if stats.streams[1][i].code >= 0x80000000 {
+                                text.push_str(&format!(
+                                    "\nMIX {:02}   0x{:08X}",
+                                    i + 1,
+                                    stats.streams[1][i].code
+                                ));
+                            }
                             if let Some(hz) = stats.mismatched_hz[i] {
                                 text.push_str(&asio_link_host::local_format!(
                                     "\n{:02}   пропуск звука · WDM {hz} Гц · ASIO {} Гц",

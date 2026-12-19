@@ -74,6 +74,11 @@ fn desktop_roundtrip() {
         assert!(!IsWindowVisible(win).as_bool());
         assert!(!theme::icon(16).0.is_null());
         assert!(!theme::icon(32).0.is_null());
+        for px in [16, 32] {
+            let green = theme::tray_icon(px, true);
+            assert!(!green.0.is_null());
+            assert_ne!(green, theme::icon(px));
+        }
         let mut title = [0u16; 64];
         let n = GetWindowTextW(win, &mut title);
         assert_eq!(
@@ -461,6 +466,24 @@ fn desktop_roundtrip() {
             live.pulse(32);
             live.pulse(96 - 1);
             a.live = Some(live);
+        });
+        let mut host = App::example();
+        daw::load(&mut host, std::process::id()).unwrap();
+        app(|a| {
+            assert!(live::can_toggle(a));
+            a.daw = host.daw.take();
+            let button = l
+                .controls(a)
+                .into_iter()
+                .find(|c| c.1 == Action::Audio)
+                .unwrap();
+            assert!(!button.3 && button.2.contains("DAW"));
+        });
+        action(win, Action::Audio);
+        tool::managed_dialog_test(win);
+        app(|a| {
+            a.daw = None;
+            assert!(live::can_toggle(a));
         });
         live::tick(win, 71);
         app(|a| {

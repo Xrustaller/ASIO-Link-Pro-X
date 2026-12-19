@@ -147,34 +147,40 @@ struct DeviceFormat {
 }
 impl Packet {
     fn speaker_mismatch(&self, i: usize, rate: u32) -> Option<u32> {
-        if self.status(i) != Some(1) || word(&self.bytes, 0x48c + i * 4) == 0 {
-            return None;
+        match self.status(i)? {
+            1 | 0x80000000 => mismatch(self.format_bytes(i, false)?, rate),
+            _ => None,
         }
-        let hz = word(&self.bytes, 0x24c + 18 * i + 4);
-        (hz != 0 && hz != rate).then_some(hz)
     }
-    fn device_format(&self, i: usize, write: bool, rate: u32) -> Option<DeviceFormat> {
-        let b = &self.bytes;
+    fn format_bytes(&self, i: usize, write: bool) -> Option<&[u8]> {
         let (active, base) = if write {
             (0x4cc, 0x36c)
         } else {
             (0x48c, 0x24c)
         };
-        if i >= self.devices || word(b, active + 4 * i) == 0 {
+        if i >= self.devices || word(&self.bytes, active + 4 * i) == 0 {
             return None;
         }
-        let pos = base + 18 * i;
-        let channels = short(b, pos + 2) as usize;
-        let stride = short(b, pos + 12) as usize;
-        let format = match short(b, pos + 14) {
+        Some(&self.bytes[base + 18 * i..base + 18 * (i + 1)])
+    }
+}
+fn mismatch(b: &[u8], rate: u32) -> Option<u32> {
+    let hz = word(b, 4);
+    (hz != 0 && hz != rate).then_some(hz)
+}
+impl DeviceFormat {
+    fn parse(b: &[u8], rate: u32, devices: usize) -> Option<Self> {
+        let channels = short(b, 2) as usize;
+        let stride = short(b, 12) as usize;
+        let format = match short(b, 14) {
             16 => Format::I16,
             24 => Format::I24,
             32 => Format::I32,
             _ => return None,
         };
         if channels == 0
-            || channels > 32 / self.devices
-            || word(b, pos + 4) != rate
+            || channels > 32 / devices
+            || word(b, 4) != rate
             || stride != channels * format.width()
         {
             return None;
@@ -248,6 +254,8 @@ pub struct Monitor {
     pub devices: usize,
     pub runs: [Onset; 16],
     pub failed_reads: u64,
+    pub failed_writes: u64,
+    pub mix_mismatched_hz: [Option<u32>; 16],
     pub invalid_formats: u64,
     /// Rate mismatch on the last completed read, indexed by speaker group.
     pub mismatched_hz: [Option<u32>; 16],
@@ -255,6 +263,10 @@ pub struct Monitor {
 pub struct Bus {
     monitor: Monitor,
     native: bool,
+    // SYS returns the MIX format on either operation. Keep only the negotiated
+    // descriptors, never audio, across a deferred or failed SPEAKERS read.
+    mix_formats: [[u8; 18]; 16],
+    negotiated: bool,
     pub strict_clock: bool,
     shared: bool,
     packet: Packet,
@@ -327,6 +339,8 @@ impl Bus {
                 ..Default::default()
             },
             native: false,
+            mix_formats: [[0; 18]; 16],
+            negotiated: false,
             strict_clock: false,
             shared: false,
             packet: Packet::new(layout, size)?,
@@ -357,6 +371,14 @@ impl Bus {
         } else {
             &self.routing.read_offsets
         };
+        let speakers = self.native
+            && (self.shared
+                || !self.routing.to_host.connections.is_empty()
+                || !self.routing.to_driver.connections.is_empty());
+        let mix = self.native
+            && (self.shared
+                || !self.routing.from_host.connections.is_empty()
+                || !self.routing.from_driver.connections.is_empty());
         let outcome = self.packet.exchange(
             Request {
                 direction: if write {
@@ -367,20 +389,31 @@ impl Bus {
                 frames: self.frames as u32,
                 rate: self.rate,
                 timestamp,
-                flag: 0,
-                mode: u32::from(
-                    self.native
-                        && (self.shared
-                            || !self.routing.to_host.connections.is_empty()
-                            || !self.routing.to_driver.connections.is_empty()),
-                ),
+                // Both flags describe the whole session. Toggling MIX on
+                // alternating IOCTLs resets the driver's stream counter.
+                // For MIX alone, query formats once before the first block.
+                // Subsequent writes return the next block's format.
+                flag: u32::from(mix && (speakers || self.negotiated)),
+                mode: u32::from(speakers),
                 strict: self.strict_clock,
                 offsets: &offsets[..self.packet.devices],
             },
             true,
             send,
         )?;
+        if outcome == Outcome::Complete {
+            self.negotiated = true;
+        }
         for i in 0..self.packet.devices {
+            if outcome == Outcome::Complete && (!write || self.native) {
+                let format = self.packet.format_bytes(i, true);
+                self.monitor.mix_mismatched_hz[i] = format.and_then(|b| mismatch(b, self.rate));
+                if let Some(b) = format {
+                    self.mix_formats[i].copy_from_slice(b);
+                } else {
+                    self.mix_formats[i].fill(0);
+                }
+            }
             let code = match outcome {
                 Outcome::Complete => self.packet.status(i).unwrap(),
                 Outcome::Deferred => 3,
@@ -413,14 +446,14 @@ impl Bus {
         let f = self.frames;
         self.monitor.devices = count;
         for i in 0..count {
-            self.monitor.mismatched_hz[i] = None;
+            let format = self.packet.format_bytes(i, false);
+            self.monitor.mismatched_hz[i] = self.packet.speaker_mismatch(i, self.rate);
             let begin = i * per * f;
             if self.packet.status(i) != Some(1) {
                 self.monitor.runs[i].observe(false, &[], f);
                 continue;
             }
-            let Some(d) = self.packet.device_format(i, false, self.rate) else {
-                self.monitor.mismatched_hz[i] = self.packet.speaker_mismatch(i, self.rate);
+            let Some(d) = format.and_then(|b| DeviceFormat::parse(b, self.rate, count)) else {
                 self.monitor.invalid_formats += 1;
                 self.monitor.runs[i].observe(false, &[], f);
                 continue;
@@ -507,12 +540,14 @@ impl Bus {
         for i in 0..count {
             let pos = 0x64 + 18 * i;
             self.packet.bytes[pos..pos + 18].fill(0);
-            let Some(d) = self.packet.device_format(i, true, self.rate) else {
+            let format = &self.mix_formats[i];
+            let Some(d) = DeviceFormat::parse(format, self.rate, count) else {
+                if word(format, 4) != 0 {
+                    self.monitor.invalid_formats += 1;
+                }
                 continue;
             };
-            self.packet
-                .bytes
-                .copy_within(0x36c + 18 * i..0x36c + 18 * (i + 1), pos);
+            self.packet.bytes[pos..pos + 18].copy_from_slice(format);
             for c in 0..d.channels {
                 let src = (i * per + c) * f;
                 let start = i * per * f * 4 + c * d.codec.format.width();
@@ -524,7 +559,26 @@ impl Bus {
                 )?;
             }
         }
-        self.request(true, timestamp, send)
+        let outcome = self.request(true, timestamp, send)?;
+        if outcome != Outcome::Complete {
+            self.monitor.failed_writes += 1;
+        } else if self.native {
+            // SYS accepts a packet but substitutes silence if the 18-byte
+            // format changed during the block. Meter only delivered channels.
+            for i in 0..count {
+                let pos = 0x64 + 18 * i;
+                let fmt = &self.mix_formats[i];
+                let delivered = if self.packet.status(i) == Some(1)
+                    && self.packet.bytes[pos..pos + 18] == fmt[..]
+                {
+                    DeviceFormat::parse(fmt, self.rate, count).map_or(0, |d| d.channels)
+                } else {
+                    0
+                };
+                self.capture[(i * per + delivered) * f..(i + 1) * per * f].fill(0.);
+            }
+        }
+        Ok(outcome)
     }
 }
 
@@ -553,6 +607,8 @@ mod onset_tests {
         p.put(0x48c + i * 4, 1);
         assert_eq!(p.speaker_mismatch(i, 48000), Some(44100));
         assert_eq!(p.speaker_mismatch(i, 44100), None);
+        p.put(STATUS + i * 4, 0x80000000);
+        assert_eq!(p.speaker_mismatch(i, 48000), Some(44100));
         p.put(STATUS + i * 4, 5);
         assert_eq!(p.speaker_mismatch(i, 48000), None);
     }

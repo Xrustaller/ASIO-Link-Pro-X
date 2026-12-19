@@ -12,12 +12,15 @@ const FIELD: u32 = 0x1d2a39;
 const ACTIVE: u32 = 0x21483f;
 
 pub unsafe fn icon(px: i32) -> HICON {
+    tray_icon(px, false)
+}
+pub unsafe fn tray_icon(px: i32, running: bool) -> HICON {
     let Ok(module) = GetModuleHandleW(None) else {
         return HICON::default();
     };
     LoadImageW(
         Some(HINSTANCE(module.0)),
-        PCWSTR(101usize as *const u16),
+        PCWSTR((101usize + usize::from(running)) as *const u16),
         IMAGE_ICON,
         px,
         px,

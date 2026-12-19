@@ -45,4 +45,4 @@
 
 Compatibility with your audio interface and DAW depends on the driver. While ASIO is running, the LOOPER and NETWORK 2 tabs show profile routes in read-only mode. Stop ASIO to edit them.
 
-[Build and release guide (in Russian)](BUILD.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+[Build and release guide](BUILD.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)

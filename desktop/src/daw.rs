@@ -45,6 +45,7 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         .join("AsioLinkRust")
         .join("Hosts")
         .join(key);
+    let first = matches!(dir.join("driver").try_exists(), Ok(false));
     let selected = fs::read(dir.join("driver"))
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -57,8 +58,29 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         released: None,
     });
     tool::load(a, false);
+    let configured = a.driver;
     profiles::startup(a, None, false);
-    Ok(selected.is_some_and(|id| restore(a, id)))
+    Ok(match selected {
+        Some(id) => restore(a, id),
+        None => first && can_start_first_session(a, configured),
+    })
+}
+// A DAW requesting ASIO init has already asked for audio. Reuse an explicitly
+// selected backend, but don't implicitly change Windows audio policy or start
+// a different device from an ALP file.
+fn can_start_first_session(a: &App, configured: Option<GUID>) -> bool {
+    a.note.is_empty()
+        && configured == a.driver
+        && a.drivers.iter().any(|entry| Some(entry.id) == configured)
+        && !(a.prefs.wdm && (a.prefs.default_audio || a.prefs.format))
+}
+pub unsafe fn needs_setup(win: HWND) {
+    // The DLL must never wait for the user to dismiss a dialog.
+    let _ = SetPropW(
+        win,
+        w!("AsioLinkProX.NeedsSetup"),
+        Some(HANDLE(1usize as _)),
+    );
 }
 pub fn restore(a: &mut App, id: GUID) -> bool {
     a.driver = Some(id);
@@ -208,8 +230,11 @@ pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     let _ = ShowWindow(win, mode);
     if auto {
         live::launch(win, app(|a| a.prefs.wdm), true, true);
-    } else if app(|a| a.driver.is_none()) {
-        tool::show(win)
+    } else {
+        needs_setup(win);
+        if app(|a| !a.drivers.iter().any(|entry| Some(entry.id) == a.driver)) {
+            tool::show(win)
+        }
     }
     Ok(())
 }
@@ -267,6 +292,12 @@ fn restores_profile_by_driver() {
             name: format!("Test {i}"),
         });
         a.driver = Some(id);
+        assert!(can_start_first_session(&a, Some(id)));
+        assert!(!can_start_first_session(&a, None));
+        a.prefs.wdm = true;
+        a.prefs.default_audio = true;
+        assert!(!can_start_first_session(&a, Some(id)));
+        a.prefs.default_audio = false;
         a.create_profile(&dir.join(format!("{i}.oas"))).unwrap();
         if i == 0 {
             a.map(2, 0, false);

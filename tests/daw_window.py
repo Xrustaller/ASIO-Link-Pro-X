@@ -13,9 +13,9 @@ I=c.c_int32
 def worker():
     def guid(s):
         return (c.c_uint8*16).from_buffer_copy(uuid.UUID(s).bytes_le)
-    def call(obj,i,*args):
+    def call(obj,i,*args,ret=I):
         v=c.cast(obj,c.POINTER(c.POINTER(P)))[0]
-        f=c.WINFUNCTYPE(I,P,*args)(v[i])
+        f=c.WINFUNCTYPE(ret,P,*args)(v[i])
         return lambda *a:f(obj,*a)
     dll=c.WinDLL(str(Path.cwd()/"asio_link_driver.dll"))
     cls=guid('7a8e54f6-fd54-4464-91e0-e84b6b5fb0ac')
@@ -41,14 +41,29 @@ def worker():
     caption=c.create_unicode_buffer(256)
     u.GetWindowTextW(hwnd,caption,256)
     assert 'ASIO Link Pro X' in caption.value and Path(sys.executable).name.lower() in caption.value.lower(),caption.value
+    # No hardware selected. init must return while setup is still open.
+    thread.join(1)
+    assert result==[0], "ASIO init blocked on manual setup"
+    message=c.create_string_buffer(124)
+    call(device,6,P,ret=None)(message)
+    assert b"retry" in message.value,message.value
+    started=time.monotonic()
+    assert call(device,3,P)(None)==0
+    assert time.monotonic()-started < 1, "retry blocked on existing setup"
     u.ShowWindow(hwnd,0)
     assert call(device,21)()==0
     while not u.IsWindowVisible(hwnd) and time.monotonic()<until: time.sleep(.025)
     assert u.IsWindowVisible(hwnd)
-    # No hardware selected. Cancel the first-run window; init must fail cleanly.
-    assert u.PostMessageW(hwnd,16,0,0)
-    thread.join(6)
-    assert result==[0],result
+    # Closing the independent configuration window must still work.
+    pid=w.DWORD()
+    u.GetWindowThreadProcessId(hwnd,c.byref(pid))
+    k.OpenProcess.restype=P
+    child=P(k.OpenProcess(0x100000,False,pid.value))
+    assert child.value and u.PostMessageW(hwnd,16,0,0)
+    assert k.WaitForSingleObject(child,5000)==0
+    k.CloseHandle(child)
+    until=time.monotonic()+5
+    while find() and time.monotonic()<until:time.sleep(.025)
     assert not find()
     assert call(device,2)()==0 and call(factory,2)()==0 and dll.DllCanUnloadNow()==0
 
@@ -86,7 +101,7 @@ def main():
             assert code.value==0,(d/'error.txt').read_text() if (d/'error.txt').exists() else code.value
         finally:
             u.CloseDesktop(P(desk))
-    print("PASS: ASIO init launches one DAW window, controlPanel restores it, cancel releases COM")
+    print("PASS: ASIO init launches one DAW window, controlPanel restores it, manual setup and retry return without blocking, COM released")
 if __name__=="__main__":
     if len(sys.argv)>1:
         try:worker()

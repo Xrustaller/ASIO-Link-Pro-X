@@ -606,7 +606,10 @@ unsafe fn refresh(w: HWND) {
             asio_link_host::tr!("ASIO остановлен", "ASIO stopped").into(),
         ),
     });
-    let init = if active && !running {
+    let managed = app(|a| live::daw_running(a));
+    let init = if managed {
+        asio_link_host::tr!("Управляется DAW", "Controlled by DAW")
+    } else if active && !running {
         asio_link_host::tr!("Освободить ASIO", "Release ASIO")
     } else {
         "Init ASIO"
@@ -623,7 +626,7 @@ unsafe fn refresh(w: HWND) {
     {
         let enable = match id {
             21 | 22 if app(|a| a.daw.is_some()) => false,
-            40..=42 => running,
+            40..=42 => running && !managed,
             50 => !running,
             53 => active,
             54 => true,
@@ -728,6 +731,9 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
 }
 unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
     if app(|a| a.switching) {
+        return Ok(());
+    }
+    if matches!(id, 1 | 40..=42 | 50 | 55) && app(|a| live::daw_running(a)) {
         return Ok(());
     }
     let active = app(|a| a.live.is_some());
@@ -956,6 +962,22 @@ pub unsafe fn startup(main: HWND, auto: bool) {
     {
         show(main)
     }
+}
+#[cfg(test)]
+pub unsafe fn managed_dialog_test(main: HWND) {
+    let w = create(main).unwrap();
+    let enabled = |id| IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool();
+    for id in [1, 10, 11, 12, 13, 14, 20, 21, 22, 40, 41, 42, 50, 55] {
+        assert!(!enabled(id), "control {id}");
+    }
+    for id in [2, 15, 53, 54, 56] {
+        assert!(enabled(id), "control {id}");
+    }
+    for id in [1, 40, 41, 42, 50, 55] {
+        command(w, main, id).unwrap();
+    }
+    assert!(app(|a| live::daw_running(a)));
+    close();
 }
 #[cfg(test)]
 pub fn dialog_roundtrip() {

@@ -1,11 +1,11 @@
 ﻿#ifndef ReleaseVersion
-#define ReleaseVersion "0.1.0"
+#define ReleaseVersion "0.1.1"
 #endif
 #define Name "ASIO Link Pro X"
 #define DriverId "{{7A8E54F6-FD54-4464-91E0-E84B6B5FB0AC}"
 [Setup]
 ShowLanguageDialog=yes
-UsePreviousLanguage=no
+UsePreviousLanguage=yes
 AppId=AsioLinkRust-x64
 AppName={#Name}
 AppPublisher=Xrustaller
@@ -41,8 +41,12 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"; InfoBeforeFile: "set
 Name: "en"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "setup-app-en.txt"
 #endif
 [CustomMessages]
-ru.PreviousBuild=Удалите предыдущую версию ASIO Link Pro X.
-en.PreviousBuild=Uninstall the previous version of ASIO Link Pro X.
+ru.Busy=Закройте ASIO Link Pro X и программы, использующие ASIO Link Pro X (например, REAPER), затем повторите установку. Занят файл %1.
+en.Busy=Close ASIO Link Pro X and applications using it (such as REAPER), then retry setup. File in use: %1.
+ru.Conflict=Путь установки или регистрация ASIO Link Pro X не совпадает. Проверьте %1.
+en.Conflict=ASIO Link Pro X installation path or registration mismatch. Check %1.
+ru.Newer=Установлена более новая версия ASIO Link Pro X.
+en.Newer=A newer version of ASIO Link Pro X is installed.
 
 ru.Layout=Конфигурация ASIOVADPRO
 en.Layout=ASIOVADPRO configuration
@@ -91,8 +95,11 @@ Root: HKLM64; Subkey: "Software\ASIO\{#Name}"; ValueType: string; ValueName: "CL
 Root: HKLM64; Subkey: "Software\ASIO\{#Name}"; ValueType: string; ValueName: "Description"; ValueData: "{#Name}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Code]
-#ifdef Vad
 const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\AsioLinkRust-x64_is1';
+  ComKey = 'Software\Classes\CLSID\{7A8E54F6-FD54-4464-91E0-E84B6B5FB0AC}';
+  AsioKey = 'Software\ASIO\{#Name}';
+#ifdef Vad
   ConfigKey = 'SOFTWARE\ODeusAudio\ASIOLinkPro';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\asiovadpro';
   SysHash = 'ea438781557df6f74d12a7db1d53108d9631995cdda0c669c40e8051ced1dd27';
@@ -112,6 +119,8 @@ begin
   if RegQueryDWordValue(HKLM64, ServiceKey, 'NumDevices', D) and
      RegQueryDWordValue(HKLM64, ServiceKey, 'NumChannels', C) and
      (D = 4) and (C = 8) then Layout.SelectedValueIndex := 1;
+  // Keep the installed WDM configuration unless explicitly requested.
+  if RegKeyExists(HKLM64, UninstallKey) then Layout.SelectedValueIndex := 2;
   case ExpandConstant('{param:VAD|}') of
     '16x2': Layout.SelectedValueIndex := 0;
     '4x8': Layout.SelectedValueIndex := 1;
@@ -211,13 +220,57 @@ begin
 end;
 #endif
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// OPEN_EXISTING with write access checks for a loaded image without changing it.
+function OpenExisting(Path: String; Access, Share, Security, Disposition, Flags, Template: LongWord): Integer;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseExisting(Handle: Integer): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function CheckAvailable(Name: String): String;
+var Path: String; H: Integer;
 begin
   Result := '';
-  if RegKeyExists(HKLM64, 'Software\Classes\CLSID\{7A8E54F6-FD54-4464-91E0-E84B6B5FB0AC}') or
-     RegKeyExists(HKLM64, 'Software\ASIO\{#Name}') or
-     FileExists(ExpandConstant('{app}\asio_link_driver.dll')) or
-     FileExists(ExpandConstant('{app}\{#Name}.exe')) then
-    Result := CustomMessage('PreviousBuild')
-  else Result := InstallVad;
+  Path := ExpandConstant('{app}\') + Name;
+  if not FileExists(Path) then exit;
+  H := OpenExisting(Path, $40000000, 0, 0, 3, 0, 0);
+  if H = -1 then
+    Result := FmtMessage(CustomMessage('Busy'), [Name])
+  else
+    CloseExisting(H);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir, Exe, Dll, Value: String;
+  OldHi, OldLo, NewHi, NewLo: Cardinal;
+begin
+  Dir := AddBackslash(ExpandConstant('{app}'));
+  Exe := Dir + '{#Name}.exe';
+  Dll := Dir + 'asio_link_driver.dll';
+  Result := FmtMessage(CustomMessage('Conflict'), [Dir]);
+  if RegKeyExists(HKLM64, UninstallKey) then begin
+    if not RegQueryStringValue(HKLM64, UninstallKey, 'InstallLocation', Value) or
+       (CompareText(AddBackslash(Value), Dir) <> 0) then exit;
+    if GetVersionNumbers(Exe, OldHi, OldLo) and
+       GetVersionNumbers(ExpandConstant('{srcexe}'), NewHi, NewLo) and
+       ((OldHi > NewHi) or ((OldHi = NewHi) and (OldLo > NewLo))) then begin
+      Result := CustomMessage('Newer');
+      exit;
+    end;
+    Log('ASIO Link Pro X: in-place upgrade or repair');
+  end else if FileExists(Exe) or FileExists(Dll) or RegKeyExists(HKLM64, ComKey)
+              or RegKeyExists(HKLM64, AsioKey) then exit;
+
+  Result := FmtMessage(CustomMessage('Conflict'), [AsioKey]);
+  if RegQueryStringValue(HKLM64, AsioKey, 'CLSID', Value) and
+     (CompareText(Value, '{7A8E54F6-FD54-4464-91E0-E84B6B5FB0AC}') <> 0) then exit;
+  Result := FmtMessage(CustomMessage('Conflict'), [ComKey]);
+  if RegQueryStringValue(HKLM64, ComKey + '\InprocServer32', '', Value) and
+     (CompareText(Value, Dll) <> 0) then exit;
+
+  Result := CheckAvailable('{#Name}.exe');
+  if Result = '' then Result := CheckAvailable('asio_link_driver.dll');
+  if Result = '' then Result := CheckAvailable('vcruntime140.dll');
+  if Result = '' then Result := CheckAvailable('vcruntime140_1.dll');
+  if Result = '' then Result := InstallVad;
 end;

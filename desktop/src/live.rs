@@ -201,6 +201,7 @@ impl Live {
 
 const TIMER: usize = 71;
 pub unsafe fn stop(win: HWND) {
+    tray::set_running(win, false);
     let _ = KillTimer(Some(win), TIMER);
     // A driver can pump window messages during stop/release. Do not hold STATE.
     let live = app(|a| {
@@ -259,7 +260,8 @@ pub unsafe fn tick(win: HWND, id: usize) {
             None => asio_link_host::tr!("ошибка опроса ASIO", "ASIO polling failed"),
         };
         if retry {
-            reopen(win, why)
+            reopen(win, why);
+            tray::set_running(win, app(|a| a.live.as_ref().is_some_and(|l| l.started)));
         } else {
             stop(win);
             app(|a| {
@@ -270,7 +272,16 @@ pub unsafe fn tick(win: HWND, id: usize) {
     }
     let _ = InvalidateRect(Some(win), None, false);
 }
+pub fn daw_running(a: &App) -> bool {
+    a.daw.is_some() && a.live.as_ref().is_some_and(|l| l.started)
+}
+pub fn can_toggle(a: &App) -> bool {
+    !a.switching && !daw_running(a)
+}
 pub unsafe fn toggle(win: HWND) {
+    if !app(|a| can_toggle(a)) {
+        return;
+    }
     if app(|a| a.live.as_ref().is_some_and(|l| l.started)) {
         stop(win);
         return;
@@ -300,6 +311,8 @@ pub unsafe fn start_ready(win: HWND) {
     if let Err(e) = result {
         stop(win);
         alert(win, &e)
+    } else {
+        tray::set_running(win, true);
     }
 }
 pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
@@ -366,13 +379,20 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
     });
     app(|a| a.switching = false);
     match result {
-        Ok(live) => app(|a| {
-            a.note.clear();
-            a.live = Some(live)
-        }),
+        Ok(live) => {
+            app(|a| {
+                a.note.clear();
+                a.live = Some(live)
+            });
+            tray::set_running(win, start);
+        }
         Err(e) => {
             let _ = KillTimer(Some(win), TIMER);
             app(|a| a.measure());
+            if app(|a| a.daw.is_some()) {
+                daw::needs_setup(win);
+                let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
+            }
             alert(win, &e)
         }
     }

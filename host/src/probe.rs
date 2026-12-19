@@ -92,19 +92,20 @@ impl vad::Port for MemoryPort {
             _ => return Err(vad::Fault::Packet),
         }
         let offset = |ch: usize| HEADER + ch / 2 * self.1 * 8 + ch % 2 * 2;
-        if matches!(b[16], 0 | 2) {
-            for i in 0..16 {
-                b[0x188 + 4 * i..0x18c + 4 * i].copy_from_slice(&1u32.to_le_bytes());
-                for (base, active) in [(0x24c, 0x48c), (0x36c, 0x4cc)] {
-                    b[active + i * 4] = 1;
-                    let start = base + i * 18;
-                    b[start..start + 18].copy_from_slice(&[
-                        1, 0, 2, 0, 128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 16, 0, 0, 0,
-                    ]);
-                    b[start + 4..start + 8].copy_from_slice(&self.0.to_le_bytes());
-                    b[start + 8..start + 12].copy_from_slice(&(self.0 * 4).to_le_bytes());
-                }
+        // ASIOVADPRO returns stream status and both format tables on writes too.
+        for i in 0..16 {
+            b[0x188 + 4 * i..0x18c + 4 * i].copy_from_slice(&1u32.to_le_bytes());
+            for (base, active) in [(0x24c, 0x48c), (0x36c, 0x4cc)] {
+                b[active + i * 4] = 1;
+                let start = base + i * 18;
+                b[start..start + 18].copy_from_slice(&[
+                    1, 0, 2, 0, 128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 16, 0, 0, 0,
+                ]);
+                b[start + 4..start + 8].copy_from_slice(&self.0.to_le_bytes());
+                b[start + 8..start + 12].copy_from_slice(&(self.0 * 4).to_le_bytes());
             }
+        }
+        if matches!(b[16], 0 | 2) {
             if PAUSED.get() {
                 b[0x188..0x18c].copy_from_slice(&5u32.to_le_bytes());
             }

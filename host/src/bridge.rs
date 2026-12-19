@@ -97,7 +97,7 @@ impl Client {
             self.sample_position
         };
         self.sample_position = position.wrapping_add(f as u64);
-        let ready = self.endpoint.as_mut().is_some_and(|e| {
+        let speakers_ready = self.endpoint.as_mut().is_some_and(|e| {
             let send = &e.send;
             matches!(
                 e.bus
@@ -105,6 +105,13 @@ impl Client {
                 Ok(Outcome::Complete)
             )
         });
+        // MIX-only sessions defer reads. Native writes negotiate their own
+        // formats and can continue through a failed SPEAKERS transaction.
+        let ready = speakers_ready
+            || self
+                .endpoint
+                .as_ref()
+                .is_some_and(|e| matches!(e.send, Transport::Native(_)));
         if let Some(ports) = &mut self.ports {
             ports.receive(
                 &mut self.mix,
@@ -116,7 +123,7 @@ impl Client {
         let speakers = self
             .endpoint
             .as_ref()
-            .filter(|_| ready)
+            .filter(|_| speakers_ready)
             .map(|e| e.bus.speaker_samples());
         // Every participant reads the same previous block before it is
         // cleared for accumulation, even if a client later misses its deadline.

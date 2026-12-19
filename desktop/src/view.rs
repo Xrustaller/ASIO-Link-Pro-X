@@ -212,6 +212,8 @@ impl Layout {
                 Audio,
                 if a.switching {
                     asio_link_host::tr!("Ожидание…", "Waiting…")
+                } else if crate::live::daw_running(a) {
+                    "●  DAW"
                 } else if a.live.as_ref().is_some_and(|l| !l.started) {
                     asio_link_host::tr!("▶  Старт", "▶  Start")
                 } else if a.live.is_some() {
@@ -220,7 +222,7 @@ impl Layout {
                     asio_link_host::tr!("▶  Старт", "▶  Start")
                 }
                 .into(),
-                !a.switching,
+                crate::live::can_toggle(a),
             ),
             ((w - 512, 59, w - 475, 88), SaveAs, String::new(), true),
             (
@@ -547,6 +549,22 @@ fn hint(act: Action, a: &App) -> String {
     }
     .into()
 }
+fn meter_height(peak: f32, height: i32) -> i32 {
+    (peak.clamp(0., 1.) * height as f32).round() as i32
+}
+#[test]
+fn fixed_full_scale() {
+    for (level, percent) in [
+        (0., 0),
+        (0.1, 10),
+        (0.5, 50),
+        (1., 100),
+        (2., 100),
+        (0.1, 10),
+    ] {
+        assert_eq!(meter_height(level, 100), percent);
+    }
+}
 fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
     let number = pair + 1;
     let Some((l, m)) = a
@@ -556,7 +574,13 @@ fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
     else {
         return (format!("{number:02}"), DIM);
     };
-    if g == 2 && m.mismatched_hz[pair].is_some() {
+    if (if g == 2 {
+        m.mismatched_hz[pair]
+    } else {
+        m.mix_mismatched_hz[pair]
+    })
+    .is_some()
+    {
         return (format!("{number:02} Hz!"), 0xff9385);
     }
     let s = m.streams[(g - 2) as usize][pair];
@@ -564,7 +588,8 @@ fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
         return (format!("L {}ms", ms as i32), MINT);
     }
     let status = match s.code {
-        0..=3 => "Ok",
+        1 => "Ok",
+        0 | 2 | 3 => "—",
         4 => asio_link_host::tr!("Пауза", "Pause"),
         5 => asio_link_host::tr!("Стоп", "Stop"),
         _ => return (format!("{number:02} Err"), 0xff9385),
@@ -710,9 +735,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             let (left, top, right, bottom) = area;
             let mut bright = false;
             if signal {
-                // -60 dBFS to 0 dBFS, bottom up.
-                let height = ((bottom - top - 2) as f32 * (1. + peak.log10() / 3.).clamp(0., 1.))
-                    .round() as i32;
+                let height = meter_height(peak, bottom - top - 2);
                 let edge = bottom - 1 - height.max(1);
                 d.rect(
                     (left + 1, edge, right - 1, bottom - 1),
@@ -758,6 +781,8 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             Map(..) => (0x1d2a39, 0x324154, 0xc0d1e4, 4),
             Display => (0x192735, 0x35485c, MINT, 1),
             Record if enabled => (0x4b2834, 0xb24554, 0xffdae0, 1),
+            Audio if crate::live::daw_running(a) => (0x111923, 0x111923, MINT, 1),
+            Audio if !enabled => (0x1a2533, 0x303f51, 0x65768b, 1),
             Audio if a.live.as_ref().is_some_and(|s| s.started) => {
                 (0x592634, 0xb24554, 0xffdae0, 1)
             }

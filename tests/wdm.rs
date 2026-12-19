@@ -114,3 +114,135 @@ fn latency_frames_preserve_sign_and_truncate() {
     raw[0x8128 + 0x80a8..0x8128 + 0x80b0].copy_from_slice(&f64::NAN.to_le_bytes());
     assert!(Profile::parse(raw).unwrap().wdm_offsets(2, 48000).is_none());
 }
+
+fn mic_bus(speakers: bool) -> Bus {
+    use asio_link_core::oas::{Profile, Route};
+    let mut raw = vec![0u8; 5 * 0x8128];
+    for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
+        for (dst, val) in b
+            .chunks_exact_mut(4)
+            .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
+        {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    let mut p = Profile::parse(raw).unwrap();
+    for c in 0..2 {
+        p.set(Route {
+            group: 3,
+            bank: 1,
+            row: 2 + c,
+            column: 4 + c,
+            level: 256,
+        })
+        .unwrap();
+    }
+    if speakers {
+        p.set(Route {
+            group: 2,
+            bank: 0,
+            row: 0,
+            column: 0,
+            level: 256,
+        })
+        .unwrap();
+    }
+    let mut bus = Bus::new(LegacyDeviceLayout::SixteenStereo, &p, 4, 48000, 32).unwrap();
+    bus.use_native_packets();
+    bus
+}
+
+// Active MIX 02, WAVE_FORMAT_EXTENSIBLE with packed 24-bit stereo.
+fn mix_reply(b: &mut [u8], hz: u32) -> Option<usize> {
+    b[0x4d0..0x4d4].copy_from_slice(&1u32.to_le_bytes());
+    let pos = 0x36c + 18;
+    b[pos..pos + 18]
+        .copy_from_slice(&[0xfe, 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 24, 0, 22, 0]);
+    b[pos + 4..pos + 8].copy_from_slice(&hz.to_le_bytes());
+    b[pos + 8..pos + 12].copy_from_slice(&(hz * 6).to_le_bytes());
+    b[0x18c..0x190].copy_from_slice(&(if hz == 48000 { 1u32 } else { 0x80000000 }).to_le_bytes());
+    Some(RESPONSE)
+}
+#[test]
+fn native_out_5_6_to_mix_02_survives_speaker_failure_and_format_change() {
+    let mut bus = mic_bus(true);
+    let mut out = [0.; 128];
+    out[16] = 0.5;
+    out[20] = -0.5;
+    for block in 0..4 {
+        let read = bus
+            .read(&mut [0.; 128], &mut [0.; 128], block, |b| {
+                assert_eq!((b[8], b[12], b[16]), (1, 1, 0));
+                if block == 1 {
+                    return None;
+                }
+                mix_reply(b, 48000)
+            })
+            .unwrap();
+        assert_eq!(
+            read,
+            if block == 1 {
+                Outcome::Failed
+            } else {
+                Outcome::Complete
+            }
+        );
+        bus.write(&[0.; 128], &out, block, |b| {
+            assert_eq!((b[8], b[12], b[16]), (1, 1, 1));
+            assert_eq!(&b[0x64 + 18..0x64 + 36], &b[0x36c + 18..0x36c + 36]);
+            assert_eq!(&b[HEADER + 32..HEADER + 38], &[255, 255, 63, 0, 0, 192]);
+            assert!(b[HEADER..HEADER + 32]
+                .iter()
+                .chain(&b[HEADER + 38..])
+                .all(|x| *x == 0));
+            mix_reply(b, if block == 2 { 44100 } else { 48000 })
+        })
+        .unwrap();
+        assert_eq!(bus.capture_samples()[8], if block == 2 { 0. } else { 0.5 });
+        assert_eq!(
+            bus.monitor().mix_mismatched_hz[1],
+            (block == 2).then_some(44100)
+        );
+    }
+    assert_eq!(bus.monitor().failed_reads, 1);
+}
+
+#[test]
+fn native_mix_only_queries_before_first_write_and_recovers() {
+    let mut bus = mic_bus(false);
+    for block in 0..3 {
+        assert_eq!(
+            bus.read(&mut [0.; 128], &mut [0.; 128], block, |b| {
+                assert_eq!(block, 0);
+                assert_eq!((b[8], b[12], b[16]), (0, 0, 2));
+                mix_reply(b, 48000)
+            })
+            .unwrap(),
+            if block == 0 {
+                Outcome::Complete
+            } else {
+                Outcome::Deferred
+            }
+        );
+        let result = bus
+            .write(&[0.; 128], &[0.5; 128], block, |b| {
+                assert_eq!((b[8], b[12], b[16]), (1, 0, 1));
+                assert_ne!(b[HEADER + 32], 0);
+                if block == 1 {
+                    return None;
+                }
+                mix_reply(b, 48000)
+            })
+            .unwrap();
+        assert_eq!(
+            result,
+            if block == 1 {
+                Outcome::Failed
+            } else {
+                Outcome::Complete
+            }
+        );
+    }
+    assert_eq!(bus.monitor().failed_writes, 1);
+    assert_eq!(bus.capture_samples()[8], 0.5);
+}

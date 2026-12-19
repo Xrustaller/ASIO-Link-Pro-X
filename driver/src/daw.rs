@@ -56,21 +56,28 @@ unsafe fn wait_for_host() -> Option<Invite> {
                 .ok()?,
         )
     };
-    let until = Instant::now() + Duration::from_secs(60);
+    // init often runs on the DAW's UI thread. Only wait for automatic
+    // startup, without pumping the host's messages or re-entering its ASIO calls.
+    let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
+    let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
         if let Ok(inv) = Invite::daw() {
             return Some(inv);
+        }
+        let window = FindWindowW(&class, PCWSTR::null()).ok();
+        if let Some(win) = window {
+            if !GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup"))
+                .0
+                .is_null()
+            {
+                return Invite::daw().ok();
+            }
         }
         if let Some(proc) = &mut child {
             if proc.try_wait().ok()?.is_some() {
                 break;
             }
-        } else if FindWindowW(
-            &HSTRING::from(format!("AsioLinkProX-{}", std::process::id())),
-            PCWSTR::null(),
-        )
-        .is_err()
-        {
+        } else if window.is_none() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -81,7 +88,11 @@ pub(super) unsafe fn init(p: This) -> i32 {
     if (*p).peer.is_some() {
         return peer_asio::init(p, null_mut());
     }
-    let Some(inv) = wait_for_host() else { return 0 };
+    let Some(inv) = wait_for_host() else {
+        (*p).setup_needed = true;
+        return 0;
+    };
+    (*p).setup_needed = false;
     let bytes = inv.profile.into_bytes();
     let mut peer = null_mut();
     let rc = peer_asio::AsioLinkCreateMultiClient(

@@ -3,7 +3,7 @@
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[English](README.md) · [Релизы](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) · [Сборка](BUILD.md) · [Сообщить об ошибке](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues)
+[English](README.md) · [Релизы](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) · [Сборка](BUILD.ru.md) · [Сообщить об ошибке](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues)
 
 **ASIO Link Pro X** — независимый перенос ASIO Link Pro на Rust для Windows 10 и 11 x64. Приложение соединяет аудиоинтерфейс ASIO, программы Windows и DAW в одной матрице маршрутизации.
 
@@ -45,4 +45,4 @@
 
 Совместимость с конкретной картой и DAW зависит от драйвера. При активной сессии дополнительные вкладки LOOPER и NETWORK 2 показывают маршруты профиля в режиме просмотра. Для редактирования остановите ASIO.
 
-[Инструкция по сборке и выпуску релиза](BUILD.md) · [Лицензия MIT](LICENSE) · [Сторонние компоненты](THIRD_PARTY.md)
+[Инструкция по сборке и выпуску релиза](BUILD.ru.md) · [Лицензия MIT](LICENSE) · [Сторонние компоненты](THIRD_PARTY.md)

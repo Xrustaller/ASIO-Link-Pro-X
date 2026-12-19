@@ -69,6 +69,7 @@ struct Object {
     is_factory: bool,
     desktop: bool,
     primary: bool,
+    setup_needed: bool,
     hosted: Option<Bridge>,
     peer: Option<peer_asio::Device>,
     state: Mutex<State>,
@@ -104,6 +105,7 @@ unsafe fn make(factory: bool, iid: *const Guid, out: *mut Ptr) -> i32 {
         is_factory: factory,
         desktop: false,
         primary: false,
+        setup_needed: false,
         hosted: None,
         peer: None,
         state: Mutex::new(State {
@@ -363,6 +365,13 @@ unsafe extern "system" fn error(p: This, dst: *mut u8) {
         return backend_call!(h,6,(),*mut u8=>dst);
     }
 
+    if (*p).setup_needed {
+        text(
+            dst,
+            "Start ASIO in ASIO Link Pro X, then retry opening the device.",
+        );
+        return;
+    }
     text(dst, (*p).state().driver.take_error())
 }
 unsafe extern "system" fn tick(id: u32, _: u32, user: usize, _: usize, _: usize) {
