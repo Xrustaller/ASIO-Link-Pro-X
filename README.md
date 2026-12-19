@@ -13,6 +13,7 @@
 **Xrustaller** developed the Rust port with assistance from **GPT-6.3 Astra**. The original ASIO Link Pro was developed by John Shield / O Deus Audio.
 
 ![ASIO Link Pro X routing matrix](docs/routing.png)
+*Example routing with LOOPER enabled. A new profile starts with no connections.*
 
 ## Features
 
@@ -25,9 +26,14 @@
 ## Getting started
 
 1. Download the [x64 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) to register the ASIO DLL for your DAW. The ZIP lets you run the application without registration.
-2. Select your hardware ASIO driver in Settings. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **ASIO + ASIOVADPRO**.
-3. Choose the input and output channel counts, then select **Apply** and **Start**. In your DAW, select **ASIO Link Pro X**.
-4. Open an OAS profile or drag between channels to create routes. New profiles start empty. Double-click a cable to remove it. Drag a knob vertically to adjust latency.
+2. Open Settings (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **ASIO + ASIOVADPRO**.
+3. Choose the input and output channel counts and select **Apply**.
+4. For standalone use, select **Start**. To use a DAW, select **ASIO Link Pro X** in its audio settings. The DAW then controls when ASIO starts and stops.
+5. Open an OAS profile or drag between channels to create routes. Double-click a cable to remove it. Drag a knob vertically to adjust latency.
+
+## Settings and updates
+
+By default, the app checks GitHub for updates at startup. In Settings, you can clear **Check for updates at startup** or run a manual check. You install updates manually.
 
 <details>
 <summary>Settings · F4</summary>
@@ -35,6 +41,15 @@
 ![ASIO Link Pro X settings](docs/settings.png)
 
 </details>
+
+<details>
+<summary>About</summary>
+
+![About ASIO Link Pro X](docs/about.png)
+
+</details>
+
+## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |

@@ -1291,7 +1291,15 @@ pub fn dialog_roundtrip() {
         assert_eq!(shown(12), "По выбору драйвера");
         assert_eq!((shown(13), shown(14)), ("32".into(), "32".into()));
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
-            crate::tests::preview(w, PathBuf::from(path).with_file_name("tool.bmp"));
+            let path = PathBuf::from(path);
+            crate::tests::preview(w, path.with_file_name("tool.bmp"));
+            asio_link_host::set_english(true);
+            translate(w);
+            refresh(w);
+            crate::tests::preview(w, path.with_file_name("tool-en.bmp"));
+            asio_link_host::set_english(false);
+            translate(w);
+            refresh(w);
         }
         let p = Prefs {
             inputs: 0,

@@ -278,7 +278,11 @@ fn desktop_roundtrip() {
             assert_eq!(a.levels.unwrap()[7], 1.);
         });
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
-            preview(win, PathBuf::from(path).with_file_name("looper.bmp"));
+            let path = PathBuf::from(path);
+            preview(win, path.with_file_name("looper.bmp"));
+            asio_link_host::set_english(true);
+            preview(win, path.with_file_name("looper-en.bmp"));
+            asio_link_host::set_english(false);
         }
         app(|a| a.channels = 64);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
