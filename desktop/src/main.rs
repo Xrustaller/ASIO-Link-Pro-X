@@ -1,0 +1,650 @@
+#![windows_subsystem = "windows"]
+mod daw;
+mod devices;
+mod endpoint_names;
+mod live;
+mod model;
+mod parameter;
+mod profiles;
+mod theme;
+mod tool;
+mod tray;
+mod vad_version;
+mod view;
+use model::*;
+use std::{cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use view::*;
+use windows::{
+    core::{w, HSTRING, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+};
+thread_local! {static STATE:RefCell<Option<App>>=const{RefCell::new(None)};}
+fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
+    STATE.with(|s| f(s.borrow_mut().as_mut().unwrap()))
+}
+unsafe fn layout(win: HWND) -> (Layout, i32, i32) {
+    let mut r = RECT::default();
+    let _ = GetClientRect(win, &mut r);
+    let dpi = GetDpiForWindow(win).max(96) as i32;
+    (
+        Layout {
+            w: (r.right * 96 / dpi).max(1000),
+            h: (r.bottom * 96 / dpi).max(628),
+        },
+        r.right.max(1),
+        r.bottom.max(1),
+    )
+}
+unsafe fn paint(win: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let screen = BeginPaint(win, &mut ps);
+    let (l, w, h) = layout(win);
+    let dc = CreateCompatibleDC(Some(screen));
+    let bmp = CreateCompatibleBitmap(screen, w, h);
+    let old = SelectObject(dc, bmp.into());
+    let _ = SetMapMode(dc, MM_ANISOTROPIC);
+    let _ = SetWindowExtEx(dc, l.w, l.h, None);
+    let _ = SetViewportExtEx(dc, w, h, None);
+    app(|a| draw(dc, l, a));
+    let _ = SetMapMode(dc, MM_TEXT);
+    let _ = BitBlt(screen, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
+    let _ = SelectObject(dc, old);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(dc);
+    let _ = EndPaint(win, &ps);
+}
+unsafe fn alert(win: HWND, msg: &str) {
+    parameter::notice(win, "ASIO Link Pro X", msg, false);
+}
+unsafe fn confirm(win: HWND, msg: &str) -> bool {
+    parameter::notice(win, "ASIO Link Pro X", msg, true)
+}
+unsafe fn discard(win: HWND) -> bool {
+    !app(|a| a.dirty())
+        || confirm(
+            win,
+            asio_link_host::tr!(
+                "Продолжить без сохранения изменений?",
+                "Continue without saving changes?"
+            ),
+        )
+}
+unsafe fn file(win: HWND, mode: Action) {
+    let save = mode != Action::Open;
+    if mode != Action::SaveAs && !discard(win) {
+        return;
+    }
+    let mut buf = vec![0u16; 32768];
+    let filter: Vec<_> = if mode == Action::Create {
+        asio_link_host::tr!("Профиль OAS\0*.oas\0\0", "OAS profile\0*.oas\0\0")
+    } else if save {
+        asio_link_host::tr!(
+            "Профиль OAS\0*.oas\0Сессия ALP\0*.alp\0\0",
+            "OAS profile\0*.oas\0ALP session\0*.alp\0\0"
+        )
+    } else {
+        asio_link_host::tr!(
+            "Профиль или сессия\0*.oas;*.alp\0\0",
+            "Profile or session\0*.oas;*.alp\0\0"
+        )
+    }
+    .encode_utf16()
+    .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: win,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | if save {
+                OFN_NOTESTFILECREATE
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        lpstrTitle: if mode == Action::Create {
+            if asio_link_host::english() {
+                w!("Create profile")
+            } else {
+                w!("Создать профиль")
+            }
+        } else if save {
+            if asio_link_host::english() {
+                w!("Save a new copy")
+            } else {
+                w!("Сохранить новую копию")
+            }
+        } else {
+            if asio_link_host::english() {
+                w!("Open profile or session")
+            } else {
+                w!("Открыть профиль или сессию")
+            }
+        },
+        ..Default::default()
+    };
+    let ok = if save {
+        GetSaveFileNameW(&mut dialog)
+    } else {
+        GetOpenFileNameW(&mut dialog)
+    };
+    if !ok.as_bool() {
+        return;
+    }
+    let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+    let mut path = PathBuf::from(OsString::from_wide(&buf[..n]));
+    if save && path.extension().is_none() {
+        path.set_extension(if dialog.nFilterIndex == 2 {
+            "ALP"
+        } else {
+            "OAS"
+        });
+    }
+    if let Err(e) = app(|a| {
+        match mode {
+            Action::Create => a.create_profile(&path),
+            Action::SaveAs => a.save_copy(&path),
+            _ => a.load(&path),
+        }
+        .map(|_| {
+            profiles::remember(a);
+            daw::saved(a);
+        })
+    }) {
+        alert(win, &e)
+    }
+}
+use theme::popup as menu;
+unsafe fn action(win: HWND, act: Action) {
+    use Action::*;
+    if app(|a| a.switching || (a.live.is_some() && matches!(act, Create | Source))) {
+        return;
+    }
+    match act {
+        ResetNetwork | ResetAsio | Devices | Record | Net(_) => devices::handle(win, act),
+        Display => {
+            let label = app(|a| {
+                if a.flow {
+                    asio_link_host::tr!("Скрыть связи", "Hide connections")
+                } else {
+                    asio_link_host::tr!("Показать связи", "Show connections")
+                }
+            });
+            if let Some(i) = menu(
+                win,
+                vec![
+                    label.into(),
+                    asio_link_host::tr!("Показать состояние модулей", "Show module status").into(),
+                    asio_link_host::tr!("Время обработки", "Processing time").into(),
+                    asio_link_host::tr!("Максимальное время обработки", "Peak processing time")
+                        .into(),
+                ],
+            ) {
+                app(|a| {
+                    if i == 0 {
+                        a.flow = !a.flow
+                    } else {
+                        a.performance = i - 1
+                    }
+                })
+            }
+        }
+        Audio => live::toggle(win),
+        Tool => tool::show(win),
+        Rack(id) => {
+            if let Err(e) = app(|a| a.show_pair(id)) {
+                alert(win, &e)
+            }
+        }
+        Profiles => profiles::choose(win),
+        Open | Create | SaveAs => file(win, act),
+        Save => {
+            if app(|a| a.path.is_none()) {
+                file(win, SaveAs)
+            } else if app(|a| a.dirty())
+                && confirm(
+                    win,
+                    &app(|a| {
+                        asio_link_host::local_format!(
+                            "Сохранить изменения в «{}»?",
+                            "Save changes to “{}”?",
+                            a.label()
+                        )
+                    }),
+                )
+            {
+                if let Err(e) = app(|a| a.save_current().map(|_| daw::saved(a))) {
+                    alert(win, &e)
+                }
+            }
+        }
+        Undo => app(|a| a.undo()),
+        Delete => app(|a| a.edit(-1)),
+        List => {
+            let names = app(|a| {
+                a.routes
+                    .iter()
+                    .copied()
+                    .map(|r| route_text(r, a.rack))
+                    .collect::<Vec<_>>()
+            });
+            if let Some(i) = menu(win, names) {
+                app(|a| {
+                    let r = a.routes[i];
+                    a.selected = Some(r);
+                })
+            }
+        }
+        Source => {
+            if let Some(i) = menu(
+                win,
+                [
+                    "ASIO IN",
+                    "WDM IN",
+                    "DAW OUT",
+                    asio_link_host::tr!("Выключить тест", "Disable test"),
+                ]
+                .map(String::from)
+                .to_vec(),
+            ) {
+                let n = if i == 3 {
+                    None
+                } else if let Some(j) =
+                    menu(win, (0..32).map(|n| src_label(Some(i * 32 + n))).collect())
+                {
+                    Some(i * 32 + j)
+                } else {
+                    return;
+                };
+                app(|a| {
+                    a.note.clear();
+                    a.source = n;
+                    a.measure()
+                })
+            }
+        }
+        Delay(4, _) => (),
+        Master(_) | Gain | Delay(..) => parameter::ask(win, act),
+        Map(g, k) => {
+            if let Some(i) = menu(
+                win,
+                vec![
+                    asio_link_host::tr!("Добавить связи 1–1", "Add 1–1 connections").into(),
+                    asio_link_host::tr!("Очистить банк…", "Clear bank…").into(),
+                ],
+            ) {
+                if i == 0
+                    || confirm(
+                        win,
+                        asio_link_host::tr!(
+                            "Очистить все связи этого банка?",
+                            "Clear all routes in this bank?"
+                        ),
+                    )
+                {
+                    app(|a| a.map(g, k, i == 1))
+                }
+            }
+        }
+    }
+    let _ = InvalidateRect(Some(win), None, false);
+}
+unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if tray::handle(win, msg, wp, lp) {
+        return LRESULT(0);
+    }
+    if matches!(msg, WM_DRAWITEM | WM_MEASUREITEM) {
+        if let Some(result) = theme::handle(win, msg, wp, lp) {
+            return LRESULT(result);
+        }
+    }
+    let redraw = || {
+        let _ = InvalidateRect(Some(win), None, false);
+    };
+    let mouse = || {
+        let (l, w, h) = layout(win);
+        (
+            l,
+            (
+                (lp.0 as i16 as i32) * l.w / w,
+                ((lp.0 >> 16) as i16 as i32) * l.h / h,
+            ),
+        )
+    };
+    if matches!(
+        msg,
+        WM_CLOSE | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_TIMER
+    ) && app(|a| a.switching)
+    {
+        return LRESULT(0);
+    }
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
+        || (msg == WM_KEYDOWN && wp.0 != 27)
+    {
+        if app(|a| a.knob.is_some()) {
+            return LRESULT(0);
+        }
+    }
+    match msg {
+        WM_TIMER if wp.0 == endpoint_names::TIMER => {
+            if app(|a| a.endpoints.tick(win)) {
+                redraw()
+            }
+        }
+        WM_TIMER if wp.0 == daw::TIMER => daw::tick(win),
+        WM_TIMER => live::tick(win, wp.0),
+        WM_GETMINMAXINFO => {
+            let i = &mut *(lp.0 as *mut MINMAXINFO);
+            i.ptMinTrackSize = POINT { x: 940, y: 570 };
+        }
+        WM_PAINT => paint(win),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => redraw(),
+        WM_DPICHANGED => {
+            let r = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(
+                win,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+            let (l, xy) = mouse();
+            app(|a| a.endpoints.select(win, None));
+            redraw();
+            let button = app(|a| {
+                l.controls(a)
+                    .into_iter()
+                    .find(|(area, _, _, enabled)| *enabled && inside(xy, *area))
+            });
+            if let Some((_, act, _, _)) = button {
+                if let Action::Delay(group, _) | Action::Master(group) = act {
+                    if msg != WM_RBUTTONDOWN {
+                        app(|a| {
+                            let (pair, initial) = match act {
+                                Action::Delay(_, i) => (Some(i), a.delay(group, i)),
+                                _ => (None, a.profile.group_level(group).unwrap() as f64),
+                            };
+                            a.knob = Some(model::Knob {
+                                group,
+                                pair,
+                                y: xy.1,
+                                initial,
+                            });
+                        });
+                        if IsWindowVisible(win).as_bool() {
+                            let _ = SetCapture(win);
+                        }
+                        redraw();
+                        return LRESULT(0);
+                    }
+                }
+                if msg != WM_LBUTTONDBLCLK {
+                    action(win, act);
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_LBUTTONDBLCLK {
+                app(|a| {
+                    if let Some((r, _)) = l.wire(xy, a) {
+                        a.selected = Some(r);
+                        a.edit(-1);
+                    }
+                });
+                redraw();
+                return LRESULT(0);
+            }
+            let dragging = app(|a| {
+                if let Some(p) = l.pin(xy, a) {
+                    a.begin(p, None, xy)
+                } else if let Some((r, p)) = l.wire(xy, a) {
+                    a.begin(p, Some(r), xy)
+                } else {
+                    a.selected = None;
+                    a.note.clear()
+                }
+                if msg == WM_RBUTTONDOWN {
+                    a.drag = None
+                }
+                a.drag.is_some()
+            });
+            if dragging && IsWindowVisible(win).as_bool() {
+                let _ = SetCapture(win);
+            }
+            if msg == WM_RBUTTONDOWN && app(|a| a.selected.is_some()) {
+                action(win, Action::Gain)
+            }
+            redraw()
+        }
+        windows::Win32::UI::Controls::WM_MOUSELEAVE => {
+            if app(|a| {
+                let shown = a.endpoints.pin.is_some();
+                a.endpoints.select(win, None);
+                shown | a.hover.take().is_some() | a.hover_bus.take().is_some()
+            }) {
+                redraw()
+            }
+        }
+        WM_MOUSEMOVE => {
+            let (l, xy) = mouse();
+            if app(|a| {
+                if a.knob.is_some() {
+                    a.turn(xy.1);
+                    true
+                } else if let Some(d) = &mut a.drag {
+                    d.xy = xy;
+                    true
+                } else {
+                    let hit = l
+                        .controls(a)
+                        .into_iter()
+                        .find(|c| inside(xy, c.0))
+                        .map(|c| c.1);
+                    let pin = if hit.is_none() { l.pin(xy, a) } else { None };
+                    let bus = pin.filter(|p| a.flow && p.bus());
+                    let wdm = pin.filter(|p| matches!(p.0, 2 | 3));
+                    if hit != a.hover || bus != a.hover_bus || wdm != a.endpoints.pin {
+                        a.hover_bus = bus;
+                        a.endpoints.select(win, wdm);
+                        if hit.is_some() || bus.is_some() || wdm.is_some() {
+                            let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: win,
+                                ..Default::default()
+                            });
+                        }
+                        a.hover = hit;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }) {
+                redraw()
+            }
+        }
+        WM_LBUTTONUP => {
+            let (l, xy) = mouse();
+            app(|a| {
+                if a.knob.is_some() {
+                    a.turn(xy.1);
+                    a.finish_turn(false);
+                } else if a.drag.is_some() {
+                    a.drop_at(l.pin(xy, a))
+                }
+            });
+            if IsWindowVisible(win).as_bool() {
+                let _ = ReleaseCapture();
+            }
+            redraw()
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            app(|a| {
+                a.drag = None;
+                a.finish_turn(true);
+            });
+            redraw()
+        }
+        WM_KEYDOWN => {
+            let ctrl = GetKeyState(17) < 0;
+            match (ctrl, wp.0) {
+                (_, 115) => action(win, Action::Tool),
+                _ if wp.0 != 27 && app(|a| a.drag.is_some()) => (),
+                (true, 79) => action(win, Action::Open),
+                (true, 78) => action(win, Action::Create),
+                (true, 83) if GetKeyState(16) < 0 => action(win, Action::SaveAs),
+                (true, 83) => action(win, Action::Save),
+                (true, 90) => action(win, Action::Undo),
+                (_, 46) => action(win, Action::Delete),
+                (_, 27) => {
+                    app(|a| {
+                        a.drag = None;
+                        a.finish_turn(true);
+                        a.selected = None;
+                        a.note.clear()
+                    });
+                    if IsWindowVisible(win).as_bool() {
+                        let _ = ReleaseCapture();
+                    }
+                    redraw()
+                }
+                _ => (),
+            }
+        }
+        WM_CLOSE
+            if app(|a| a.daw.is_some() && a.live.as_ref().is_some_and(|l| l.primary.is_some())) =>
+        {
+            let _ = ShowWindow(win, SW_HIDE);
+        }
+        WM_CLOSE => {
+            if !app(|a| a.dirty())
+                || confirm(
+                    win,
+                    asio_link_host::tr!("Выйти без сохранения?", "Exit without saving?"),
+                )
+            {
+                if app(|a| a.live.is_some()) {
+                    live::stop(win)
+                }
+                tool::close();
+                let _ = DestroyWindow(win);
+            }
+        }
+        WM_DESTROY => {
+            tray::remove(win);
+            PostQuitMessage(0)
+        }
+        _ => return DefWindowProcW(win, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+unsafe fn run() -> windows::core::Result<()> {
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    tool::load_language();
+    let mut a = App::new();
+    let mut args = std::env::args_os().skip(1);
+    let file = args.next().filter(|s| s != "--startup");
+    let from_daw = file.as_deref() == Some(std::ffi::OsStr::new("--daw"));
+    let auto = if from_daw {
+        let Some(pid) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok()) else {
+            return Ok(());
+        };
+        daw::load(&mut a, pid)?
+    } else {
+        let auto = tool::load(&mut a, file.is_none());
+        profiles::startup(&mut a, file, auto)
+    };
+    STATE.with(|s| *s.borrow_mut() = Some(a));
+    let win = create_window()?;
+    tray::install(win);
+    if from_daw {
+        daw::startup(win, auto)?
+    } else {
+        tool::startup(win, auto);
+    }
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        let tool = tool::window();
+        if !tool.0.is_null() && IsDialogMessageW(tool, &msg).as_bool() {
+            continue;
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    Ok(())
+}
+fn main() {
+    unsafe {
+        use windows::Win32::System::Com::*;
+        if let Err(e) = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
+            alert(HWND::default(), &e.to_string());
+            return;
+        }
+        if let Err(e) = run() {
+            alert(HWND::default(), &e.to_string())
+        }
+        drop(STATE.with(|s| s.borrow_mut().take()));
+        CoUninitialize();
+    }
+}
+
+unsafe fn create_window() -> windows::core::Result<HWND> {
+    let inst = HINSTANCE(GetModuleHandleW(None)?.0);
+    let class_name = HSTRING::from(app(|a| {
+        a.daw
+            .as_ref()
+            .map(|d| format!("AsioLinkProX-{}", d.pid))
+            .unwrap_or_else(|| "AsioRustDesktopX64".into())
+    }));
+    let class = PCWSTR(class_name.as_ptr());
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: inst,
+        lpszClassName: class,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        hIcon: theme::icon(32),
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    let win = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        w!("ASIO Link Pro X"),
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1240.min(GetSystemMetrics(SM_CXSCREEN) - 40),
+        770.min(GetSystemMetrics(SM_CYSCREEN) - 85),
+        None,
+        None,
+        Some(inst),
+        None,
+    )?;
+    theme::caption(win);
+    daw::title(win);
+    Ok(win)
+}
+#[cfg(test)]
+mod tests;
+
+#[used]
+#[no_mangle]
+pub static R8BRAIN_LICENSE: [u8; include_bytes!("../../host/vendor/r8brain/License.txt").len()] =
+    *include_bytes!("../../host/vendor/r8brain/License.txt");

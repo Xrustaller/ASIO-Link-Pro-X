@@ -1,0 +1,1 @@
+Setup installs the application and registers the x64 ASIO DLL. Windows audio routing requires a separate ASIOVADPRO installation.

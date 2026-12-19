@@ -1,0 +1,90 @@
+"""Private COM class factory, never register or load a physical driver."""
+import os
+import ctypes as c
+from pathlib import Path
+import uuid,sys
+def guid(s):
+    return (c.c_uint8*16).from_buffer_copy(uuid.UUID(s).bytes_le)
+P=c.c_void_p
+I=c.c_int32
+def call(obj,i,*args):
+    v=c.cast(obj,c.POINTER(c.POINTER(P)))[0]
+    f=c.WINFUNCTYPE(I,P,*args)(v[i])
+    return lambda *a:f(obj,*a)
+dll=c.WinDLL(str(Path(os.environ.get('CARGO_TARGET_DIR',Path(__file__).resolve().parents[1]/'target'))/'release/asio_link_driver.dll'))
+cls=guid('7a8e54f6-fd54-4464-91e0-e84b6b5fb0ac')
+fac=guid('00000001-0000-0000-c000-000000000046')
+factory=P()
+assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
+device=P()
+rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
+if sys.argv[1]=='daw':
+    import time
+    assert rc==0 and device
+    # The parent publishes a process-specific invitation only after the factory returns.
+    marker=Path(sys.argv[2])
+    marker.touch()
+    until=time.monotonic()+6
+    while marker.exists() and time.monotonic()<until:
+        time.sleep(.005)
+    assert not marker.exists()
+    assert call(device,3,P)(None)==1
+    class Buffer(c.Structure):
+        _fields_=[('input',I),('index',I),('halves',P*2)]
+    lanes=(Buffer*2)(Buffer(1,2),Buffer(0,7))
+    received=[]
+    @c.WINFUNCTYPE(None,I,I)
+    def process(half,direct):
+        src,dst=[c.c_double.from_address(l.halves[half]) for l in lanes]
+        dst.value=src.value*.5
+        received.append(src.value)
+    messages=[]
+    @c.WINFUNCTYPE(I,I,I,P,P)
+    def message(selector,value,ptr,opt):
+        messages.append(selector)
+        return 1
+    callbacks=(P*4)(c.cast(process,P),None,c.cast(message,P),None)
+    assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)==0
+    assert call(device,7)()==0
+    until=time.monotonic()+5
+    while len(received)<2 and time.monotonic()<until:time.sleep(.005)
+    assert call(device,8)()==0
+    assert call(device,20)()==0
+    assert received==[1.,0.],received
+    assert messages==[3],messages
+    assert call(device,2)()==0
+elif sys.argv[1] in ('yes','looper'):
+    assert rc==0 and device,rc
+    assert call(device,3,P)(None)==1
+    a,b=I(),I()
+    assert call(device,9,P,P)(c.byref(a),c.byref(b))==0 and a.value==b.value==32
+    if sys.argv[1]=='looper':
+        class Buffer(c.Structure):
+            _fields_=[('input',I),('index',I),('halves',P*2)]
+        lanes=(Buffer*3)(Buffer(1,10),Buffer(0,1),Buffer(0,7))
+        received=[]
+        @c.WINFUNCTYPE(None,I,I)
+        def process(half,direct):
+            src,send,echo=[c.c_double.from_address(l.halves[half]) for l in lanes]
+            send.value=0.25 if not received else 0
+            echo.value=src.value
+            received.append(src.value)
+        callbacks=(P*4)(c.cast(process,P),None,None,None)
+        assert call(device,19,P,I,I,P)(lanes,3,256,callbacks)==0
+        assert call(device,7)()==0
+        import time
+        until=time.monotonic()+5
+        while len(received)<3 and time.monotonic()<until:
+            time.sleep(.005)
+        assert call(device,8)()==0
+        assert call(device,20)()==0
+        assert received==[0.,0.75,0.],received
+    assert call(device,2)()==0
+else:
+    # An uninvited DAW may enumerate our driver. Only init opens the UI.
+    assert rc==0 and device
+    name=c.create_string_buffer(32)
+    call(device,4,P)(name)
+    assert name.value==b'ASIO Link Pro X'
+    assert call(device,2)()==0
+assert call(factory,2)()==0 and dll.DllCanUnloadNow()==0

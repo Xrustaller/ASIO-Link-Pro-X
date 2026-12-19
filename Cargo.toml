@@ -1,0 +1,18 @@
+[package]
+name = "asio-link-core"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_UI_Shell_PropertiesSystem", "Win32_Devices_FunctionDiscovery", "Win32_System_Variant", "Win32_System_Com_StructuredStorage"] }
+
+[workspace]
+members = ["driver", "host", "desktop"]
+default-members = [".", "driver", "host", "desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+license = "MIT"

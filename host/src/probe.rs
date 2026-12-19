@@ -1,0 +1,336 @@
+//! One isolated ASIO host session. Only explicit calls to measure() advance
+//! the double buffer. No device discovery, COM activation, timers or audio I/O.
+use super::*;
+use asio_link_core::{oas::Profile, wdm::HEADER, LegacyDeviceLayout};
+use std::{
+    cell::{Cell, UnsafeCell},
+    rc::Rc,
+};
+const F: usize = 256;
+const N: usize = 32;
+#[repr(C)]
+struct Device {
+    table: *const Ptr,
+    hz: u32,
+    frames: usize,
+    callback: *mut Callbacks,
+    samples: Vec<[UnsafeCell<Vec<f32>>; 2]>,
+}
+unsafe extern "system" fn reference(_: Ptr) -> u32 {
+    1
+}
+unsafe extern "system" fn ok(_: Ptr) -> i32 {
+    0
+}
+unsafe extern "system" fn channels(_: Ptr, i: *mut i32, o: *mut i32) -> i32 {
+    *i = N as i32;
+    *o = N as i32;
+    0
+}
+unsafe extern "system" fn latency(_: Ptr, i: *mut i32, o: *mut i32) -> i32 {
+    *i = 0;
+    *o = 0;
+    0
+}
+unsafe extern "system" fn rate(p: Ptr, r: *mut f64) -> i32 {
+    *r = (*p.cast::<Device>()).hz as f64;
+    0
+}
+unsafe extern "system" fn info(_: Ptr, i: *mut Info) -> i32 {
+    (*i).kind = 19;
+    0
+}
+unsafe extern "system" fn create(p: Ptr, b: *mut Buffer, n: i32, f: i32, c: *mut Callbacks) -> i32 {
+    if !(1..=64).contains(&n) || f != (*p.cast::<Device>()).frames as i32 {
+        return -998;
+    }
+    let d = &mut *p.cast::<Device>();
+    d.callback = c;
+    for desc in std::slice::from_raw_parts_mut(b, n as usize) {
+        let index = desc.index as usize + if desc.input == 1 { 0 } else { N };
+        desc.halves = d.samples[index]
+            .each_ref()
+            .map(|v| (*v.get()).as_mut_ptr().cast());
+    }
+    0
+}
+unsafe extern "system" fn init(_: Ptr, _: Ptr) -> i32 {
+    1
+}
+unsafe extern "system" fn sizes(
+    p: Ptr,
+    min: *mut i32,
+    max: *mut i32,
+    preferred: *mut i32,
+    step: *mut i32,
+) -> i32 {
+    *min = 64;
+    *max = 1024;
+    *preferred = (*p.cast::<Device>()).frames as i32;
+    *step = -1;
+    0
+}
+thread_local! {
+    static INPUT:Cell<Option<[i16;F]>>=const{Cell::new(None)};
+    static PAUSED:Cell<bool>=const{Cell::new(false)};
+    static SPEAKER:Cell<usize>=const{Cell::new(N)};
+    static CAPTURE:Cell<Option<[f32;N]>>=const{Cell::new(None)};
+}
+// Model the kernel's returned byte counts, including status-only queries.
+struct MemoryPort(u32, usize);
+impl vad::Port for MemoryPort {
+    fn invoke(
+        &mut self,
+        code: u32,
+        b: &mut [u8],
+        _output: bool,
+    ) -> std::result::Result<usize, vad::Fault> {
+        match code {
+            vad::ATTACH => return Ok(12),
+            vad::START | vad::STOP | vad::DETACH => return Ok(0),
+            vad::TRANSFER if b.len() == HEADER + N * self.1 * 4 => (),
+            _ => return Err(vad::Fault::Packet),
+        }
+        let offset = |ch: usize| HEADER + ch / 2 * self.1 * 8 + ch % 2 * 2;
+        if matches!(b[16], 0 | 2) {
+            for i in 0..16 {
+                b[0x188 + 4 * i..0x18c + 4 * i].copy_from_slice(&1u32.to_le_bytes());
+                for (base, active) in [(0x24c, 0x48c), (0x36c, 0x4cc)] {
+                    b[active + i * 4] = 1;
+                    let start = base + i * 18;
+                    b[start..start + 18].copy_from_slice(&[
+                        1, 0, 2, 0, 128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 16, 0, 0, 0,
+                    ]);
+                    b[start + 4..start + 8].copy_from_slice(&self.0.to_le_bytes());
+                    b[start + 8..start + 12].copy_from_slice(&(self.0 * 4).to_le_bytes());
+                }
+            }
+            if PAUSED.get() {
+                b[0x188..0x18c].copy_from_slice(&5u32.to_le_bytes());
+            }
+            if let Some(data) = INPUT.take() {
+                for (i, sample) in data.into_iter().enumerate() {
+                    let at = HEADER + i * 4;
+                    b[at..at + 2].copy_from_slice(&sample.to_le_bytes());
+                }
+            }
+            let ch = SPEAKER.get();
+            if ch < N && b[16] == 0 {
+                b[offset(ch)..offset(ch) + 2].copy_from_slice(&32767i16.to_le_bytes())
+            }
+        } else {
+            CAPTURE.set(Some(std::array::from_fn(|i| {
+                let p = offset(i);
+                i16::from_le_bytes([b[p], b[p + 1]]) as f32 / 32767.
+            })));
+        }
+        Ok(if b[16] == 0 { b.len() } else { HEADER })
+    }
+}
+/// Bridge drops first, while device and vtable are still valid.
+pub struct Probe {
+    stream: Standalone,
+    device: Rc<UnsafeCell<Device>>,
+    _table: Rc<[Ptr; 24]>,
+
+    next: (u32, usize),
+    half: usize,
+}
+impl Probe {
+    pub fn new(profile: Profile) -> Result<Self> {
+        Self::configured(profile, 48000, F)
+    }
+    fn configured(profile: Profile, hz: u32, frames: usize) -> Result<Self> {
+        if !(8000..=384000).contains(&hz) {
+            return Err(Error::InvalidConfig);
+        }
+        let (table, device) = simulated_device(hz, frames);
+        unsafe {
+            let mut bridge = Bridge::new(device.get().cast(), profile, N)?;
+            bridge.bind_link(
+                LegacyDeviceLayout::SixteenStereo,
+                vad::Link::attach(Box::new(MemoryPort(hz, frames))).map_err(|_| Error::Init)?,
+            );
+            let stream = Standalone::open(bridge, null_mut())?;
+            Ok(Self {
+                stream,
+                device,
+                _table: table,
+                next: (hz, frames),
+                half: 0,
+            })
+        }
+    }
+    pub fn stream(&self) -> &Standalone {
+        &self.stream
+    }
+    pub fn update(&self, p: Profile) -> Result<()> {
+        self.stream.update(p)
+    }
+    /// Simulate a device requesting a reset, without restarting anything.
+    pub fn request_reset(&mut self) -> bool {
+        unsafe {
+            let cb = (*self.device.get()).callback;
+            ((*cb).message)(3, 0, null_mut(), null_mut()) == 1
+        }
+    }
+    pub fn reopen(self, profile: Profile) -> Result<Self> {
+        let (hz, frames) = self.next;
+        drop(self);
+        Self::configured(profile, hz, frames)
+    }
+    pub fn request_rate(&mut self, hz: u32) {
+        self.next.0 = hz;
+        unsafe {
+            let cb = (*self.device.get()).callback;
+            ((*cb).rate)(hz as f64);
+        }
+    }
+    pub fn request_buffer_change(&mut self) -> bool {
+        self.next.1 = 512;
+        unsafe {
+            let cb = (*self.device.get()).callback;
+            ((*cb).message)(4, 512, null_mut(), null_mut()) == 1
+        }
+    }
+    /// One block on the first stereo device, left channel. None models SYS state 0.
+    pub fn wdm_block(&mut self, pcm: Option<[i16; 256]>) -> Result<[f32; 96]> {
+        PAUSED.set(pcm.is_none());
+        INPUT.set(pcm);
+        let r = self.block(96);
+        INPUT.set(None);
+        PAUSED.set(false);
+        r
+    }
+    pub fn silence(&mut self) -> Result<[f32; 96]> {
+        self.block(96)
+    }
+    /// Sources are ASIO inputs, WDM speakers, DAW returns, in groups of 32.
+    /// Returned samples are host inputs, driver outputs, WDM captures.
+    pub fn measure(&mut self, source: usize) -> Result<[f32; 96]> {
+        if source >= 96 {
+            return Err(Error::InvalidConfig);
+        }
+        self.block(source)
+    }
+    fn block(&mut self, source: usize) -> Result<[f32; 96]> {
+        let h = self.half;
+        self.half ^= 1;
+        SPEAKER.set(source.checked_sub(N).unwrap_or(N));
+        CAPTURE.set(None);
+        unsafe {
+            // All callbacks are synchronous on this thread. Buffer storage
+            // remains pinned by the owner throughout the bridge lifetime.
+            let device = &*self.device.get();
+            for i in 0..N {
+                (&mut *device.samples[i][h].get())[0] = if source == i { 1. } else { 0. };
+                *self.stream.buffers[N + i].halves[h].cast::<f32>() =
+                    if source == 2 * N + i { 1. } else { 0. };
+            }
+            ((*device.callback).switch)(h as i32, 1);
+            let capture = CAPTURE.take().unwrap_or([0.; N]);
+            let mut result = [0.; 96];
+            for i in 0..N {
+                result[i] = *self.stream.buffers[i].halves[h].cast::<f32>();
+                result[N + i] = (&*device.samples[N + i][h].get())[0];
+                result[2 * N + i] = capture[i];
+            }
+            Ok(result)
+        }
+    }
+}
+
+fn simulated_device(hz: u32, frames: usize) -> (Rc<[Ptr; 24]>, Rc<UnsafeCell<Device>>) {
+    let mut table = Box::new([null_mut(); 24]);
+    for (i, p) in [
+        (1, reference as Ptr),
+        (2, reference as Ptr),
+        (3, init as Ptr),
+        (11, sizes as Ptr),
+        (7, ok as Ptr),
+        (8, ok as Ptr),
+        (9, channels as Ptr),
+        (10, latency as Ptr),
+        (12, can_rate as Ptr),
+        (13, rate as Ptr),
+        (14, set_rate as Ptr),
+        (18, info as Ptr),
+        (19, create as Ptr),
+        (20, ok as Ptr),
+    ] {
+        table[i] = p
+    }
+    let table = Rc::new(*table);
+    let device = Rc::new(UnsafeCell::new(Device {
+        table: table.as_ptr(),
+        hz,
+        frames,
+        callback: null_mut(),
+        samples: (0..N * 2)
+            .map(|_| std::array::from_fn(|_| UnsafeCell::new(vec![0.; frames])))
+            .collect(),
+    }));
+
+    (table, device)
+}
+
+unsafe extern "system" fn can_rate(_: Ptr, hz: f64) -> i32 {
+    if hz == 44100. || hz == 48000. {
+        0
+    } else {
+        -995
+    }
+}
+unsafe extern "system" fn set_rate(p: Ptr, hz: f64) -> i32 {
+    (*p.cast::<Device>()).hz = hz as u32;
+    0
+}
+#[cfg(test)]
+pub(crate) fn check_tool() {
+    let mut bytes = vec![255u8; 5 * 0x8128];
+    for (i, b) in bytes.chunks_exact_mut(0x8128).enumerate() {
+        for (c, n) in b
+            .chunks_exact_mut(4)
+            .zip([0x404a7f, 0x8128, i as u32 + 1, 256])
+        {
+            c.copy_from_slice(&n.to_le_bytes());
+        }
+        b[0x8010..].fill(0);
+    }
+    for (inputs, outputs, hz) in [(0, 2, 44100), (2, 0, 44100), (3, 7, 44100), (7, 3, 96000)] {
+        let (_table, d) = simulated_device(48000, 256);
+        let cfg = ToolConfig {
+            inputs,
+            outputs,
+            hz,
+            frames: 256,
+            strict: true,
+            allow32: true,
+        };
+        unsafe {
+            let bridge = Bridge::new(
+                d.get().cast(),
+                Profile::parse(bytes.clone()).unwrap(),
+                inputs.max(outputs),
+            )
+            .unwrap();
+            let result = Standalone::prepare(bridge, null_mut(), cfg);
+            if hz == 96000 {
+                assert!(matches!(result, Err(Error::Driver(12, -995))));
+                continue;
+            }
+            let mut stream = result.unwrap();
+            assert_eq!(stream.rate(), 44100.);
+            assert_eq!(stream.pcm_bits, 32);
+            assert_eq!(stream.buffers.len(), inputs + outputs);
+            assert_eq!(stream.poll().unwrap().blocks, 0);
+            stream.begin().unwrap();
+            stream.test_signal(true, false).unwrap();
+            ((*(*d.get()).callback).switch)(0, 1);
+            assert_eq!(stream.poll().unwrap().blocks, 1);
+            if outputs != 0 {
+                assert!((&*(&(*d.get()).samples)[N][0].get())[1] > 0.);
+            }
+        }
+    }
+}

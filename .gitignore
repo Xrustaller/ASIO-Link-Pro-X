@@ -1,0 +1,50 @@
+# Cargo, MSVC and Inno Setup outputs
+/target/
+**/target/
+/desktop/Output/
+*.pdb
+*.ilk
+*.obj
+*.res
+*.exe
+*.dll
+*.msi
+*.zip
+
+# Optional external driver package
+/vendor/
+*.sys
+*.cat
+*.inf
+
+# Settings, routing, recordings and diagnostics
+*.oas
+*.alp
+*.daw
+Tool.bin
+Language.txt
+*.flac
+*.wav
+*.pcm
+*.log
+*.dmp
+*.tmp
+
+# Local tools and secrets
+/.cargo/config.toml
+/.venv/
+__pycache__/
+*.py[cod]
+.vs/
+.vscode/
+.idea/
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+Thumbs.db
+Desktop.ini
+.DS_Store

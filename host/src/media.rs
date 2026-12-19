@@ -1,0 +1,364 @@
+//! Desktop audio ports. Disk and socket calls run only on worker threads.
+use super::*;
+use asio_link_core::oas::Profile;
+use std::sync::{
+    atomic::{AtomicU64, AtomicU8},
+    mpsc::{sync_channel, Receiver, SyncSender},
+    Arc,
+};
+use std::{io, thread, time::Duration};
+mod flac;
+pub mod net;
+mod resample;
+pub struct Sender {
+    free: Receiver<Vec<f64>>,
+    ready: SyncSender<Vec<f64>>,
+    pub lost: Arc<AtomicU64>,
+}
+pub struct Reader {
+    ready: Receiver<Vec<f64>>,
+    free: SyncSender<Vec<f64>>,
+}
+fn pool(size: usize, count: usize) -> (Sender, Reader) {
+    let (a, b) = sync_channel(count);
+    let (c, d) = sync_channel(count);
+    for _ in 0..count {
+        a.send(vec![0.; size]).unwrap()
+    }
+    (
+        Sender {
+            free: b,
+            ready: c,
+            lost: Arc::default(),
+        },
+        Reader { ready: d, free: a },
+    )
+}
+impl Sender {
+    fn push(&self, s: &[f64]) {
+        use std::sync::mpsc::{TryRecvError, TrySendError};
+        match self.free.try_recv() {
+            Ok(mut buf) => {
+                let n = s.len().min(buf.len());
+                buf[..n].copy_from_slice(&s[..n]);
+                match self.ready.try_send(buf) {
+                    Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                    Err(TrySendError::Full(_)) => (),
+                }
+            }
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => (),
+        }
+        self.lost.fetch_add(1, Ordering::Relaxed);
+    }
+}
+pub struct Job {
+    state: Arc<AtomicU8>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<io::Result<()>>>,
+    lost: Arc<AtomicU64>,
+}
+impl Job {
+    fn spawn(
+        lost: Arc<AtomicU64>,
+        work: impl FnOnce(&AtomicBool, &AtomicU8) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let state = Arc::new(AtomicU8::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, t) = (state.clone(), stop.clone());
+        let worker = thread::Builder::new()
+            .name("asio-media".into())
+            .spawn(move || {
+                let result = work(&t, &s);
+                if result.is_err() {
+                    s.store(3, Ordering::Release)
+                }
+                result
+            })?;
+        Ok(Self {
+            state,
+            stop,
+            worker: Some(worker),
+            lost,
+        })
+    }
+    pub fn status(&self) -> u8 {
+        self.state.load(Ordering::Acquire)
+    }
+    pub fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
+    }
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release)
+    }
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(w) = self.worker.take() {
+            w.join().map_err(|_| io::Error::other("media worker"))??
+        }
+        Ok(())
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+pub(crate) struct Plan([Matrix; 4]);
+impl Plan {
+    pub fn new(p: &Profile) -> Result<Self> {
+        let m = |g, k| Matrix::from_profile(p, g, k, g == 5).map_err(|_| Error::InvalidConfig);
+        Ok(Self([m(4, 0)?, m(4, 1)?, m(5, 0)?, m(5, 1)?]))
+    }
+}
+pub(crate) struct Ports {
+    pub plan: Plan,
+    secondary: Option<Box<Ports>>,
+    looping: Option<Loop>,
+    delay: usize,
+    wait: usize,
+    first: Option<Vec<f64>>,
+    record: Option<Sender>,
+    clock: Arc<AtomicU64>,
+    input: Option<Reader>,
+    rebuffer: Option<(SyncSender<Sender>, Arc<AtomicU64>)>,
+    output: Option<Sender>,
+    scratch: Vec<f64>,
+    out: Vec<f64>,
+    f: usize,
+}
+impl Ports {
+    pub fn new(plan: Plan, f: usize, n: usize) -> Result<Self> {
+        Ok(Self {
+            plan,
+            secondary: None,
+            looping: None,
+            delay: 0,
+            wait: 0,
+            first: None,
+            record: None,
+            clock: Arc::default(),
+            input: None,
+            rebuffer: None,
+            output: None,
+            scratch: zeros(f * n.max(16))?,
+            out: zeros(f * 16)?,
+            f,
+        })
+    }
+    pub(crate) fn loop_samples(&mut self) -> Option<&mut [f64]> {
+        self.looping.as_mut().map(|l| l.last.as_mut_slice())
+    }
+    pub fn receive(
+        &mut self,
+        host: &mut [f64],
+        driver: &mut [f64],
+        meter: Option<&mut bridge::Meter>,
+    ) {
+        if let Some(l) = &mut self.looping {
+            l.mix(self.f, host, driver);
+        }
+        if let Some(net) = &mut self.secondary {
+            net.receive(host, driver, None);
+        }
+        let Some(r) = &self.input else { return };
+        self.clock.fetch_add(self.f as u64, Ordering::Relaxed);
+        if self.first.is_none() {
+            if let Ok(b) = r.ready.try_recv() {
+                self.first = Some(b);
+                self.wait = self.delay;
+            } else {
+                return;
+            }
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
+        self.delay = 0;
+        let buf = self.first.take().unwrap();
+        self.plan.mix(self.f, &buf, host, driver, &mut self.scratch);
+        if let Some(m) = meter {
+            m.record(&buf, self.f);
+        }
+        let _ = r.free.try_send(buf);
+    }
+    pub fn send(&mut self, host: &[f64], driver: &[f64], meter: Option<&mut bridge::Meter>) {
+        if let Some(l) = &mut self.looping {
+            // The previous block has already been consumed. Add this host's
+            // contribution to this block's completed client returns (x64 18001aeae).
+            l.plan
+                .combine(self.f, host, driver, &mut l.scratch, &mut l.local);
+            for (dst, x) in l.last.iter_mut().zip(&l.local) {
+                *dst += *x;
+            }
+        }
+        if let Some(net) = &mut self.secondary {
+            net.send(host, driver, None);
+        }
+        if let Some(rec) = &self.record {
+            rec.push(driver)
+        }
+        let Some(o) = &self.output else { return };
+        self.plan
+            .combine(self.f, host, driver, &mut self.scratch, &mut self.out);
+        for x in &mut self.out {
+            *x = x.clamp(-1., 1.)
+        }
+        o.push(&self.out);
+        if let Some(m) = meter {
+            m.record(&self.out, self.f);
+        }
+    }
+}
+pub(crate) const LOOP_CHANNELS: usize = 64;
+pub(crate) struct Loop {
+    plan: Plan,
+    pub(crate) last: Vec<f64>,
+    scratch: Vec<f64>,
+    local: Vec<f64>,
+}
+impl Loop {
+    pub(crate) fn new(p: &Profile, f: usize) -> Result<Self> {
+        let size = LOOP_CHANNELS.checked_mul(f).ok_or(Error::Allocation)?;
+        Ok(Self {
+            plan: Plan::new(p)?,
+            last: zeros(size)?,
+            scratch: zeros(size)?,
+            local: zeros(size)?,
+        })
+    }
+    pub(crate) fn mix(&mut self, f: usize, host: &mut [f64], driver: &mut [f64]) {
+        self.plan
+            .mix(f, &self.last, host, driver, &mut self.scratch)
+    }
+    pub(crate) fn render(&mut self, f: usize, host: &[f64], driver: &[f64]) {
+        self.plan
+            .combine(f, host, driver, &mut self.scratch, &mut self.last)
+    }
+}
+impl Plan {
+    fn mix(&self, f: usize, b: &[f64], host: &mut [f64], driver: &mut [f64], scratch: &mut [f64]) {
+        for (m, dst) in self.0[..2].iter().zip([host, driver]) {
+            let tmp = &mut scratch[..dst.len()];
+            if m.render(f, b, tmp).is_ok() {
+                for (x, y) in dst.iter_mut().zip(tmp) {
+                    *x += *y
+                }
+            }
+        }
+    }
+    fn combine(
+        &self,
+        f: usize,
+        host: &[f64],
+        driver: &[f64],
+        scratch: &mut [f64],
+        out: &mut [f64],
+    ) {
+        let tmp = &mut scratch[..out.len()];
+        if self.0[2].render(f, host, out).is_err() || self.0[3].render(f, driver, tmp).is_err() {
+            out.fill(0.);
+            return;
+        }
+        for (x, y) in out.iter_mut().zip(tmp) {
+            *x += *y
+        }
+    }
+}
+impl Standalone {
+    /// Current LOOPER OUT is the next LOOPER IN. Read on the control thread.
+    pub fn looper_signal(&self) -> u64 {
+        self.port(|p| {
+            p.looping
+                .as_ref()
+                .map_or(0, |l| bridge::active(&l.last, p.f))
+        })
+    }
+    pub fn looper(&self, profile: Option<&Profile>) -> Result<()> {
+        let next = if let Some(p) = profile {
+            Some(Loop::new(p, self.frames() as usize)?)
+        } else {
+            None
+        };
+        drop(self.port(|p| std::mem::replace(&mut p.looping, next)));
+        Ok(())
+    }
+    pub fn secondary(&self, profile: Option<&Profile>) -> Result<()> {
+        let next = if let Some(p) = profile {
+            Some(Box::new(Ports::new(
+                Plan::new(p)?,
+                self.frames() as usize,
+                self.width(),
+            )?))
+        } else {
+            None
+        };
+        drop(self.port(|p| std::mem::replace(&mut p.secondary, next)));
+        Ok(())
+    }
+
+    fn port<T>(&self, change: impl FnOnce(&mut Ports) -> T) -> T {
+        let mut graph = GRAPH.lock().unwrap_or_else(|e| e.into_inner());
+        change(
+            graph
+                .as_mut()
+                .unwrap()
+                .client
+                .as_mut()
+                .unwrap()
+                .ports
+                .as_mut()
+                .unwrap(),
+        )
+    }
+    pub fn record(&self, path: &std::path::Path) -> io::Result<Job> {
+        let f = self.frames() as usize;
+        let n = self.width().min(8);
+        let rate = self.rate() as u32;
+        if !(16..=65535).contains(&f) || rate == 0 || rate > 655350 {
+            return Err(io::Error::other(crate::tr!(
+                "Недопустимый формат FLAC",
+                "Invalid FLAC format"
+            )));
+        }
+        let mut file = flac::File::create(path, n, rate, f)?;
+        let (tx, rx) = pool(f * n, (rate as usize / f).clamp(4, 256));
+        let job = Job::spawn(tx.lost.clone(), move |stop, state| {
+            state.store(1, Ordering::Release);
+            loop {
+                match rx.ready.recv_timeout(Duration::from_millis(20)) {
+                    Ok(b) => {
+                        file.write(&b)?;
+                        let _ = rx.free.try_send(b);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        if !stop.load(Ordering::Acquire) =>
+                    {
+                        continue
+                    }
+                    Err(_) => break,
+                }
+                if stop.load(Ordering::Acquire) {
+                    while let Ok(b) = rx.ready.try_recv() {
+                        file.write(&b)?;
+                    }
+                    break;
+                }
+            }
+            file.finish()
+        })?;
+        drop(self.port(|p| p.record.replace(tx)));
+        Ok(job)
+    }
+    pub fn stop_record(&self) {
+        drop(self.port(|p| p.record.take()));
+    }
+    pub fn stop_net(&self, input: bool) {
+        if input {
+            drop(self.port(|p| (p.input.take(), p.first.take(), p.rebuffer.take())))
+        } else {
+            drop(self.port(|p| p.output.take()))
+        }
+    }
+}

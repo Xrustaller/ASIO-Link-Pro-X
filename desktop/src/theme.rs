@@ -1,0 +1,409 @@
+use super::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::{
+    Graphics::Dwm::*,
+    UI::Controls::{
+        SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+        ODT_BUTTON, ODT_COMBOBOX, ODT_MENU,
+    },
+};
+const PANEL: u32 = 0x151d29;
+const FIELD: u32 = 0x1d2a39;
+const ACTIVE: u32 = 0x21483f;
+
+pub unsafe fn icon(px: i32) -> HICON {
+    let Ok(module) = GetModuleHandleW(None) else {
+        return HICON::default();
+    };
+    LoadImageW(
+        Some(HINSTANCE(module.0)),
+        PCWSTR(101usize as *const u16),
+        IMAGE_ICON,
+        px,
+        px,
+        LR_SHARED,
+    )
+    .map(|h| HICON(h.0))
+    .unwrap_or_default()
+}
+pub unsafe fn caption(w: HWND) {
+    for (kind, px) in [(ICON_SMALL, 16), (ICON_BIG, 32)] {
+        let image = icon(px);
+        SendMessageW(
+            w,
+            WM_SETICON,
+            Some(WPARAM(kind as usize)),
+            Some(LPARAM(image.0 as isize)),
+        );
+    }
+    let dark = 1i32;
+    let _ = DwmSetWindowAttribute(
+        w,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (&dark as *const i32).cast(),
+        4,
+    );
+    let bg = color(PANEL);
+    let _ = DwmSetWindowAttribute(w, DWMWA_CAPTION_COLOR, (&bg as *const COLORREF).cast(), 4);
+}
+thread_local! { static ITEMS: RefCell<Vec<String>> = const {RefCell::new(Vec::new())}; }
+pub unsafe fn popup(w: HWND, items: Vec<String>) -> Option<usize> {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    popup_at(w, items, pt)
+}
+pub unsafe fn popup_at(w: HWND, items: Vec<String>, pt: POINT) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let m = CreatePopupMenu().ok()?;
+    let brush = CreateSolidBrush(color(PANEL));
+    let _ = SetMenuInfo(
+        m,
+        &MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND,
+            hbrBack: brush,
+            ..Default::default()
+        },
+    );
+    for (i, s) in items.iter().enumerate() {
+        if s.is_empty() {
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            continue;
+        }
+        let _ = AppendMenuW(m, MF_STRING, i + 1, &HSTRING::from(s.replace('&', "&&")));
+        let _ = SetMenuItemInfoW(
+            m,
+            i as u32,
+            true,
+            &MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE,
+                fType: MFT_OWNERDRAW,
+                ..Default::default()
+            },
+        );
+    }
+    let old = ITEMS.replace(items);
+    let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, None, w, None).0;
+    ITEMS.replace(old);
+    let _ = DestroyMenu(m);
+    let _ = DeleteObject(brush.into());
+    (n > 0).then(|| n as usize - 1)
+}
+fn menu_text(id: u32) -> Vec<u16> {
+    ITEMS.with(|items| {
+        items
+            .borrow()
+            .get(id.wrapping_sub(1) as usize)
+            .map(|s| s.encode_utf16().collect())
+            .unwrap_or_default()
+    })
+}
+unsafe fn menu_font(w: HWND) -> HFONT {
+    CreateFontW(
+        -scale(w, 13),
+        0,
+        0,
+        0,
+        500,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        0,
+        w!("Segoe UI"),
+    )
+}
+unsafe fn scale(w: HWND, x: i32) -> i32 {
+    x * GetDpiForWindow(w).max(96) as i32 / 96
+}
+unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
+    let dc = d.hDC;
+    let saved = SaveDC(dc);
+    let button = d.CtlType == ODT_BUTTON;
+    let menu = d.CtlType == ODT_MENU;
+    let font = if menu {
+        menu_font(w)
+    } else {
+        HFONT(SendMessageW(d.hwndItem, WM_GETFONT, None, None).0 as _)
+    };
+    let _ = SelectObject(dc, font.into());
+    let mut text = if menu {
+        menu_text(d.itemID)
+    } else if button {
+        let mut b = [0u16; 256];
+        let n = GetWindowTextW(d.hwndItem, &mut b);
+        b[..n as usize].to_vec()
+    } else {
+        let id = WPARAM(d.itemID as usize);
+        let len = SendMessageW(d.hwndItem, CB_GETLBTEXTLEN, Some(id), None).0;
+        if len < 0 {
+            Vec::new()
+        } else {
+            let mut b = vec![0u16; len as usize + 1];
+            SendMessageW(
+                d.hwndItem,
+                CB_GETLBTEXT,
+                Some(id),
+                Some(LPARAM(b.as_mut_ptr() as isize)),
+            );
+            b.truncate(len as usize);
+            b
+        }
+    };
+    let disabled = d.itemState.0 & ODS_DISABLED.0 != 0;
+    let active = !disabled && (d.itemState.0 & ODS_SELECTED.0 != 0);
+    let focus = d.itemState.0 & ODS_FOCUS.0 != 0;
+    let primary = button && d.CtlID == 1 && !disabled && !active;
+    let bg = if primary {
+        MINT
+    } else if active {
+        ACTIVE
+    } else if menu {
+        PANEL
+    } else {
+        FIELD
+    };
+    let fg = if disabled {
+        0x8190a4
+    } else if primary {
+        BG
+    } else if active {
+        MINT
+    } else {
+        TEXT
+    };
+    let mut r = d.rcItem;
+    let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
+    let _ = SelectObject(dc, GetStockObject(DC_PEN));
+    let _ = SetDCBrushColor(dc, color(if button { PANEL } else { bg }));
+    FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+    if button {
+        let _ = SetDCBrushColor(dc, color(bg));
+        let _ = SetDCPenColor(
+            dc,
+            color(if focus {
+                TEXT
+            } else if primary {
+                MINT
+            } else {
+                0x35485c
+            }),
+        );
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 7, 7);
+    } else {
+        r.left += scale(w, if menu { 12 } else { 5 });
+        r.right -= scale(w, 4);
+    }
+    let _ = SetBkMode(dc, TRANSPARENT);
+    let _ = SetTextColor(dc, color(fg));
+    if !text.is_empty() {
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut r,
+            DT_NOPREFIX
+                | DT_SINGLELINE
+                | DT_VCENTER
+                | DT_END_ELLIPSIS
+                | if button { DT_CENTER } else { DT_LEFT },
+        );
+    }
+    let _ = RestoreDC(dc, saved);
+    if menu {
+        let _ = DeleteObject(font.into());
+    }
+}
+pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
+    match msg {
+        WM_INITDIALOG => {
+            caption(w);
+            for id in 1..=102 {
+                if let Ok(child) = GetDlgItem(Some(w), id) {
+                    if (10..=15).contains(&id) {
+                        let _ = SetWindowSubclass(child, Some(combo), 1, 0);
+                    }
+                    let _ = SetWindowTheme(child, w!("DarkMode_Explorer"), PCWSTR::null());
+                }
+            }
+            None
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
+        | WM_CTLCOLORLISTBOX => {
+            let dc = HDC(wp.0 as _);
+            let bg = if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+                FIELD
+            } else {
+                PANEL
+            };
+            let _ = SetBkColor(dc, color(bg));
+            let heading =
+                msg == WM_CTLCOLORSTATIC && (90..=92).contains(&GetDlgCtrlID(HWND(lp.0 as _)));
+            let _ = SetTextColor(dc, color(if heading { MINT } else { TEXT }));
+            let _ = SetDCBrushColor(dc, color(bg));
+            Some(GetStockObject(DC_BRUSH).0 as isize)
+        }
+        WM_MEASUREITEM if lp.0 != 0 => {
+            let m = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
+            if m.CtlType == ODT_MENU {
+                let dc = GetDC(Some(w));
+                let font = menu_font(w);
+                let old = SelectObject(dc, font.into());
+                let mut size = windows::Win32::Foundation::SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &menu_text(m.itemID), &mut size);
+                let _ = SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                ReleaseDC(Some(w), dc);
+                m.itemWidth = (size.cx + scale(w, 24)).max(scale(w, 100)) as u32;
+                m.itemHeight = scale(w, 26) as u32;
+            } else if m.CtlType == ODT_COMBOBOX {
+                m.itemHeight = scale(w, 20) as u32;
+            } else {
+                return None;
+            }
+            Some(1)
+        }
+        WM_DRAWITEM if lp.0 != 0 => {
+            let d = &*(lp.0 as *const DRAWITEMSTRUCT);
+            if !matches!(d.CtlType, ODT_MENU | ODT_BUTTON | ODT_COMBOBOX) {
+                return None;
+            }
+            draw(w, d);
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn combo(
+    w: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(w, Some(combo), id);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PRINT | WM_PRINTCLIENT | WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = if msg == WM_PAINT {
+                BeginPaint(w, &mut ps)
+            } else {
+                HDC(wp.0 as _)
+            };
+            let saved = SaveDC(dc);
+            let mut r = RECT::default();
+            let _ = GetClientRect(w, &mut r);
+            let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
+            let _ = SelectObject(dc, GetStockObject(DC_PEN));
+            let _ = SetDCBrushColor(dc, color(PANEL));
+            FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+            let _ = SetDCBrushColor(dc, color(FIELD));
+            let _ = SetDCPenColor(dc, color(if GetFocus() == w { MINT } else { 0x35485c }));
+            let _ = RoundRect(dc, 0, 0, r.right, r.bottom, 6, 6);
+            let font = SendMessageW(w, WM_GETFONT, None, None);
+            let _ = SelectObject(dc, HFONT(font.0 as _).into());
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(
+                dc,
+                color(if IsWindowEnabled(w).as_bool() {
+                    TEXT
+                } else {
+                    DIM
+                }),
+            );
+            let mut label = [0u16; 512];
+            let n = GetWindowTextW(w, &mut label) as usize;
+            r.left = scale(w, 7);
+            r.right -= scale(w, 21);
+            if n > 0 {
+                DrawTextW(
+                    dc,
+                    &mut label[..n],
+                    &mut r,
+                    DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
+            let x = r.right + scale(w, 10);
+            let y = r.bottom / 2;
+            let _ = SetDCPenColor(dc, color(DIM));
+            let _ = MoveToEx(dc, x - 4, y - 2, None);
+            let _ = LineTo(dc, x, y + 2);
+            let _ = LineTo(dc, x + 5, y - 3);
+            let _ = RestoreDC(dc, saved);
+            if msg == WM_PAINT {
+                let _ = EndPaint(w, &ps);
+            }
+            return LRESULT(0);
+        }
+        _ => (),
+    }
+    let result = DefSubclassProc(w, msg, wp, lp);
+    if matches!(
+        msg,
+        WM_SETFOCUS
+            | WM_KILLFOCUS
+            | CB_SETCURSEL
+            | WM_ENABLE
+            | WM_KEYDOWN
+            | WM_LBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_COMMAND
+    ) {
+        let _ = InvalidateRect(Some(w), None, false);
+    }
+    result
+}
+
+#[cfg(test)]
+pub unsafe fn test_menu(w: HWND) {
+    let old = ITEMS.replace(vec!["ASIO DRIVER IN".into()]);
+    let mut m = MEASUREITEMSTRUCT {
+        CtlType: ODT_MENU,
+        itemID: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        SendMessageW(w, WM_MEASUREITEM, None, Some(LPARAM((&raw mut m) as isize))).0,
+        1
+    );
+    assert!(m.itemHeight >= 26 && m.itemWidth >= 100);
+    let screen = GetDC(Some(w));
+    let dc = CreateCompatibleDC(Some(screen));
+    let bmp = CreateCompatibleBitmap(screen, m.itemWidth as i32, m.itemHeight as i32);
+    let prev = SelectObject(dc, bmp.into());
+    let mut d = DRAWITEMSTRUCT {
+        CtlType: ODT_MENU,
+        itemID: 1,
+        hDC: dc,
+        rcItem: RECT {
+            left: 0,
+            top: 0,
+            right: m.itemWidth as i32,
+            bottom: m.itemHeight as i32,
+        },
+        ..Default::default()
+    };
+    for bg in [PANEL, ACTIVE] {
+        assert_eq!(
+            SendMessageW(w, WM_DRAWITEM, None, Some(LPARAM((&raw mut d) as isize))).0,
+            1
+        );
+        assert_eq!(GetPixel(dc, 1, 1), color(bg));
+        d.itemState = ODS_SELECTED;
+    }
+    let _ = SelectObject(dc, prev);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(dc);
+    ReleaseDC(Some(w), screen);
+    ITEMS.replace(old);
+}

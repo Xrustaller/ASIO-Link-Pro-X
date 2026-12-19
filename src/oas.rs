@@ -1,0 +1,344 @@
+use crate::matrix::Matrix;
+// ASIO Link Pro 2.4.4.2 OAS. Preserve unknown fields and inactive cells verbatim.
+const SIZE: usize = 0x8128;
+const MAGIC: u32 = 0x404a7f;
+fn word(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap())
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub group: u32,
+    pub bank: u8,
+    pub row: u8,
+    pub column: u8,
+    pub level: i32,
+}
+/// The original save loop (18003c599..18003c7bf) appends optional pairs.
+/// With the looper flag, both extra slots can point to the last output
+/// record. Never invent looper routes for these repeated group 5 blocks.
+pub struct Document {
+    pub main: Profile,
+    pub extra: Vec<u8>,
+}
+impl Document {
+    pub fn parse(mut bytes: Vec<u8>) -> Result<Self, &'static str> {
+        if bytes.len() % SIZE != 0 || !matches!(bytes.len() / SIZE, 5 | 7 | 9) {
+            return Err("Invalid OAS length");
+        }
+        let extra = bytes.split_off(5 * SIZE);
+        let main = Profile::parse(bytes)?;
+        let mut ids = Vec::new();
+        for b in extra.chunks_exact(SIZE) {
+            if word(b) != MAGIC || word(&b[4..]) != SIZE as u32 {
+                return Err("Invalid OAS extension");
+            }
+            ids.push(word(&b[8..]));
+        }
+        if !matches!(
+            ids.as_slice(),
+            [] | [5, 5] | [6, 7] | [8, 9] | [6, 7, 8, 9] | [5, 5, 8, 9]
+        ) {
+            return Err("Unexpected OAS extension groups");
+        }
+        Ok(Self { main, extra })
+    }
+    pub fn has_looper(&self) -> bool {
+        self.extra
+            .chunks_exact(2 * SIZE)
+            .any(|b| word(&b[8..]) == 6)
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = self.main.0;
+        bytes.extend(self.extra);
+        bytes
+    }
+    pub fn auxiliary(self, network: bool) -> Result<Profile, &'static str> {
+        if self.extra.is_empty() {
+            return Ok(self.main);
+        }
+        let id = if network { 8 } else { 6 };
+        let pair = self
+            .extra
+            .chunks_exact(2 * SIZE)
+            .find(|b| word(&b[8..]) == id)
+            .ok_or("Missing auxiliary group pair")?;
+        let mut out = self.main.0;
+        for block in out.chunks_exact_mut(SIZE) {
+            let g = word(&block[8..]);
+            if matches!(g, 4 | 5) {
+                let start = (g - 4) as usize * SIZE;
+                block.copy_from_slice(&pair[start..start + SIZE]);
+                block[8..12].copy_from_slice(&g.to_le_bytes());
+            }
+        }
+        Profile::parse(out)
+    }
+}
+pub struct Profile(Vec<u8>);
+impl Profile {
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, &'static str> {
+        if bytes.len() != 5 * SIZE {
+            return Err("Expected five 0x8128-byte OAS records");
+        }
+        let mut seen = [false; 6];
+        for block in bytes.chunks_exact(SIZE) {
+            if word(block) != MAGIC || word(&block[4..]) != SIZE as u32 {
+                return Err("Unsupported OAS header");
+            }
+            let group = word(&block[8..]) as usize;
+            if !(1..=5).contains(&group) || seen[group] {
+                return Err("Invalid or repeated OAS group");
+            }
+            seen[group] = true;
+        }
+        Ok(Self(bytes))
+    }
+    pub fn group_level(&self, group: u32) -> Option<i32> {
+        self.0
+            .chunks_exact(SIZE)
+            .find(|b| word(&b[8..]) == group)
+            .map(|b| word(&b[12..]) as i32)
+    }
+    /// WDM timing arrays start at offset 0x80a8 in each OAS group.
+    pub fn wdm_offsets(&self, group: u32, rate: u32) -> Option<[i32; 16]> {
+        let divisor = match group {
+            2 => -1000.,
+            3 => 1000.,
+            _ => return None,
+        };
+        let block = self.0.chunks_exact(SIZE).find(|b| word(&b[8..]) == group)?;
+        let mut offsets = [0; 16];
+        for (i, offset) in offsets.iter_mut().enumerate() {
+            let start = 0x80a8 + i * 8;
+            let ms = f64::from_le_bytes(block[start..start + 8].try_into().ok()?);
+            let frames = (rate as f64 * ms / divisor).trunc();
+            if !(i32::MIN as f64..=i32::MAX as f64).contains(&frames) {
+                return None;
+            }
+            *offset = frames as i32;
+        }
+        Some(offsets)
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn routes(&self) -> impl Iterator<Item = Route> + '_ {
+        Self::block_routes(&self.0)
+    }
+    /// Iterate matrices in a sequence of OAS group records, including auxiliary racks.
+    pub fn block_routes(bytes: &[u8]) -> impl Iterator<Item = Route> + '_ {
+        bytes.chunks_exact(SIZE).flat_map(|b| {
+            let group = word(&b[8..]);
+            b[16..0x8010]
+                .chunks_exact(4)
+                .enumerate()
+                .filter_map(move |(i, v)| {
+                    let level = word(v) as i32;
+                    (level >= 0).then_some(Route {
+                        group,
+                        bank: (i / 4096) as u8,
+                        row: ((i / 64) % 64) as u8,
+                        column: (i % 64) as u8,
+                        level,
+                    })
+                })
+        })
+    }
+    pub fn set(&mut self, r: Route) -> Result<(), &'static str> {
+        if r.bank > 1 || r.row >= 64 || r.column >= 64 || r.level < -1 {
+            return Err("Invalid route");
+        }
+        let b = self
+            .0
+            .chunks_exact_mut(SIZE)
+            .find(|b| word(&b[8..]) == r.group)
+            .ok_or("Unknown group")?;
+        let i = 16 + 4 * (r.bank as usize * 4096 + r.row as usize * 64 + r.column as usize);
+        b[i..i + 4].copy_from_slice(&r.level.to_le_bytes());
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Vec<u8> {
+        let mut data = vec![255; 5 * SIZE];
+        for (i, b) in data.chunks_exact_mut(SIZE).enumerate() {
+            b[..4].copy_from_slice(&MAGIC.to_le_bytes());
+            b[4..8].copy_from_slice(&(SIZE as u32).to_le_bytes());
+            b[12..16].copy_from_slice(&256i32.to_le_bytes());
+            b[8..12].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        }
+        data
+    }
+    #[test]
+    fn integer_group_volume_and_shared_input() {
+        let mut bytes = fixture();
+        bytes[12..16].copy_from_slice(&129i32.to_le_bytes());
+        let mut p = Profile::parse(bytes).unwrap();
+        p.set(Route {
+            group: 1,
+            bank: 0,
+            row: 0,
+            column: 0,
+            level: 129,
+        })
+        .unwrap();
+        let mut out = [0.];
+        Matrix::from_profile(&p, 1, 0, false)
+            .unwrap()
+            .render(1, &[1.], &mut out)
+            .unwrap();
+        assert_eq!(out, [65. / 256.]);
+        Matrix::shared_input(&p, 1, 0)
+            .unwrap()
+            .render(1, &[1.], &mut out)
+            .unwrap();
+        assert_eq!(out, [129. / 256.]);
+    }
+    #[test]
+    fn edits_last_cell_without_touching_metadata() {
+        let bytes = fixture();
+        let mut p = Profile::parse(bytes.clone()).unwrap();
+        let r = Route {
+            group: 5,
+            bank: 1,
+            row: 63,
+            column: 63,
+            level: 256,
+        };
+        p.set(r).unwrap();
+        assert_eq!(p.routes().collect::<Vec<_>>(), [r]);
+        assert!(p.set(Route { row: 64, ..r }).is_err());
+        p.set(Route { level: -1, ..r }).unwrap();
+        assert_eq!(p.bytes(), bytes);
+    }
+    #[test]
+    fn malformed_files_rejected() {
+        let mut data = fixture();
+        data[SIZE + 8] = 1;
+        assert!(Profile::parse(data).is_err());
+        assert!(Profile::parse(vec![0; SIZE * 5]).is_err());
+        assert!(Profile::parse(vec![0; SIZE * 5 - 1]).is_err());
+    }
+    #[test]
+    fn short_notification_after_idle() {
+        let mut p = Profile::parse(fixture()).unwrap();
+        let r = Route {
+            group: 2,
+            bank: 0,
+            row: 0,
+            column: 1,
+            level: 256,
+        };
+        p.set(r).unwrap();
+        p.set(Route {
+            row: 1,
+            level: 128,
+            ..r
+        })
+        .unwrap();
+        let m = Matrix::from_profile(&p, 2, 0, false).unwrap();
+        let mut out = [0.; 960];
+        let mut input = [0.; 960];
+        for _ in 0..200 {
+            m.render(480, &input, &mut out).unwrap();
+        }
+        input[0] = 0.5;
+        input[480] = 0.25;
+        m.render(480, &input, &mut out).unwrap();
+        assert_eq!(out[480], 0.625);
+        assert!(out[..480].iter().all(|v| *v == 0.));
+        m.render(480, &[0.; 960], &mut out).unwrap();
+        assert_eq!(out, [0.; 960]);
+    }
+}
+
+impl Matrix {
+    pub fn from_profile(
+        p: &Profile,
+        group: u32,
+        bank: u8,
+        transpose: bool,
+    ) -> Result<Self, &'static str> {
+        Self::compile(p, group, bank, transpose, true)
+    }
+    /// Multi shared input (0x180012100) uses the per-cell value directly.
+    pub fn shared_input(p: &Profile, group: u32, bank: u8) -> Result<Self, &'static str> {
+        Self::compile(p, group, bank, false, false)
+    }
+    fn compile(
+        p: &Profile,
+        group: u32,
+        bank: u8,
+        transpose: bool,
+        apply_master: bool,
+    ) -> Result<Self, &'static str> {
+        let master = p.group_level(group).ok_or("Unknown group")?;
+        if !(1..=5).contains(&group) || bank > 1 {
+            return Err("Invalid bank or group");
+        }
+        let connections = p
+            .routes()
+            .filter(|r| r.group == group && r.bank == bank && r.level > 0)
+            .map(|r| {
+                let (src, dst) = if transpose {
+                    (r.column, r.row)
+                } else {
+                    (r.row, r.column)
+                };
+                // x64 imul and signed division toward zero before gain conversion.
+                let level = if apply_master {
+                    master.wrapping_mul(r.level) / 256
+                } else {
+                    r.level
+                };
+                (src as usize, dst as usize, level as f64 / 256.)
+            })
+            .collect();
+        Ok(Self {
+            connections,
+            idle_gain: if apply_master {
+                master as f64 / 256.
+            } else {
+                1.
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod extended {
+    use super::*;
+    #[test]
+    fn optional_pairs() {
+        let mut bytes = Vec::new();
+        for g in [2u32, 3, 1, 4, 5, 6, 7, 8, 9] {
+            let mut r = vec![255; SIZE];
+            for (dst, n) in r.chunks_exact_mut(4).zip([MAGIC, SIZE as u32, g, 256 + g]) {
+                dst.copy_from_slice(&n.to_le_bytes())
+            }
+            bytes.extend(r);
+        }
+        for (net, id) in [(true, 8), (false, 6)] {
+            let file = Document::parse(bytes.clone()).unwrap();
+            assert_eq!(file.extra, &bytes[5 * SIZE..]);
+            let p = file.auxiliary(net).unwrap();
+            assert_eq!(p.group_level(4), Some(256 + id));
+            assert_eq!(p.group_level(5), Some(257 + id));
+        }
+        for i in [5, 6] {
+            bytes.copy_within(4 * SIZE..5 * SIZE, i * SIZE);
+        }
+        assert!(Document::parse(bytes.clone())
+            .unwrap()
+            .auxiliary(false)
+            .is_err());
+        assert!(Document::parse(bytes.clone())
+            .unwrap()
+            .auxiliary(true)
+            .is_ok());
+        bytes.pop();
+        assert!(Document::parse(bytes).is_err());
+    }
+}

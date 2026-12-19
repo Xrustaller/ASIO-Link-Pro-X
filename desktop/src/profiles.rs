@@ -1,0 +1,321 @@
+use super::*;
+use std::{
+    fs,
+    io::{self, Write},
+    os::windows::ffi::OsStrExt,
+    path::Path,
+};
+use windows::core::GUID;
+
+#[derive(Default)]
+pub struct Library {
+    pub paths: Vec<PathBuf>,
+    last: Option<usize>,
+}
+fn index() -> io::Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::Error::other("LOCALAPPDATA"))?)
+            .join("AsioLinkRust")
+            .join("Profiles.bin"),
+    )
+}
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".asio-{:?}.tmp",
+        GUID::new().map_err(io::Error::other)?
+    ));
+    let mut f = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+fn wide(path: &Path) -> Vec<u8> {
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+fn paths(data: &[u8]) -> io::Result<Vec<PathBuf>> {
+    if data.len() % 2 != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let units: Vec<_> = data
+        .chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    units
+        .split(|&v| v == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(OsString::from_wide(s));
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        })
+        .collect()
+}
+fn same(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+}
+impl Library {
+    fn read(path: &Path) -> io::Result<Self> {
+        let b = match fs::read(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            b => b?,
+        };
+        if b.len() < 12 || &b[..8] != b"ALPROF01" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let last = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+        let paths = paths(&b[12..])?;
+        if last >= paths.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            paths,
+            last: Some(last),
+        })
+    }
+    fn select(&mut self, path: &Path, file: &Path) -> io::Result<()> {
+        let path = std::path::absolute(path)?;
+        let i = self
+            .paths
+            .iter()
+            .position(|p| same(p, &path))
+            .unwrap_or(self.paths.len());
+        if i == self.paths.len() {
+            self.paths.push(path)
+        } else {
+            self.paths[i] = path
+        }
+        self.last = Some(i);
+        let mut b = b"ALPROF01".to_vec();
+        b.extend((i as u32).to_le_bytes());
+        for p in &self.paths {
+            b.extend(wide(p));
+            b.extend([0, 0]);
+        }
+        fs::create_dir_all(file.parent().unwrap())?;
+        replace(file, &b)
+    }
+    fn items(&self, current: Option<&Path>) -> Vec<String> {
+        let mut items = vec![
+            asio_link_host::tr!("Создать", "Create").into(),
+            String::new(),
+        ];
+        for p in &self.paths {
+            let duplicate = self
+                .paths
+                .iter()
+                .any(|q| q != p && q.file_name() == p.file_name());
+            let name = if duplicate {
+                p.display().to_string()
+            } else {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            items.push(if current.is_some_and(|q| same(q, p)) {
+                format!("✓  {name}")
+            } else {
+                name
+            });
+        }
+        if !self.paths.is_empty() {
+            items.push(String::new())
+        }
+        items.push(asio_link_host::tr!("Открыть…", "Open…").into());
+        items
+    }
+}
+pub fn remember(a: &mut App) {
+    if let Some(path) = &a.path {
+        if let Err(e) = index().and_then(|file| a.profiles.select(path, &file)) {
+            a.note = asio_link_host::local_format!("Список профилей · {e}", "Profile list · {e}")
+        }
+    }
+}
+pub fn startup(a: &mut App, file: Option<OsString>, auto: bool) -> bool {
+    restore(a, file, auto, index().and_then(|p| Library::read(&p)))
+}
+fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<Library>) -> bool {
+    match library {
+        Ok(lib) => a.profiles = lib,
+        Err(e) => {
+            a.note = asio_link_host::local_format!("Список профилей · {e}", "Profile list · {e}")
+        }
+    }
+    if let Some(path) = file {
+        match a.load(&PathBuf::from(path)) {
+            Ok(()) => remember(a),
+            Err(e) => a.note = e,
+        }
+        return false;
+    }
+    let Some(i) = a.profiles.last else {
+        return auto;
+    };
+    let path = a.profiles.paths[i].clone();
+    let snapshot = auto.then(|| (a.encode(false).unwrap(), a.driver, a.channels));
+    match a.load(&path) {
+        Ok(()) => {
+            if let Some((bytes, id, n)) = snapshot {
+                if a.driver == id && a.channels == n && a.encode(false).unwrap() == bytes {
+                    return true;
+                }
+                a.note = asio_link_host::tr!(
+                    "Профиль изменён · автозапуск отменён",
+                    "Profile changed · auto start cancelled"
+                )
+                .into();
+            }
+        }
+        Err(e) => {
+            if auto {
+                a.clear_document()
+            }
+            a.note = format!("{} · {e}", path.display());
+        }
+    }
+    false
+}
+pub unsafe fn choose(win: HWND) {
+    let items = app(|a| a.profiles.items(a.path.as_deref()));
+    let last = items.len() - 1;
+    let (l, w, h) = layout(win);
+    let Some((r, _, _, _)) = app(|a| l.controls(a).into_iter().find(|c| c.1 == Action::Profiles))
+    else {
+        return;
+    };
+    let mut pt = POINT {
+        x: r.0 * w / l.w,
+        y: (r.3 + 2) * h / l.h,
+    };
+    let _ = ClientToScreen(win, &mut pt);
+    let Some(i) = theme::popup_at(win, items, pt) else {
+        return;
+    };
+    if i == 0 {
+        if app(|a| a.live.is_some()) {
+            alert(
+                win,
+                asio_link_host::tr!(
+                    "Для создания пустого профиля остановите ASIO.",
+                    "Stop ASIO to create an empty profile."
+                ),
+            );
+            return;
+        }
+        file(win, Action::Create);
+        return;
+    }
+    if i == last {
+        file(win, Action::Open);
+        return;
+    }
+    let path = app(|a| a.profiles.paths.get(i.saturating_sub(2)).cloned());
+    let Some(path) = path else { return };
+    if app(|a| a.path.as_ref().is_some_and(|p| same(p, &path))) || !discard(win) {
+        return;
+    }
+    if let Err(e) = app(|a| {
+        a.load(&path).map(|_| {
+            remember(a);
+            daw::saved(a);
+        })
+    }) {
+        alert(win, &e)
+    }
+}
+
+pub fn client_file(exe: &Path, id: GUID) -> io::Result<PathBuf> {
+    let key = asio_link_host::invite::profile_key(exe)?;
+    Ok(index()?.with_file_name(format!("Client-{key}-{id:?}.bin")))
+}
+pub fn client_path(file: &Path) -> Option<PathBuf> {
+    paths(&fs::read(file).ok()?).ok()?.into_iter().next()
+}
+pub fn save_client(file: &Path, path: &Path) -> io::Result<()> {
+    fs::create_dir_all(file.parent().unwrap())?;
+    replace(file, &wide(path))
+}
+
+#[cfg(test)]
+pub fn roundtrip() {
+    let root = std::env::temp_dir().join(format!("asio-{:?}", GUID::new().unwrap()));
+    let file = root.join("Profiles.bin");
+    let one = root.join("Профиль 1.OAS");
+    let two = root.join("Другая папка").join("Профиль 1.OAS");
+    let mut a = App::new();
+    assert!(!restore(&mut a, None, false, Library::read(&file)));
+    assert!(a.routes.is_empty() && !a.dirty() && a.source.is_none());
+    assert_eq!(
+        a.profiles.items(None),
+        ["Создать", "", asio_link_host::tr!("Открыть…", "Open…")]
+    );
+    fs::create_dir_all(two.parent().unwrap()).unwrap();
+    a.create_profile(&one).unwrap();
+    a.profiles.select(&one, &file).unwrap();
+    a.map(2, 0, false);
+    assert!(!a.routes.is_empty());
+    a.save_current().unwrap();
+    let saved = a.encode(false).unwrap();
+    assert!(!a.dirty());
+    assert!(a.create_profile(&one).is_err());
+    assert_eq!(a.encode(false).unwrap(), saved);
+    a.create_profile(&two).unwrap();
+    assert!(a.routes.is_empty() && !a.dirty() && a.undo.is_empty());
+    a.profiles.select(&two, &file).unwrap();
+    a.load(&one).unwrap();
+    a.profiles.select(&one, &file).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let id = GUID::new().unwrap();
+    // Client identity combines the canonical executable and physical driver.
+    assert_eq!(client_file(&exe, id).ok(), client_file(&exe, id).ok());
+    assert_ne!(
+        client_file(&exe, id).unwrap(),
+        client_file(&exe, GUID::new().unwrap()).unwrap()
+    );
+    let mut again = App::new();
+    assert!(!restore(&mut again, None, false, Library::read(&file)));
+    assert_eq!(again.path.as_ref(), Some(&one));
+    assert_eq!(again.encode(false).unwrap(), saved);
+    let items = again.profiles.items(again.path.as_deref());
+    assert_eq!(items.len(), 6);
+    assert!(items[2].starts_with("✓") && items[3].contains("Другая папка"));
+    assert_eq!(&items[4..], ["", "Открыть…"]);
+    let key = root.join("client.bin");
+    save_client(&key, &one).unwrap();
+    assert_eq!(client_path(&key), Some(one.clone()));
+    let mut empty = App::new();
+    assert!(!restore(&mut empty, None, true, Library::read(&file)));
+    assert!(empty.note.contains("автозапуск"));
+    let mut same = App::new();
+    same.restore_tool(&saved);
+    assert!(restore(&mut same, None, true, Library::read(&file)));
+    assert_eq!(same.path.as_ref(), Some(&one));
+    fs::write(&one, b"changed").unwrap();
+    assert!(again.save_current().is_err());
+    assert_eq!(fs::read(&one).unwrap(), b"changed");
+    fs::remove_file(&one).unwrap();
+    let mut missing = App::new();
+    assert!(!restore(&mut missing, None, false, Library::read(&file)));
+    assert!(missing.path.is_none() && missing.routes.is_empty() && !missing.note.is_empty());
+    fs::remove_file(two).unwrap();
+    fs::remove_file(file).unwrap();
+    fs::remove_file(key).unwrap();
+    fs::remove_dir(root.join("Другая папка")).unwrap();
+    fs::remove_dir(root).unwrap();
+}

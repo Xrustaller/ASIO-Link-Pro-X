@@ -1,0 +1,1 @@
+﻿Close audio applications. Installing ASIOVADPRO may interrupt audio. Changing layouts may require reconfiguring audio devices.

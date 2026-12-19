@@ -1,0 +1,14 @@
+[package]
+name = "asio-link-driver"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { version = "0.101", features = ["Win32_System_LibraryLoader","Win32_UI_WindowsAndMessaging"] }
+asio-link-core = {path = ".."}
+asio-link-host = {path = "../host"}

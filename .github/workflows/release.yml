@@ -1,0 +1,76 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Prepare Windows tools
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python -m pip install -r tests/requirements.txt
+      - name: Build, test and package
+        env:
+          BUNDLE_VAD: ${{ vars.BUNDLE_VAD }}
+        run: |
+          $options = @{}
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $options.Tag = $env:GITHUB_REF_NAME }
+          if ($env:BUNDLE_VAD -eq 'true') {
+            $options.VadRoot = Join-Path $env:RUNNER_TEMP 'ASIOVADPRO'
+            ./fetch-vad.ps1 -Destination $options.VadRoot
+          }
+          ./package-desktop.ps1 @options
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ASIO-Link-Pro-X-x64
+          if-no-files-found: error
+          path: |
+            target/package/ASIO-Link-Pro-X-x64-Setup.exe
+            target/package/ASIO-Link-Pro-X-x64.zip
+            target/package/SHA256SUMS.txt
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: ASIO-Link-Pro-X-x64
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "ASIO Link Pro X $GITHUB_REF_NAME" \
+            ASIO-Link-Pro-X-x64-Setup.exe ASIO-Link-Pro-X-x64.zip SHA256SUMS.txt

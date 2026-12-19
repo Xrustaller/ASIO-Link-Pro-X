@@ -1,0 +1,28 @@
+101 ICON "asiolink.ico"
+1 VERSIONINFO
+FILEVERSION ASIO_VERSION_NUM
+PRODUCTVERSION ASIO_VERSION_NUM
+FILEOS 0x40004
+#ifdef DRIVER_DLL
+FILETYPE 2
+#else
+FILETYPE 1
+#endif
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "ProductName", "ASIO Link Pro X\0"
+   VALUE "FileDescription", "ASIO Link Pro X\0"
+   VALUE "CompanyName", "Xrustaller\0"
+   VALUE "Comments", "Rust port by Xrustaller\0"
+   VALUE "ProductVersion", ASIO_VERSION_TEXT
+   VALUE "FileVersion", ASIO_VERSION_TEXT
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

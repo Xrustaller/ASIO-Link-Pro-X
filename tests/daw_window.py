@@ -1,0 +1,97 @@
+"""Exercise the real DLL and UI on an isolated Win32 desktop without audio or registration."""
+import ctypes as c
+from ctypes import wintypes as w
+import os, shutil, sys, tempfile, time, threading, uuid
+from pathlib import Path
+import subprocess
+
+u=c.WinDLL("user32",use_last_error=True)
+k=c.WinDLL("kernel32",use_last_error=True)
+P=c.c_void_p
+I=c.c_int32
+
+def worker():
+    def guid(s):
+        return (c.c_uint8*16).from_buffer_copy(uuid.UUID(s).bytes_le)
+    def call(obj,i,*args):
+        v=c.cast(obj,c.POINTER(c.POINTER(P)))[0]
+        f=c.WINFUNCTYPE(I,P,*args)(v[i])
+        return lambda *a:f(obj,*a)
+    dll=c.WinDLL(str(Path.cwd()/"asio_link_driver.dll"))
+    cls=guid('7a8e54f6-fd54-4464-91e0-e84b6b5fb0ac')
+    fac=guid('00000001-0000-0000-c000-000000000046')
+    factory=P()
+    assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
+    device=P()
+    assert call(factory,3,P,P,P)(None,cls,c.byref(device))==0 and device
+    u.FindWindowW.restype=P
+    name="AsioLinkProX-"+str(os.getpid())
+    def find():
+        return u.FindWindowW(name,None)
+    assert not find()
+    result=[]
+    thread=threading.Thread(target=lambda:result.append(call(device,3,P)(None)),daemon=True)
+    thread.start()
+    until=time.monotonic()+10
+    while not find() and time.monotonic()<until:
+        time.sleep(.025)
+    hwnd=P(find())
+    assert hwnd.value,"missing DAW window"
+    while not u.IsWindowVisible(hwnd) and time.monotonic()<until:time.sleep(.025)
+    caption=c.create_unicode_buffer(256)
+    u.GetWindowTextW(hwnd,caption,256)
+    assert 'ASIO Link Pro X' in caption.value and Path(sys.executable).name.lower() in caption.value.lower(),caption.value
+    u.ShowWindow(hwnd,0)
+    assert call(device,21)()==0
+    while not u.IsWindowVisible(hwnd) and time.monotonic()<until: time.sleep(.025)
+    assert u.IsWindowVisible(hwnd)
+    # No hardware selected. Cancel the first-run window; init must fail cleanly.
+    assert u.PostMessageW(hwnd,16,0,0)
+    thread.join(6)
+    assert result==[0],result
+    assert not find()
+    assert call(device,2)()==0 and call(factory,2)()==0 and dll.DllCanUnloadNow()==0
+
+class Startup(c.Structure):
+    _fields_=[('cb',w.DWORD),('reserved',P),('desktop',w.LPWSTR),('title',P),
+              ('values',w.DWORD*8),('show',w.WORD),('count',w.WORD),
+              ('bytes',P),('stdin',P),('stdout',P),('stderr',P)]
+class Process(c.Structure):
+    _fields_=[('handle',P),('thread',P),('pid',w.DWORD),('tid',w.DWORD)]
+
+def main():
+    release=Path(os.environ['CARGO_TARGET_DIR'])/'release'
+    with tempfile.TemporaryDirectory(prefix='asio-window-') as name:
+        d=Path(name)
+        shutil.copy(release/'asio-desktop.exe',d/'ASIO Link Pro X.exe')
+        shutil.copy(release/'asio_link_driver.dll',d/'asio_link_driver.dll')
+        os.environ['LOCALAPPDATA']=name
+        desktop='ASIO-test-'+uuid.uuid4().hex
+        u.CreateDesktopW.restype=P
+        desk=u.CreateDesktopW(desktop,None,None,0,0x1ff,None)
+        if not desk:raise c.WinError(c.get_last_error())
+        try:
+            si=Startup()
+            si.cb=c.sizeof(si)
+            si.desktop=desktop
+            pi=Process()
+            args=c.create_unicode_buffer(subprocess.list2cmdline([sys.executable,'-B',str(Path(__file__).resolve()),'worker']))
+            if not k.CreateProcessW(sys.executable,args,None,None,False,0x08000000,None,name,c.byref(si),c.byref(pi)):
+                raise c.WinError(c.get_last_error())
+            k.CloseHandle(P(pi.thread))
+            code=w.DWORD()
+            assert k.WaitForSingleObject(P(pi.handle),75000)==0
+            assert k.GetExitCodeProcess(P(pi.handle),c.byref(code))
+            k.CloseHandle(P(pi.handle))
+            assert code.value==0,(d/'error.txt').read_text() if (d/'error.txt').exists() else code.value
+        finally:
+            u.CloseDesktop(P(desk))
+    print("PASS: ASIO init launches one DAW window, controlPanel restores it, cancel releases COM")
+if __name__=="__main__":
+    if len(sys.argv)>1:
+        try:worker()
+        except BaseException:
+            import traceback
+            Path("error.txt").write_text(traceback.format_exc())
+            raise
+    else:main()
