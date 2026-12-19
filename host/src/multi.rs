@@ -201,6 +201,25 @@ impl Pipe {
     fn put(&self, i: usize, v: u64) {
         self.word(i).store(v, Release)
     }
+    fn capabilities(&self) -> Capabilities {
+        let l = self.get(LIMITS);
+        let o = self.get(OPTIONS);
+        let f = self.frames as i32;
+        if l == 0 {
+            return Capabilities {
+                min: f,
+                max: f,
+                step: -1,
+                rates: 0,
+            };
+        }
+        Capabilities {
+            min: (l >> 32) as i32,
+            max: l as i32,
+            step: o as i32,
+            rates: (o >> 32) as u32,
+        }
+    }
     fn n(&self) -> usize {
         self.channels * self.frames
     }
@@ -277,14 +296,7 @@ impl Peer {
         }
         let rate = ((v >> 32) & 0x7fff_ffff) as u32;
         let size = v as i32;
-        let limits = self.pipe.get(LIMITS);
-        let options = self.pipe.get(OPTIONS);
-        let caps = Capabilities {
-            min: (limits >> 32) as i32,
-            max: limits as i32,
-            step: options as i32,
-            rates: (options >> 32) as u32,
-        };
+        let caps = self.pipe.capabilities();
         let accept = allowed
             && self.primary
             && self.state() == 3
@@ -464,23 +476,7 @@ impl Remote {
         Ok(remote)
     }
     pub fn capabilities(&self) -> Capabilities {
-        let l = self.pipe.get(LIMITS);
-        let o = self.pipe.get(OPTIONS);
-        let f = self.pipe.frames as i32;
-        if l == 0 {
-            return Capabilities {
-                min: f,
-                max: f,
-                step: -1,
-                rates: 0,
-            };
-        }
-        Capabilities {
-            min: (l >> 32) as i32,
-            max: l as i32,
-            step: o as i32,
-            rates: (o >> 32) as u32,
-        }
+        self.pipe.capabilities()
     }
     // Called only during serialized IASIO setup, never from a render callback.
     pub fn request_change(&self, hz: u32, n: i32) -> bool {

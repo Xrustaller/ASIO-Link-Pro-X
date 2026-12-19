@@ -10,6 +10,30 @@ pub fn transfer(
     if src.len() != dst.len() {
         return Err("Channel lengths differ");
     }
+    if meter.is_none() {
+        // Keep the unmetered loop independent of the peak reduction.
+        // Match the x64 operand order even for non-finite samples.
+        #[allow(clippy::assign_op_pattern)]
+        match (add, gain == 1.) {
+            (false, true) => dst.copy_from_slice(src),
+            (false, false) => {
+                for (&x, y) in src.iter().zip(dst) {
+                    *y = gain * x;
+                }
+            }
+            (true, true) => {
+                for (&x, y) in src.iter().zip(dst) {
+                    *y = x + *y;
+                }
+            }
+            (true, false) => {
+                for (&x, y) in src.iter().zip(dst) {
+                    *y = gain * x + *y;
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut peak = crate::pcm::Peak::new(meter);
     for (&sample, to) in src.iter().zip(dst) {
         let value = if gain == 1.0 { sample } else { gain * sample };
@@ -20,18 +44,40 @@ pub fn transfer(
 }
 
 pub struct Matrix {
-    pub(crate) idle_gain: f64,
-    pub(crate) connections: Vec<(usize, usize, f64)>,
+    idle_gain: f64,
+    // Stable destination order preserves the original sum order, including duplicates.
+    connections: Vec<(usize, usize, f64)>,
 }
 impl Matrix {
     pub fn new(connections: Vec<(usize, usize, f64)>) -> Result<Self, &'static str> {
+        Self::with_idle_gain(connections, 1.)
+    }
+    pub(crate) fn with_idle_gain(
+        mut connections: Vec<(usize, usize, f64)>,
+        idle_gain: f64,
+    ) -> Result<Self, &'static str> {
         if connections.iter().any(|r| !r.2.is_finite()) {
             return Err("Non-finite gain");
         }
+        connections.sort_by_key(|&(_, dst, _)| dst);
         Ok(Self {
             connections,
-            idle_gain: 1.,
+            idle_gain,
         })
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.connections.is_empty()
+    }
+    // OAS has 64 sources. Keep the public Matrix API valid for arbitrary
+    // source indices without allocating scratch space on the audio thread.
+    fn already_metered(&self, seen: u64, src: usize, before: usize) -> bool {
+        if src < 64 {
+            seen & (1u64 << src) != 0
+        } else {
+            self.connections
+                .iter()
+                .any(|&(s, d, g)| s == src && d < before && g != 0.)
+        }
     }
     pub fn render(
         &self,
@@ -67,22 +113,23 @@ impl Matrix {
         if meters.as_ref().is_some_and(|m| m.len() != inputs) {
             return Err("Meter count mismatch");
         }
+        let mut routes = self.connections.iter().peekable();
+        let mut seen = 0u64;
         for (dst, target) in output.chunks_exact_mut(frames).enumerate() {
             let mut written = false;
-            for &(src, channel, gain) in &self.connections {
-                if channel != dst || src >= inputs || gain == 0.0 {
+            let mut here = 0u64;
+            while let Some(&(src, _, gain)) = routes.next_if(|&&(_, d, _)| d == dst) {
+                if src >= inputs || gain == 0. {
                     continue;
                 }
                 let meter = meters.as_deref_mut().and_then(|m| {
-                    if self
-                        .connections
-                        .iter()
-                        .any(|&(s, d, g)| s == src && d < dst && g != 0.)
-                    {
-                        None
-                    } else {
-                        Some(&mut m[src])
+                    if self.already_metered(seen, src, dst) {
+                        return None;
                     }
+                    if src < 64 {
+                        here |= 1u64 << src;
+                    }
+                    Some(&mut m[src])
                 });
                 transfer(
                     &input[src * frames..(src + 1) * frames],
@@ -93,17 +140,15 @@ impl Matrix {
                 )?;
                 written = true;
             }
+            // All duplicate routes to the first destination contribute to its meter.
+            seen |= here;
             if !written {
                 target.fill(0.)
             }
         }
         if let Some(m) = meters {
             for (src, channel) in input.chunks_exact(frames).enumerate() {
-                if !self
-                    .connections
-                    .iter()
-                    .any(|&(s, d, g)| s == src && d < outputs && g != 0.)
-                {
+                if !self.already_metered(seen, src, outputs) {
                     let mut peak = crate::pcm::Peak::new(Some(&mut m[src]));
                     for &value in channel {
                         peak.include(value * self.idle_gain);

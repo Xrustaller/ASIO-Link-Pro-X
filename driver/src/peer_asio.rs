@@ -273,14 +273,28 @@ unsafe extern "system" fn create(
         return INVALID;
     }
     let desc = std::slice::from_raw_parts_mut(b, n as usize);
-    if desc.iter().enumerate().any(|(i, x)| {
-        !matches!(x.input, 0 | 1)
-            || !(0..d.channels[usize::from(x.input != 1)]).contains(&x.index)
-            || desc[..i]
+    let channels = d.channels;
+    let mut used = [0u64; 2];
+    for (i, x) in desc.iter().enumerate() {
+        let side = usize::from(x.input != 1);
+        if !matches!(x.input, 0 | 1) || !(0..channels[side]).contains(&x.index) {
+            return INVALID;
+        }
+        // OAS supports 64 lanes. Keep larger custom host layouts compatible.
+        if x.index >= 64 {
+            if desc[..i]
                 .iter()
-                .any(|prev| prev.input == x.input && prev.index == x.index)
-    }) {
-        return INVALID;
+                .any(|other| other.input == x.input && other.index == x.index)
+            {
+                return INVALID;
+            }
+            continue;
+        }
+        let bit = 1u64 << x.index;
+        if used[side] & bit != 0 {
+            return INVALID;
+        }
+        used[side] |= bit;
     }
     if f != d.frames {
         let rc = change(p, d.rate, f);
@@ -289,16 +303,18 @@ unsafe extern "system" fn create(
         }
     }
     let d = device(p);
-    let mut lanes = Vec::<Lane>::new();
+    // A replacement session may have a different channel layout.
+    if d.channels != channels
+        && desc
+            .iter()
+            .any(|x| x.index >= d.channels[usize::from(x.input != 1)])
+    {
+        return INVALID;
+    }
+    let mut lanes = Vec::<Lane>::with_capacity(desc.len());
     for x in desc.iter() {
         let input = x.input == 1;
         let index = x.index as usize;
-        if !matches!(x.input, 0 | 1)
-            || index >= d.channels[usize::from(!input)] as usize
-            || lanes.iter().any(|l| l.index == index && l.input == input)
-        {
-            return INVALID;
-        }
         lanes.push(Lane {
             input,
             index,

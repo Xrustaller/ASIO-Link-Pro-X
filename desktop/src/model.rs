@@ -499,7 +499,7 @@ impl App {
     pub fn wdm_width(&self) -> u8 {
         self.live
             .as_ref()
-            .and_then(|l| l.activity.wdm)
+            .and_then(|l| l.activity.wdm.as_ref())
             .map_or(self.wdm_width, |m| if m.devices == 4 { 8 } else { 2 })
     }
     pub fn count(&self, g: u32) -> u8 {

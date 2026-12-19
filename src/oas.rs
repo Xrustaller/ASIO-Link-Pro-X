@@ -1,6 +1,15 @@
 use crate::matrix::Matrix;
 // ASIO Link Pro 2.4.4.2 OAS. Preserve unknown fields and inactive cells verbatim.
 const SIZE: usize = 0x8128;
+const SIDE: usize = 64;
+const BANK_BYTES: usize = SIDE * SIDE * 4;
+fn bank_cells(block: &[u8], bank: u8) -> impl Iterator<Item = (u8, u8, i32)> + '_ {
+    let start = 16 + usize::from(bank) * BANK_BYTES;
+    block[start..start + BANK_BYTES]
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, cell)| ((i / SIDE) as u8, (i % SIDE) as u8, word(cell) as i32))
+}
 const MAGIC: u32 = 0x404a7f;
 fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
@@ -93,11 +102,11 @@ impl Profile {
         }
         Ok(Self(bytes))
     }
+    fn group(&self, id: u32) -> Option<&[u8]> {
+        self.0.chunks_exact(SIZE).find(|b| word(&b[8..]) == id)
+    }
     pub fn group_level(&self, group: u32) -> Option<i32> {
-        self.0
-            .chunks_exact(SIZE)
-            .find(|b| word(&b[8..]) == group)
-            .map(|b| word(&b[12..]) as i32)
+        self.group(group).map(|b| word(&b[12..]) as i32)
     }
     /// WDM timing arrays start at offset 0x80a8 in each OAS group.
     pub fn wdm_offsets(&self, group: u32, rate: u32) -> Option<[i32; 16]> {
@@ -106,7 +115,7 @@ impl Profile {
             3 => 1000.,
             _ => return None,
         };
-        let block = self.0.chunks_exact(SIZE).find(|b| word(&b[8..]) == group)?;
+        let block = self.group(group)?;
         let mut offsets = [0; 16];
         for (i, offset) in offsets.iter_mut().enumerate() {
             let start = 0x80a8 + i * 8;
@@ -129,19 +138,17 @@ impl Profile {
     pub fn block_routes(bytes: &[u8]) -> impl Iterator<Item = Route> + '_ {
         bytes.chunks_exact(SIZE).flat_map(|b| {
             let group = word(&b[8..]);
-            b[16..0x8010]
-                .chunks_exact(4)
-                .enumerate()
-                .filter_map(move |(i, v)| {
-                    let level = word(v) as i32;
+            (0..=1).flat_map(move |bank| {
+                bank_cells(b, bank).filter_map(move |(row, column, level)| {
                     (level >= 0).then_some(Route {
                         group,
-                        bank: (i / 4096) as u8,
-                        row: ((i / 64) % 64) as u8,
-                        column: (i % 64) as u8,
+                        bank,
+                        row,
+                        column,
                         level,
                     })
                 })
+            })
         })
     }
     pub fn set(&mut self, r: Route) -> Result<(), &'static str> {
@@ -153,7 +160,7 @@ impl Profile {
             .chunks_exact_mut(SIZE)
             .find(|b| word(&b[8..]) == r.group)
             .ok_or("Unknown group")?;
-        let i = 16 + 4 * (r.bank as usize * 4096 + r.row as usize * 64 + r.column as usize);
+        let i = 16 + r.bank as usize * BANK_BYTES + 4 * (r.row as usize * SIDE + r.column as usize);
         b[i..i + 4].copy_from_slice(&r.level.to_le_bytes());
         Ok(())
     }
@@ -274,36 +281,39 @@ impl Matrix {
         transpose: bool,
         apply_master: bool,
     ) -> Result<Self, &'static str> {
-        let master = p.group_level(group).ok_or("Unknown group")?;
         if !(1..=5).contains(&group) || bank > 1 {
             return Err("Invalid bank or group");
         }
-        let connections = p
-            .routes()
-            .filter(|r| r.group == group && r.bank == bank && r.level > 0)
-            .map(|r| {
+        let block = p.group(group).ok_or("Unknown group")?;
+        let master = word(&block[12..]) as i32;
+        // Only this bank is used by this matrix. Leave the other nine untouched.
+        let connections = bank_cells(block, bank)
+            .filter_map(|(row, column, level)| {
+                if level <= 0 {
+                    return None;
+                }
                 let (src, dst) = if transpose {
-                    (r.column, r.row)
+                    (column, row)
                 } else {
-                    (r.row, r.column)
+                    (row, column)
                 };
                 // x64 imul and signed division toward zero before gain conversion.
                 let level = if apply_master {
-                    master.wrapping_mul(r.level) / 256
+                    master.wrapping_mul(level) / 256
                 } else {
-                    r.level
+                    level
                 };
-                (src as usize, dst as usize, level as f64 / 256.)
+                Some((src as usize, dst as usize, level as f64 / 256.))
             })
             .collect();
-        Ok(Self {
+        Self::with_idle_gain(
             connections,
-            idle_gain: if apply_master {
+            if apply_master {
                 master as f64 / 256.
             } else {
                 1.
             },
-        })
+        )
     }
 }
 

@@ -102,28 +102,11 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, driver: &str) {
     let _ = SetMapMode(dc, MM_ANISOTROPIC);
     let _ = SetWindowExtEx(dc, 520, 238, None);
     let _ = SetViewportExtEx(dc, width, height, None);
-    let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
-    let _ = SelectObject(dc, GetStockObject(DC_PEN));
-    let fonts = [(14, 400), (14, 600), (13, 500), (25, 700), (12, 600)].map(|(h, b)| {
-        CreateFontW(
-            -h,
-            0,
-            0,
-            0,
-            b,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    });
-    let d = Canvas { dc, fonts };
+    let mut d = Canvas::new(
+        dc,
+        saved,
+        [(14, 400), (14, 600), (13, 500), (25, 700), (12, 600)],
+    );
     d.rect((0, 0, 520, 238), PANEL, PANEL, 0);
     d.rect((0, 0, 520, 94), BG, BG, 0);
     // Two interleaved channel colours in a static waveform, without an audio timer.
@@ -172,10 +155,6 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, driver: &str) {
         }
     }
     d.line((0, 237), (520, 237), 0x2d3b4d);
-    let _ = RestoreDC(dc, saved);
-    for font in fonts {
-        let _ = DeleteObject(font.into());
-    }
 }
 
 unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {

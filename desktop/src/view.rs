@@ -252,6 +252,10 @@ impl Layout {
             c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), true));
         }
         let y = self.row(4).0;
+        let mut counts = [0usize; 3];
+        for (id, _) in a.tab_routes() {
+            counts[usize::from((id - 4) / 2)] += 1;
+        }
         for (i, (id, label, enabled)) in [
             (4, "NETWORK", true),
             (6, "LOOPER", a.prefs.looper),
@@ -261,7 +265,7 @@ impl Layout {
         .enumerate()
         {
             let x = 16 + i as i32 * 156;
-            let n = a.tab_routes().filter(|(k, _)| *k == id).count();
+            let n = counts[i];
             c.push((
                 (x, y - 33, x + 150, y - 4),
                 Rack(id),
@@ -361,8 +365,57 @@ pub(crate) fn color(v: u32) -> COLORREF {
 struct Canvas {
     dc: HDC,
     fonts: [HFONT; 5],
+    saved: i32,
+    text: Vec<u16>,
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RestoreDC(self.dc, self.saved);
+            for font in self.fonts {
+                let _ = DeleteObject(font.into());
+            }
+        }
+    }
 }
 impl Canvas {
+    // Restore the original DC before releasing the selected fonts.
+    unsafe fn new(dc: HDC, saved: i32, styles: [(i32, i32); 5]) -> Self {
+        let fonts = styles.map(|(h, b)| {
+            CreateFontW(
+                -h,
+                0,
+                0,
+                0,
+                b,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        });
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
+        let _ = SelectObject(dc, GetStockObject(DC_PEN));
+
+        Self {
+            dc,
+            fonts,
+            saved,
+            text: Vec::with_capacity(128),
+        }
+    }
+    fn wide(&mut self, text: &str) -> &mut [u16] {
+        self.text.clear();
+        self.text.extend(text.encode_utf16());
+        &mut self.text
+    }
+
     unsafe fn rect(&self, (l, t, r, b): Area, bg: u32, edge: u32, rad: i32) {
         let _ = SetDCBrushColor(self.dc, color(bg));
         let _ = SetDCPenColor(self.dc, color(edge));
@@ -385,12 +438,11 @@ impl Canvas {
             BG,
         );
     }
-    unsafe fn label(&self, (l, t, r, b): Area, txt: &str, fg: u32, font: usize, center: bool) {
+    unsafe fn label(&mut self, (l, t, r, b): Area, txt: &str, fg: u32, font: usize, center: bool) {
         // Some user32 builds read the first UTF-16 unit even for a zero count.
         if txt.is_empty() {
             return;
         }
-        let mut data: Vec<_> = txt.encode_utf16().collect();
         let _ = SelectObject(self.dc, self.fonts[font].into());
         let _ = SetTextColor(self.dc, color(fg));
         let mut area = RECT {
@@ -401,7 +453,7 @@ impl Canvas {
         };
         DrawTextW(
             self.dc,
-            &mut data,
+            self.wide(txt),
             &mut area,
             DT_NOPREFIX
                 | DT_SINGLELINE
@@ -597,28 +649,14 @@ fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
 }
 pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
     let saved = SaveDC(dc);
-    let fonts = [(12, 400), (13, 600), (14, 600), (20, 700), (11, 500)].map(|(h, b)| {
-        CreateFontW(
-            -h,
-            0,
-            0,
-            0,
-            b,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    });
-    let d = Canvas { dc, fonts };
-    let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
-    let _ = SelectObject(dc, GetStockObject(DC_PEN));
+    if saved == 0 {
+        return;
+    }
+    let mut d = Canvas::new(
+        dc,
+        saved,
+        [(12, 400), (13, 600), (14, 600), (20, 700), (11, 500)],
+    );
     let (w, h) = (l.w, l.h);
     d.rect((0, 0, w, h), BG, BG, 0);
     d.rect((0, 0, w, 53), 0x151d29, 0x151d29, 0);
@@ -1050,7 +1088,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         let (left, top, right, _) = l.cell(pin, a);
         let mut size = windows::Win32::Foundation::SIZE::default();
         let _ = SelectObject(dc, d.fonts[1].into());
-        let _ = GetTextExtentPoint32W(dc, &text.encode_utf16().collect::<Vec<_>>(), &mut size);
+        let _ = GetTextExtentPoint32W(dc, d.wide(&text), &mut size);
         let width = (size.cx + 26).clamp(100, w - 32);
         let x = ((left + right - width) / 2).clamp(16, w - 16 - width);
         let ink = tone(pin.0);
@@ -1063,9 +1101,5 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             true,
         );
         d.rect((left, top, right, top + 2), ink, ink, 0);
-    }
-    let _ = RestoreDC(dc, saved);
-    for f in fonts {
-        let _ = DeleteObject(f.into());
     }
 }

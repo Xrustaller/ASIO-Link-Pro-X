@@ -373,12 +373,12 @@ impl Bus {
         };
         let speakers = self.native
             && (self.shared
-                || !self.routing.to_host.connections.is_empty()
-                || !self.routing.to_driver.connections.is_empty());
+                || !self.routing.to_host.is_empty()
+                || !self.routing.to_driver.is_empty());
         let mix = self.native
             && (self.shared
-                || !self.routing.from_host.connections.is_empty()
-                || !self.routing.from_driver.connections.is_empty());
+                || !self.routing.from_host.is_empty()
+                || !self.routing.from_driver.is_empty());
         let outcome = self.packet.exchange(
             Request {
                 direction: if write {
@@ -522,8 +522,8 @@ impl Bus {
         }
         if self.native
             && shared.is_none()
-            && self.routing.from_host.connections.is_empty()
-            && self.routing.from_driver.connections.is_empty()
+            && self.routing.from_host.is_empty()
+            && self.routing.from_driver.is_empty()
         {
             self.monitor.streams[1].fill(StreamStatus::default());
             return Ok(Outcome::Deferred);
