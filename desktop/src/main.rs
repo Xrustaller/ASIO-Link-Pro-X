@@ -171,33 +171,10 @@ unsafe fn action(win: HWND, act: Action) {
     }
     match act {
         ResetNetwork | ResetAsio | Devices | Record | Net(_) => devices::handle(win, act),
-        Display => {
-            let label = app(|a| {
-                if a.flow {
-                    asio_link_host::tr!("Скрыть связи", "Hide connections")
-                } else {
-                    asio_link_host::tr!("Показать связи", "Show connections")
-                }
-            });
-            if let Some(i) = menu(
-                win,
-                vec![
-                    label.into(),
-                    asio_link_host::tr!("Показать состояние модулей", "Show module status").into(),
-                    asio_link_host::tr!("Время обработки", "Processing time").into(),
-                    asio_link_host::tr!("Максимальное время обработки", "Peak processing time")
-                        .into(),
-                ],
-            ) {
-                app(|a| {
-                    if i == 0 {
-                        a.flow = !a.flow
-                    } else {
-                        a.performance = i - 1
-                    }
-                })
-            }
-        }
+        Flow => app(|a| {
+            a.flow = !a.flow;
+            a.hover_bus = None;
+        }),
         Audio => live::toggle(win),
         Tool => tool::show(win),
         Rack(id) => {
@@ -299,7 +276,7 @@ unsafe fn action(win: HWND, act: Action) {
     let _ = InvalidateRect(Some(win), None, false);
 }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if tray::handle(win, msg, wp, lp) {
+    if tool::sync(win, msg, wp) || tray::handle(win, msg, wp, lp) {
         return LRESULT(0);
     }
     if matches!(msg, WM_DRAWITEM | WM_MEASUREITEM) {
@@ -404,6 +381,11 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.edit(-1);
                     }
                 });
+                redraw();
+                return LRESULT(0);
+            }
+            if msg == WM_RBUTTONDOWN && app(|a| l.route_menu(xy, a)) {
+                action(win, Action::List);
                 redraw();
                 return LRESULT(0);
             }

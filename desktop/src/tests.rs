@@ -91,6 +91,25 @@ fn desktop_roundtrip() {
         }
         app(|a| *a = App::example());
         let (l, w, h) = layout(win);
+        app(|a| {
+            let controls = l.controls(a);
+            assert!(!controls
+                .iter()
+                .any(|c| matches!(c.1, Action::List | Action::Source)));
+            let eye = controls.iter().find(|c| c.1 == Action::Flow).unwrap();
+            assert!(eye.2.is_empty() && eye.3 && eye.0 .2 - eye.0 .0 == 37);
+            let rec = controls.iter().find(|c| c.1 == Action::Record).unwrap();
+            assert!(rec.2.is_empty() && rec.0 .2 - rec.0 .0 == 37 && !rec.3);
+            let undo = controls.iter().find(|c| c.1 == Action::Undo).unwrap();
+            assert!(undo.2.is_empty() && undo.0 .2 - undo.0 .0 == 37);
+            assert!(!l.route_menu((30, 70), a));
+            assert!((100..l.h - 50).step_by(8).any(|y| l.route_menu((28, y), a)));
+        });
+        let visible = app(|a| a.flow);
+        action(win, Action::Flow);
+        assert_ne!(app(|a| a.flow), visible);
+        action(win, Action::Flow);
+        assert_eq!(app(|a| a.flow), visible);
         let point = |p: Pin| {
             let (x, y) = app(|a| {
                 let (left, top, right, bottom) = l.cell(p, a);
@@ -220,6 +239,7 @@ fn desktop_roundtrip() {
                 .0
                  .3
                 + 10;
+            assert!(!l.route_menu((x, y), a));
             let (r, _) = l.wire((x, y), a).unwrap();
             assert_eq!((r.group, r.row), (2, 10));
             assert!(l.pin((x, y), a).is_none());
@@ -548,17 +568,26 @@ fn desktop_roundtrip() {
             a.undo();
             assert_eq!(a.live.as_mut().unwrap().pulse(34)[2], 1.);
         });
+        let tmp =
+            std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
         app(|a| {
-            let tmp = std::env::temp_dir()
-                .join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
             let live = a.live.as_mut().unwrap();
             live.jobs[0] = Some(live.stream().record(&tmp).unwrap());
+            assert_eq!(recording(a), Recording::Active);
+        });
+        if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
+            preview(win, PathBuf::from(path).with_file_name("recording.bmp"));
+        }
+        app(|a| {
+            let live = a.live.as_mut().unwrap();
             live.recover = true;
             assert!(!live.can_recover());
             live.recover = false;
             live.pulse(32);
             live.pulse(33);
             devices::finish(live, 0).unwrap();
+            assert_eq!(recording(a), Recording::Idle);
+            let live = a.live.as_mut().unwrap();
             let bytes = std::fs::read(&tmp).unwrap();
             assert_eq!(
                 u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff,

@@ -12,7 +12,7 @@ pub enum Action {
     ResetNetwork,
     Audio,
     Devices,
-    Display,
+    Flow,
     Record,
     Net(u32),
     Tool,
@@ -86,6 +86,14 @@ pub fn src_label(s: Option<usize>) -> String {
     .unwrap_or(asio_link_host::tr!("Выкл.", "Off").into())
 }
 impl Layout {
+    pub fn route_menu(self, xy: Pt, a: &App) -> bool {
+        a.preview.is_none()
+            && !a.routes.is_empty()
+            && inside(xy, (14, self.top(0), self.w - 14, self.top(7)))
+            && self.pin(xy, a).is_none()
+            && self.wire(xy, a).is_none()
+            && !self.controls(a).iter().any(|c| inside(xy, c.0))
+    }
     fn top(self, i: i32) -> i32 {
         99 + (self.h - 209) * i / 7
             + 13 * (i32::from(i > 0) + i32::from(i > 4))
@@ -175,7 +183,6 @@ impl Layout {
         let h = self.h;
         let idle = a.live.is_none() && !a.switching;
         let primary = a.live.as_ref().is_some_and(|l| l.primary.is_some());
-        let rec = a.live.as_ref().and_then(|l| l.jobs[0].as_ref());
         let mut c = vec![
             (
                 (58, 10, 180, 43),
@@ -184,29 +191,12 @@ impl Layout {
                 !a.switching,
             ),
             (
-                (w - 152, h - 37, w - 15, h - 8),
-                Display,
-                asio_link_host::tr!("Вид   ▾", "View   ▾").into(),
-                a.selected.is_none(),
-            ),
-            (
                 (14, 59, 126, 88),
                 Devices,
                 asio_link_host::tr!("Устройства ▾", "Devices ▾").into(),
                 !a.switching,
             ),
-            (
-                (134, 59, 246, 88),
-                Record,
-                match rec {
-                    Some(j) if j.status() == 3 => asio_link_host::tr!("Ошибка FLAC", "FLAC error"),
-                    Some(j) if j.lost() != 0 => asio_link_host::tr!("Потери FLAC", "FLAC drops"),
-                    Some(_) => asio_link_host::tr!("■  Запись", "■  Recording"),
-                    None => "●  FLAC",
-                }
-                .into(),
-                a.live.is_some(),
-            ),
+            ((134, 59, 171, 88), Record, String::new(), a.live.is_some()),
             (
                 (w - 170, 9, w - 16, 44),
                 Audio,
@@ -224,45 +214,19 @@ impl Layout {
                 .into(),
                 crate::live::can_toggle(a),
             ),
-            ((w - 512, 59, w - 475, 88), SaveAs, String::new(), true),
+            ((w - 146, 59, w - 109, 88), SaveAs, String::new(), true),
             (
-                (254, 59, w - 563, 88),
+                (179, 59, w - 197, 88),
                 Profiles,
                 format!("{}{}", if a.dirty() { "●  " } else { "" }, a.label()),
                 !a.switching,
             ),
-            ((w - 555, 59, w - 518, 88), Save, String::new(), a.dirty()),
+            ((w - 189, 59, w - 152, 88), Save, String::new(), a.dirty()),
+            ((w - 96, 59, w - 59, 88), Flow, String::new(), !a.switching),
             (
-                (w - 464, 59, w - 332, 88),
-                List,
-                asio_link_host::local_format!("Связи {} ▾", "Routes {} ▾", a.routes.len()),
-                a.preview.is_none(),
-            ),
-            (
-                (w - 324, 59, w - 152, 88),
-                Source,
-                if let Some(live) = &a.live {
-                    if live.wdm {
-                        "● ASIO + WDM"
-                    } else {
-                        "● ASIO"
-                    }
-                    .into()
-                } else if a.source.is_none() {
-                    asio_link_host::tr!("Тест выкл. ▾", "Test off ▾").into()
-                } else {
-                    asio_link_host::local_format!(
-                        "Тест {} ▾",
-                        "Test {} ▾",
-                        src_label(a.source).replace("  ", " ")
-                    )
-                },
-                idle,
-            ),
-            (
-                (w - 144, 59, w - 16, 88),
+                (w - 53, 59, w - 16, 88),
                 Undo,
-                asio_link_host::tr!("↶   Отменить", "↶   Undo").into(),
+                String::new(),
                 !a.undo.is_empty(),
             ),
         ];
@@ -444,6 +408,21 @@ fn tab_color(id: u8) -> u32 {
         _ => 0xb998ff,
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Recording {
+    Idle,
+    Active,
+    Error,
+    Drops,
+}
+pub(crate) fn recording(a: &App) -> Recording {
+    match a.live.as_ref().and_then(|l| l.jobs[0].as_ref()) {
+        Some(j) if j.status() == 3 => Recording::Error,
+        Some(j) if j.lost() != 0 => Recording::Drops,
+        Some(_) => Recording::Active,
+        None => Recording::Idle,
+    }
+}
 fn hint(act: Action, a: &App) -> String {
     use asio_link_host::tr;
     use Action::*;
@@ -461,14 +440,23 @@ fn hint(act: Action, a: &App) -> String {
             "Панели устройств, Multi-client и диагностика",
             "Device panels, Multi-client and diagnostics"
         ),
-        Display => tr!(
-            "Связи и время обработки звука",
-            "Connections and audio processing time"
-        ),
-        Record => tr!(
-            "Запись первых 8 каналов DRIVER OUT MIX в FLAC",
-            "Record up to 8 DRIVER OUT MIX channels to FLAC"
-        ),
+        Flow if a.flow => tr!("Скрыть связи", "Hide connections"),
+        Flow => tr!("Показать связи", "Show connections"),
+        Record => match recording(a) {
+            Recording::Idle => tr!(
+                "Записать в FLAC · до 8 каналов DRIVER OUT MIX",
+                "Record up to 8 DRIVER OUT MIX channels to FLAC"
+            ),
+            Recording::Active => tr!("Остановить запись FLAC", "Stop FLAC recording"),
+            Recording::Error => tr!(
+                "Ошибка записи FLAC · закрыть файл",
+                "FLAC recording error · close file"
+            ),
+            Recording::Drops => tr!(
+                "Потери при записи FLAC · остановить запись",
+                "FLAC recording drops · stop recording"
+            ),
+        },
         Net(4) => tr!(
             "Приём по TCP · адрес и синхронизация",
             "TCP input · address and sync"
@@ -768,19 +756,18 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         );
     }
     let _ = SetBkMode(dc, TRANSPARENT);
+    let recorder = recording(a);
     for (area, action, label, enabled) in l.controls(a) {
         use Action::*;
-        if action == Display && !enabled {
-            continue;
-        }
         let (bg, edge, fg, font) = match action {
             Profiles => (0x192735, 0x35485c, MINT, 1),
             Save if enabled => (MINT, MINT, 0x092a24, 1),
             Delay(g, _) => (0x111923, 0x111923, tone(g), 4),
             Master(g) => (0x111923, 0x111923, tone(g), 0),
             Map(..) => (0x1d2a39, 0x324154, 0xc0d1e4, 4),
-            Display => (0x192735, 0x35485c, MINT, 1),
-            Record if enabled => (0x4b2834, 0xb24554, 0xffdae0, 1),
+            Flow if a.flow => (0x173833, 0x34615a, MINT, 1),
+            Record if recorder != Recording::Idle => (0xe12337, 0xff4352, 0xffffff, 1),
+            Record => (0x1a2533, 0x303f51, 0xff3848, 1),
             Audio if crate::live::daw_running(a) => (0x111923, 0x111923, MINT, 1),
             Audio if !enabled => (0x1a2533, 0x303f51, 0x65768b, 1),
             Audio if a.live.as_ref().is_some_and(|s| s.started) => {
@@ -789,10 +776,61 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             Audio => (0x163833, 0x34615a, MINT, 1),
             Rack(id) if a.tab() == id => (0x203348, tab_color(id), TEXT, 1),
             Rack(id) if enabled => (0x172333, 0x35485c, tab_color(id), 1),
-            Source => (0x192735, 0x35485c, MINT, 1),
             _ => (0x1a2533, 0x303f51, if enabled { TEXT } else { 0x65768b }, 1),
         };
         d.rect(area, bg, edge, if font == 4 { 4 } else { 7 });
+        if action == Record {
+            let x = (area.0 + area.2) / 2;
+            let y = (area.1 + area.3) / 2;
+            match recorder {
+                Recording::Idle => d.rect((x - 6, y - 6, x + 7, y + 7), fg, fg, 13),
+                Recording::Active | Recording::Drops | Recording::Error => {
+                    d.rect((x - 6, y - 6, x + 6, y + 6), fg, fg, 2);
+                    if recorder != Recording::Active {
+                        d.rect((x + 9, y - 10, x + 15, y - 4), 0xffce56, 0xffce56, 6);
+                    }
+                }
+            }
+            continue;
+        }
+        if action == Flow {
+            let x = (area.0 + area.2) / 2;
+            let y = (area.1 + area.3) / 2;
+            for side in [-1, 1] {
+                for j in [0, 1] {
+                    let points = [(-10, 0), (-6, 4), (-2, 6), (2, 6), (6, 4), (10, 0)];
+                    for edge in points.windows(2) {
+                        let pt = |(u, v): (i32, i32)| (x + u, y + side * (v - j));
+                        d.line(pt(edge[0]), pt(edge[1]), fg);
+                    }
+                }
+            }
+            d.rect((x - 3, y - 3, x + 4, y + 4), fg, fg, 7);
+            if !a.flow {
+                for offset in -2..=1 {
+                    d.line(
+                        (x - 9, y + 8 + offset),
+                        (x + 10, y - 9 + offset),
+                        if offset < 0 { bg } else { fg },
+                    );
+                }
+            }
+            continue;
+        }
+        if action == Undo {
+            let x = (area.0 + area.2) / 2;
+            let y = (area.1 + area.3) / 2;
+            // Keep the icon independent of installed symbol fonts.
+            d.rect((x - 2, y - 4, x + 9, y + 7), fg, fg, 10);
+            d.rect((x - 4, y - 2, x + 7, y + 5), bg, bg, 7);
+            d.rect((x - 8, y - 4, x + 3, y - 2), fg, fg, 0);
+            d.rect((x - 4, y + 2, x + 1, y + 8), bg, bg, 0);
+            for offset in 0..2 {
+                d.line((x - 8 + offset, y - 3), (x - 3 + offset, y - 8), fg);
+                d.line((x - 8 + offset, y - 3), (x - 3 + offset, y + 2), fg);
+            }
+            continue;
+        }
         if matches!(action, Save | SaveAs) {
             let x = (area.0 + area.2) / 2 - 8;
             let y = (area.1 + area.3) / 2 - 8;
@@ -879,65 +917,33 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         route_text(r, a.rack)
     } else if let Some(s) = &a.live {
         s.status()
+    } else if let Some(levels) = a.levels {
+        let mut counts = levels
+            .chunks_exact(32)
+            .map(|p| p.iter().filter(|v| **v != 0.).count());
+        asio_link_host::local_format!(
+            "Тест {}   ·   Host {}   Out {}   WDM {}",
+            "Test {}   ·   Host {}   Out {}   WDM {}",
+            src_label(a.source),
+            counts.next().unwrap(),
+            counts.next().unwrap(),
+            counts.next().unwrap()
+        )
     } else {
-        asio_link_host::tr!("ASIO остановлен", "ASIO stopped").into()
+        String::new()
     };
-    d.label(
-        (
-            17,
-            h - 44,
-            w - if a.selected.is_none() { 421 } else { 242 },
-            h,
-        ),
-        &status,
-        DIM,
-        0,
-        false,
-    );
-    if a.selected.is_none() {
-        if let Some(l) = &a.live {
-            let time = l.activity.timing;
-            let info = match a.performance {
-                1 => asio_link_host::local_format!(
-                    "ASIO {}  ·  клиенты {} мкс",
-                    "ASIO {}  ·  clients {} µs",
-                    time.processing,
-                    time.clients
-                ),
-                2 => asio_link_host::local_format!(
-                    "Макс. {}  ·  клиенты {} мкс",
-                    "Peak {}  ·  clients {} µs",
-                    time.max_processing,
-                    time.max_clients
-                ),
-                _ => format!(
-                    "Multi {}    LOOP {}    NET 2 {}",
-                    l.clients.len(),
-                    if l.looping { "●" } else { "–" },
-                    if l.jobs[3..].iter().flatten().any(|j| j.status() == 3) {
-                        "!"
-                    } else if l.jobs[3..].iter().any(Option::is_some) {
-                        "●"
-                    } else {
-                        "–"
-                    }
-                ),
-            };
-            d.label((w - 420, h - 44, w - 161, h), &info, MINT, 0, true)
-        } else if let Some(s) = a.levels {
-            let n: Vec<_> = s
-                .chunks_exact(32)
-                .map(|p| p.iter().filter(|v| **v != 0.).count())
-                .collect();
-            d.label(
-                (w - 400, h - 44, w - 160, h),
-                &format!("Host {}     Out {}     WDM {}", n[0], n[1], n[2]),
-                MINT,
-                1,
-                true,
-            )
-        }
-    }
+    let right = if a.selected.is_some() {
+        w - 232
+    } else {
+        w - 16
+    };
+    let (state, ink) = match a.live.as_ref() {
+        Some(l) if l.started => (if l.wdm { "● ASIO + WDM" } else { "● ASIO" }, MINT),
+        Some(_) => (asio_link_host::tr!("ASIO готов", "ASIO ready"), DIM),
+        None => (asio_link_host::tr!("ASIO остановлен", "ASIO stopped"), DIM),
+    };
+    d.label((17, h - 44, right - 153, h), &status, DIM, 0, false);
+    d.label((right - 145, h - 44, right, h), state, ink, 1, true);
     // Keep routes and the drag preview above all labels and controls.
     if a.flow {
         // Keep the bus end of every hidden cable visible, keyed to its tab.

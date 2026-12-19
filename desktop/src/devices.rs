@@ -433,6 +433,39 @@ unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
         Ok(())
     })
 }
+fn module_status(a: &App) -> String {
+    use asio_link_host::tr;
+    let Some(l) = &a.live else {
+        return tr!("ASIO остановлен", "ASIO stopped").into();
+    };
+    let state = |on| {
+        if on {
+            tr!("Вкл.", "On")
+        } else {
+            tr!("Выкл.", "Off")
+        }
+    };
+    let job = |i: usize| match &l.jobs[i] {
+        Some(j) if j.status() == 3 => tr!("Ошибка", "Error"),
+        Some(j) if j.lost() != 0 => tr!("Потери", "Drops"),
+        Some(_) => state(true),
+        None => state(false),
+    };
+    format!(
+        "ASIO     {}\nWDM     {}\nMulti-client     {}\nLOOPER     {}\n\
+         NETWORK IN / OUT     {} / {}\nNETWORK 2 IN / OUT     {} / {}\nFLAC     {}",
+        state(l.started),
+        state(l.wdm),
+        l.clients.len(),
+        state(l.looping),
+        job(1),
+        job(2),
+        job(3),
+        job(4),
+        job(0)
+    )
+}
+
 pub unsafe fn handle(win: HWND, act: Action) {
     let result = match act {
         Action::ResetNetwork => {
@@ -532,7 +565,31 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     items.push(format!("{label} · {action}"));
                 }
             }
+            items.push(String::new());
+            let modules = items.len();
+            items.push(asio_link_host::tr!("Состояние модулей…", "Module status…").into());
+            if offline {
+                let test = app(|a| src_label(a.source));
+                items.push(asio_link_host::local_format!(
+                    "Тест маршрутов · {test}…",
+                    "Test routes · {test}…"
+                ));
+            }
             match menu(win, items) {
+                Some(i) if i == modules => {
+                    let report = app(|a| module_status(a));
+                    parameter::notice(
+                        win,
+                        asio_link_host::tr!("Состояние модулей", "Module status"),
+                        &report,
+                        false,
+                    );
+                    Ok(())
+                }
+                Some(i) if offline && i == modules + 1 => {
+                    action(win, Action::Source);
+                    Ok(())
+                }
                 Some(i @ 1..=3) if offline => app(|a| a.show_pair([4, 6, 8][i - 1])),
                 Some(0) => sound_panel(),
                 Some(1) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),

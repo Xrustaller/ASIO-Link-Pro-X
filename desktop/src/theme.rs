@@ -246,7 +246,7 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
             };
             let _ = SetBkColor(dc, color(bg));
             let heading =
-                msg == WM_CTLCOLORSTATIC && (90..=92).contains(&GetDlgCtrlID(HWND(lp.0 as _)));
+                msg == WM_CTLCOLORSTATIC && (90..=93).contains(&GetDlgCtrlID(HWND(lp.0 as _)));
             let _ = SetTextColor(dc, color(if heading { MINT } else { TEXT }));
             let _ = SetDCBrushColor(dc, color(bg));
             Some(GetStockObject(DC_BRUSH).0 as isize)

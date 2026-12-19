@@ -23,6 +23,7 @@ pub struct Live {
     owner: Owner,
     policy: Option<asio_link_host::warm::PolicySession>,
     pub wdm: bool,
+    pub initial_flags: [bool; 11],
     pub activity: Activity,
     pending: bool,
     pub rejected: bool,
@@ -45,6 +46,7 @@ impl Live {
             clients: vec![],
             owner,
             wdm,
+            initial_flags: tool::Prefs::default().flags(),
             activity: Activity::default(),
             pending: false,
             rejected: false,
@@ -189,12 +191,11 @@ impl Live {
             })
             .unwrap_or_default();
         asio_link_host::local_format!(
-            "{} Гц  ·  {} сэмплов{}  ·  {} блоков{warm}",
-            "{} Hz  ·  {} samples{}  ·  {} blocks{warm}",
+            "{} Гц  ·  {} сэмплов{}{warm}",
+            "{} Hz  ·  {} samples{}{warm}",
             s.rate(),
             s.frames(),
-            delay,
-            self.activity.blocks
+            delay
         )
     }
 }
@@ -458,6 +459,7 @@ unsafe fn open(
     }
     let mut l = Live::new(Owner::Device(stream), wdm);
     l.started = start;
+    l.initial_flags = settings.flags();
     l.policy = policy;
     Ok(l)
 }

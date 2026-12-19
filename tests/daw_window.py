@@ -10,6 +10,63 @@ k=c.WinDLL("kernel32",use_last_error=True)
 P=c.c_void_p
 I=c.c_int32
 
+def shared_settings(daw_pid):
+    # This desktop and LOCALAPPDATA are private to the test.
+    u.FindWindowExW.restype=P
+    u.GetDlgItem.restype=P
+    def wait_for(check):
+        deadline=time.monotonic()+6
+        while time.monotonic()<deadline:
+            result=check()
+            if result:return result
+            time.sleep(.025)
+        raise AssertionError("settings did not synchronize")
+    def dialog(pid):
+        win=P()
+        while True:
+            win=P(u.FindWindowExW(None,win,"#32770","ASIO Link Pro X"))
+            if not win:return None
+            owner=w.DWORD()
+            u.GetWindowThreadProcessId(win,c.byref(owner))
+            if owner.value==pid and u.IsWindowVisible(win) and u.GetDlgItem(win,27):return win
+    def checked(win,item):
+        return u.SendDlgItemMessageW(win,item,0xf0,0,0)==1
+    def click(win,item):
+        u.SendDlgItemMessageW(win,item,0xf5,0,0)
+    daw=wait_for(lambda:dialog(daw_pid))
+    proc=subprocess.Popen([str(Path.cwd()/"ASIO Link Pro X.exe")])
+    try:
+        main=P(wait_for(lambda:u.FindWindowW("AsioRustDesktopX64",None)))
+        other=wait_for(lambda:dialog(proc.pid))
+        # Language updates must not discard unsaved controls either.
+        click(other,25)
+        lang=u.SendDlgItemMessageW(other,15,0x147,0,0)
+        assert lang in (0,1)
+        u.SendDlgItemMessageW(daw,15,0x14e,1-lang,0)
+        u.SendMessageW(daw,0x111,15|(1<<16),0)
+        wait_for(lambda:u.SendDlgItemMessageW(other,15,0x147,0,0)==1-lang)
+        assert checked(other,25)
+        # A local edit must survive an incoming update.
+        click(daw,27)
+        click(daw,1)
+        wait_for(lambda:checked(other,27))
+        assert checked(other,25)
+        u.PostMessageW(P(u.FindWindowW("AsioLinkProX-"+str(os.getpid()),None)),0x100,115,0)
+        restored=wait_for(lambda:dialog(daw_pid))
+        assert not checked(restored,25)
+        click(other,1)
+        wait_for(lambda:not dialog(proc.pid))
+        wait_for(lambda:checked(restored,25))
+        assert checked(restored,25) and checked(restored,27)
+        saved=(Path.cwd()/"AsioLinkRust"/"Tool.bin").read_bytes()
+        assert saved[23]==saved[25]==1
+        assert u.PostMessageW(main,16,0,0)
+        assert proc.wait(timeout=5)==0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
 def worker():
     def guid(s):
         return (c.c_uint8*16).from_buffer_copy(uuid.UUID(s).bytes_le)
@@ -57,6 +114,7 @@ def worker():
     # Closing the independent configuration window must still work.
     pid=w.DWORD()
     u.GetWindowThreadProcessId(hwnd,c.byref(pid))
+    shared_settings(pid.value)
     k.OpenProcess.restype=P
     child=P(k.OpenProcess(0x100000,False,pid.value))
     assert child.value and u.PostMessageW(hwnd,16,0,0)
@@ -101,6 +159,7 @@ def main():
             assert code.value==0,(d/'error.txt').read_text() if (d/'error.txt').exists() else code.value
         finally:
             u.CloseDesktop(P(desk))
+    print("PASS: DAW and standalone settings sync, pending edits and persistence")
     print("PASS: ASIO init launches one DAW window, controlPanel restores it, manual setup and retry return without blocking, COM released")
 if __name__=="__main__":
     if len(sys.argv)>1:

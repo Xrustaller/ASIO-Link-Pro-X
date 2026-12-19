@@ -95,8 +95,12 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
         return false;
     }
     let path = profiles::client_path(&session.path(id));
-    cfg.auto = a.prefs.auto;
-    cfg.login = a.prefs.login;
+    if let Some(shared) = tool::shared() {
+        cfg.use_shared(&shared);
+    } else {
+        cfg.auto = a.prefs.auto;
+        cfg.login = a.prefs.login;
+    }
     a.channels = cfg.inputs.max(cfg.outputs);
     a.prefs = cfg;
     a.clear_document();

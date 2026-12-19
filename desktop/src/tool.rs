@@ -66,7 +66,7 @@ impl Prefs {
             allow32: self.allow32,
         }
     }
-    fn flags(&self) -> [bool; 11] {
+    pub(crate) fn flags(&self) -> [bool; 11] {
         [
             self.wdm,
             self.auto,
@@ -80,6 +80,13 @@ impl Prefs {
             self.default_audio,
             self.allow32,
         ]
+    }
+    // Driver, ASIO channel layout and WDM enablement belong to the session.
+    // Flags 21..30 are per Windows user, even when restored from a DAW.
+    pub fn use_shared(&mut self, shared: &Self) {
+        let local = (self.hz, self.frames, self.inputs, self.outputs, self.wdm);
+        self.clone_from(shared);
+        (self.hz, self.frames, self.inputs, self.outputs, self.wdm) = local;
     }
     fn parse(hz: u32, frames: i32, inputs: usize, outputs: usize, b: [bool; 11]) -> Option<Self> {
         if !RATES.contains(&hz)
@@ -149,6 +156,20 @@ fn file() -> io::Result<PathBuf> {
             .join("Tool.bin"),
     )
 }
+fn stored(path: &std::path::Path) -> io::Result<Option<(Prefs, Vec<u8>)>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let (prefs, _) = Prefs::decode(&bytes)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Tool.bin"))?;
+            Ok(Some((prefs, bytes)))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+pub fn shared() -> Option<Prefs> {
+    Some(stored(&file().ok()?).ok()??.0)
+}
 pub fn load(a: &mut App, restore: bool) -> bool {
     let Some(b) = file().ok().and_then(|p| std::fs::read(p).ok()) else {
         return false;
@@ -210,6 +231,56 @@ unsafe fn login(on: bool) -> Result<(), String> {
     }
     result.ok().map_err(|e| e.to_string())
 }
+thread_local! {
+    static CHANGED: u32 = unsafe { RegisterWindowMessageW(w!("ASIO.Link.Pro.X.SettingsChanged.1")) };
+}
+unsafe fn notify() {
+    let msg = CHANGED.with(|m| *m);
+    if msg != 0 {
+        let _ = PostMessageW(
+            Some(HWND_BROADCAST),
+            msg,
+            WPARAM(std::process::id() as usize),
+            LPARAM(0),
+        );
+    }
+}
+pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
+    if msg < 0xc000 || !CHANGED.with(|m| *m == msg) {
+        return false;
+    }
+    if wp.0 == std::process::id() as usize {
+        return true;
+    }
+    let w = window();
+    let lang = asio_link_host::english();
+    load_language();
+    if let Some(shared) = shared() {
+        let old = app(|a| {
+            let old = a.prefs.flags();
+            a.prefs.use_shared(&shared);
+            old
+        });
+        if !w.0.is_null() {
+            for (i, on) in shared.flags().into_iter().enumerate().skip(1) {
+                let id = 20 + i as i32;
+                // Keep pending edits in other open settings windows.
+                if checked(w, id) == old[i] {
+                    check(w, id, on);
+                }
+            }
+        }
+    }
+    if !w.0.is_null() {
+        if lang != asio_link_host::english() {
+            translate(w);
+        }
+        refresh(w);
+        let _ = InvalidateRect(Some(w), None, true);
+    }
+    let _ = InvalidateRect(Some(main), None, false);
+    true
+}
 thread_local! {static WINDOW:Cell<HWND>=Cell::new(HWND::default());}
 pub fn window() -> HWND {
     WINDOW.with(Cell::get)
@@ -250,15 +321,26 @@ pub unsafe fn load_language() {
     };
     asio_link_host::set_english(en)
 }
+unsafe fn translate(w: HWND) {
+    layout(Some(w));
+    let pick = selected(w, 10);
+    driver_list(w, Some(pick));
+    send(w, 15, CB_SETCURSEL, asio_link_host::english() as usize, 0);
+    for id in [11, 12] {
+        let current = selected(w, id);
+        send(w, id, CB_DELETESTRING, 0, 0);
+        let s = HSTRING::from(asio_link_host::tr!("По выбору драйвера", "Driver default"));
+        send(w, id, CB_INSERTSTRING, 0, s.as_ptr() as isize);
+        send(w, id, CB_SETCURSEL, current, 0);
+    }
+}
 unsafe fn change_language(w: HWND, main: HWND, en: bool) -> io::Result<()> {
     let path = file()?.with_file_name("Language.txt");
     std::fs::create_dir_all(path.parent().unwrap())?;
     profiles::replace(&path, if en { b"en" } else { b"ru" })?;
     asio_link_host::set_english(en);
-    // Reuse the same label definitions without reloading unsaved controls or the audio engine.
-    layout(Some(w));
-    let pick = selected(w, 10);
-    driver_list(w, Some(pick));
+    translate(w);
+    notify();
     refresh(w);
     let _ = InvalidateRect(Some(w), None, true);
     let _ = InvalidateRect(Some(main), None, false);
@@ -276,7 +358,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         0,
         0,
         354,
-        367,
+        383,
         0,
         0,
     ];
@@ -345,7 +427,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         84,
         13,
         cb,
-        asio_link_host::tr!("Тон 440 Гц", "440 Hz tone"),
+        asio_link_host::tr!("Тест 440 Гц", "440 Hz tone"),
     );
     item(
         0x80,
@@ -388,70 +470,70 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
             21,
             16,
             154,
-            asio_link_host::tr!(
-                "Свернуть и запустить ASIO",
-                "Start minimized and start ASIO"
-            ),
+            asio_link_host::tr!("Запускать ASIO автоматически", "Start ASIO automatically"),
         ),
         (
             22,
             183,
             154,
-            asio_link_host::tr!("Запускать вместе с Windows", "Start with Windows"),
+            asio_link_host::tr!("Запускать при входе в Windows", "Start with Windows"),
         ),
         (
             23,
             16,
             173,
-            asio_link_host::tr!("Свернуть основное окно", "Minimize main window"),
+            asio_link_host::tr!("Запускать свёрнутым", "Start minimized"),
         ),
         (
             24,
             183,
             173,
-            asio_link_host::tr!("Разрешить фокус окна", "Allow window focus"),
+            asio_link_host::tr!(
+                "Выводить на передний план при запуске",
+                "Bring to front on startup"
+            ),
         ),
         (
             25,
             16,
             192,
-            asio_link_host::tr!("Показать LOOPER", "Show LOOPER"),
+            asio_link_host::tr!("Разрешить вкладку LOOPER", "Enable LOOPER tab"),
         ),
         (
             26,
             183,
             192,
-            asio_link_host::tr!("Показать NETWORK 2", "Show NETWORK 2"),
+            asio_link_host::tr!("Разрешить вкладку NETWORK 2", "Enable NETWORK 2 tab"),
         ),
         (
             27,
             16,
             236,
-            asio_link_host::tr!("Строгий такт ASIO", "Strict ASIO clock"),
+            asio_link_host::tr!("Синхронизация по таймеру ASIO", "Use ASIO clock for WDM"),
         ),
         (
             28,
             183,
             236,
-            asio_link_host::tr!("Автонастройка формата", "Auto-set audio format"),
+            asio_link_host::tr!("Согласовать формат WDM с ASIO", "Match WDM format to ASIO"),
         ),
         (
             29,
             16,
             255,
-            asio_link_host::tr!("Устройства по умолчанию", "Set default audio devices"),
+            asio_link_host::tr!("ASIOVADPRO по умолчанию", "Use ASIOVADPRO by default"),
         ),
         (
             30,
             183,
             255,
-            asio_link_host::tr!("Разрешить PCM 32 бит", "Allow 32-bit PCM"),
+            asio_link_host::tr!("Разрешить 32-битный PCM", "Allow 32-bit PCM"),
         ),
         (
             42,
             16,
             274,
-            asio_link_host::tr!("Тон WDM 880 Гц", "880 Hz WDM tone"),
+            asio_link_host::tr!("Тестовый сигнал WDM (880 Гц)", "WDM test tone (880 Hz)"),
         ),
     ] {
         item(0x80, id, x, y, 161, 13, cb, s)
@@ -464,14 +546,25 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         153,
         17,
         tab,
-        asio_link_host::tr!("Панель звука Windows…", "Windows Sound…"),
+        asio_link_host::tr!("Звук Windows…", "Windows Sound…"),
     );
     item(0x82, 70, 12, 298, 332, 13, 0, "");
     item(
         0x82,
+        93,
+        12,
+        314,
+        77,
+        13,
+        0,
+        asio_link_host::tr!("Мониторинг", "Monitoring"),
+    );
+    item(0x82, 71, 96, 314, 248, 13, 0, "");
+    item(
+        0x82,
         85,
         16,
-        317,
+        333,
         76,
         13,
         0,
@@ -481,7 +574,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         0x85,
         15,
         96,
-        314,
+        330,
         162,
         72,
         tab | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32 | CBS_OWNERDRAWFIXED as u32,
@@ -493,7 +586,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         (1, 178, 82, asio_link_host::tr!("Применить", "Apply")),
         (2, 265, 80, asio_link_host::tr!("Закрыть", "Close")),
     ] {
-        item(0x80, id, x, 340, w, 19, tab | u32::from(id == 1), label)
+        item(0x80, id, x, 356, w, 19, tab | u32::from(id == 1), label)
     }
     b.push(0);
     b.chunks_exact(2)
@@ -540,7 +633,7 @@ unsafe fn fill(w: HWND, p: Prefs) {
     driver_list(w, None);
     let label = |n: i32| {
         if n == 0 {
-            "ASIO preferred".into()
+            asio_link_host::tr!("По выбору драйвера", "Driver default").into()
         } else {
             n.to_string()
         }
@@ -587,6 +680,52 @@ unsafe fn read(w: HWND) -> Result<Prefs, String> {
         .into(),
     )
 }
+thread_local! { static WARNING: Cell<bool> = const {Cell::new(false)}; }
+unsafe fn status(w: HWND, label: String) {
+    let (initial, saved, daw, unavailable) = app(|a| {
+        (
+            a.live.as_ref().filter(|l| l.wdm).map(|l| l.initial_flags),
+            a.prefs.flags(),
+            a.daw.is_some(),
+            [6, 8].map(|rack| a.live.is_some() && !a.has_pair(rack)),
+        )
+    });
+    let text =
+        if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, 20 + i as i32) != flags[i])) {
+            Some(if daw {
+                asio_link_host::tr!(
+                    "Изменения вступят в силу после перезапуска ASIO в DAW.",
+                    "Restart ASIO in your DAW to apply changes."
+                )
+            } else {
+                asio_link_host::tr!(
+                    "Изменения вступят в силу после перезапуска ASIO.",
+                    "Restart ASIO to apply changes."
+                )
+            })
+        } else if unavailable
+            .into_iter()
+            .enumerate()
+            .any(|(i, missing)| missing && !saved[5 + i] && checked(w, 25 + i as i32))
+        {
+            Some(asio_link_host::tr!(
+                "Новую вкладку можно добавить после остановки ASIO.",
+                "Stop ASIO before adding a new tab."
+            ))
+        } else if [1, 3, 4]
+            .into_iter()
+            .any(|i| checked(w, 20 + i as i32) != saved[i])
+        {
+            Some(asio_link_host::tr!(
+                "Изменения вступят в силу при следующем запуске.",
+                "Changes take effect on the next launch."
+            ))
+        } else {
+            None
+        };
+    WARNING.set(text.is_some());
+    let _ = SetDlgItemTextW(w, 70, &HSTRING::from(text.unwrap_or(&label)));
+}
 unsafe fn refresh(w: HWND) {
     let (active, running, tone, through, wave, label) = app(|a| match &a.live {
         Some(l) => (
@@ -625,7 +764,8 @@ unsafe fn refresh(w: HWND) {
         .chain([1])
     {
         let enable = match id {
-            21 | 22 if app(|a| a.daw.is_some()) => false,
+            1 | 22..=30 => true,
+            21 => !active && app(|a| a.daw.is_none()),
             40..=42 => running && !managed,
             50 => !running,
             53 => active,
@@ -636,29 +776,67 @@ unsafe fn refresh(w: HWND) {
             let _ = EnableWindow(c, enable);
         }
     }
-    let _ = SetDlgItemTextW(w, 70, &HSTRING::from(label));
+    status(w, label);
+    let monitor = app(|a| {
+        let Some(l) = a.live.as_ref().filter(|l| l.started) else {
+            return "—".to_string();
+        };
+        let t = l.activity.timing;
+        asio_link_host::local_format!(
+            "ASIO {} · макс. {} мкс      Клиенты {} · макс. {} мкс",
+            "ASIO {} · peak {} µs      Clients {} · peak {} µs",
+            t.processing,
+            t.max_processing,
+            t.clients,
+            t.max_clients
+        )
+    });
+    let _ = SetDlgItemTextW(w, 71, &HSTRING::from(monitor));
 }
 
+// Preserve the standalone driver's GUID and embedded auto-start profile
+// byte for byte when a running instance only edits common preferences.
+fn common_bytes(base: Option<&[u8]>, prefs: &Prefs) -> Vec<u8> {
+    let mut bytes = base
+        .map(Vec::from)
+        .unwrap_or_else(|| Prefs::default().bytes(None, &[]));
+    bytes[20..29].copy_from_slice(&prefs.flags().map(u8::from)[2..]);
+    bytes
+}
 unsafe fn apply(w: HWND) -> Result<(), String> {
-    let p = read(w)?;
+    let mut p = read(w)?;
     let choice = selected(w, 10);
-    let (id, old, data) = app(|a| {
+    let (id, old) = app(|a| {
         let id = choice
             .checked_sub(1)
             .and_then(|i| a.drivers.get(i))
             .map(|d| d.id);
-        (id, a.prefs.clone(), a.encode(false))
+        (id, a.prefs.clone())
     });
-    if !app(|a| a.daw.is_some()) {
+    let (active, hosted) = app(|a| (a.live.is_some(), a.daw.is_some()));
+    let path = file().map_err(|e| e.to_string())?;
+    let disk = stored(&path).map_err(|e| e.to_string())?;
+    let previous = disk.as_ref().map(|(_, b)| b.as_slice());
+    let standalone = !active && !hosted;
+    if let Some((latest, _)) = &disk {
+        let baseline = old.flags();
+        let mut flags = p.flags();
+        for (i, saved) in latest.flags().into_iter().enumerate().skip(1) {
+            if flags[i] == baseline[i] {
+                flags[i] = saved;
+            }
+        }
+        p = Prefs::parse(p.hz, p.frames, p.inputs, p.outputs, flags).unwrap();
+    }
+    let bytes = if standalone {
         if id.is_none() && p.auto {
             return Err(
                 asio_link_host::tr!("Выберите драйвер ASIO.", "Select an ASIO driver.").into(),
             );
         }
-        let bytes = p.bytes(id, &data?);
-        let path = file().map_err(|e| e.to_string())?;
+        let bytes = p.bytes(id, &app(|a| a.encode(false))?);
         if p.auto
-            && std::fs::read(&path).ok().as_deref() != Some(&bytes)
+            && previous != Some(bytes.as_slice())
             && !confirm(
                 w,
                 &asio_link_host::local_format!(
@@ -685,38 +863,63 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
         {
             return Err(asio_link_host::tr!("Автозапуск отменён", "Auto start cancelled").into());
         }
-        if old.login != p.login
-            && !confirm(
-                w,
-                if p.login {
-                    asio_link_host::tr!(
-                        "Добавить ASIO Link Pro X в автозагрузку?",
-                        "Start ASIO Link Pro X with Windows?"
-                    )
-                } else {
-                    asio_link_host::tr!(
-                        "Убрать ASIO Link Pro X из автозагрузки?",
-                        "Remove ASIO Link Pro X from Windows startup?"
-                    )
-                },
-            )
-        {
-            return Err(asio_link_host::tr!("Изменения отменены", "Changes cancelled").into());
-        }
+        bytes
+    } else {
+        let b = common_bytes(previous, &p);
+        p.auto = b[19] != 0;
+        b
+    };
+    let was_login = disk.as_ref().is_some_and(|(s, _)| s.login);
+    if was_login != p.login
+        && !confirm(
+            w,
+            if p.login {
+                asio_link_host::tr!(
+                    "Добавить ASIO Link Pro X в автозагрузку?",
+                    "Start ASIO Link Pro X with Windows?"
+                )
+            } else {
+                asio_link_host::tr!(
+                    "Убрать ASIO Link Pro X из автозагрузки?",
+                    "Remove ASIO Link Pro X from Windows startup?"
+                )
+            },
+        )
+    {
+        return Err(asio_link_host::tr!("Изменения отменены", "Changes cancelled").into());
+    }
+    if previous != Some(bytes.as_slice()) {
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        if old.login != p.login {
-            login(p.login)?
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        if stored(&path).map_err(|e| e.to_string())? != disk {
+            return Err(asio_link_host::tr!(
+                "Настройки изменились в другом окне. Повторите сохранение.",
+                "Settings changed in another window. Save again."
+            )
+            .into());
         }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            if p.login != old.login {
-                let _ = login(old.login);
+        if was_login != p.login {
+            login(p.login)?;
+        }
+        if let Err(e) = profiles::replace(&path, &bytes) {
+            if was_login != p.login {
+                let _ = login(was_login);
             }
             return Err(e.to_string());
         }
+        notify();
     }
     app(|a| {
+        if active {
+            a.prefs.use_shared(&p);
+            return;
+        }
         if let Some(selected) = id.filter(|_| a.daw.is_some() && a.driver != id && !a.dirty()) {
             daw::restore(a, selected);
         }
@@ -733,13 +936,21 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
     if app(|a| a.switching) {
         return Ok(());
     }
-    if matches!(id, 1 | 40..=42 | 50 | 55) && app(|a| live::daw_running(a)) {
+    if matches!(id, 40..=42 | 50 | 55) && app(|a| live::daw_running(a)) {
         return Ok(());
     }
     let active = app(|a| a.live.is_some());
     match id {
-        1 if !active => {
+        1 => {
             apply(w)?;
+            if active {
+                let flags = app(|a| a.prefs.flags());
+                for (i, on) in flags.into_iter().enumerate().skip(1) {
+                    check(w, 20 + i as i32, on);
+                }
+                let _ = InvalidateRect(Some(main), None, false);
+                return Ok(());
+            }
             let _ = DestroyWindow(w);
             let _ = ShowWindow(main, SW_RESTORE);
             let _ = SetForegroundWindow(main);
@@ -828,6 +1039,9 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
 }
 unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     if let Some(result) = theme::handle(w, msg, wp, lp) {
+        if msg == WM_CTLCOLORSTATIC && WARNING.get() && GetDlgCtrlID(HWND(lp.0 as _)) == 70 {
+            let _ = SetTextColor(HDC(wp.0 as _), color(0xffce56));
+        }
         return result;
     }
     match msg {
@@ -861,6 +1075,10 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                     send(w, 15, CB_SETCURSEL, asio_link_host::english() as usize, 0);
                     alert(w, &e.to_string());
                 }
+                return 1;
+            }
+            if (20..=30).contains(&id) {
+                refresh(w);
                 return 1;
             }
             if !matches!(id,1|2|40..=42|50..=56) {
@@ -967,13 +1185,38 @@ pub unsafe fn startup(main: HWND, auto: bool) {
 pub unsafe fn managed_dialog_test(main: HWND) {
     let w = create(main).unwrap();
     let enabled = |id| IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool();
-    for id in [1, 10, 11, 12, 13, 14, 20, 21, 22, 40, 41, 42, 50, 55] {
+    for id in [10, 11, 12, 13, 14, 20, 21, 40, 41, 42, 50, 55] {
         assert!(!enabled(id), "control {id}");
     }
-    for id in [2, 15, 53, 54, 56] {
+    for id in [1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 53, 54, 56] {
         assert!(enabled(id), "control {id}");
     }
-    for id in [1, 40, 41, 42, 50, 55] {
+    let original = app(|a| {
+        let t = &mut a.live.as_mut().unwrap().activity.timing;
+        let old = *t;
+        t.processing = 1234;
+        t.max_processing = 5678;
+        t.clients = 234;
+        t.max_clients = 456;
+        old
+    });
+    check(w, 27, true);
+    refresh(w);
+    let mut buffer = [0u16; 128];
+    let len = GetDlgItemTextW(w, 71, &mut buffer);
+    let text = String::from_utf16_lossy(&buffer[..len as usize]);
+    assert!(["1234", "5678", "234", "456"]
+        .iter()
+        .all(|v| text.contains(v)));
+    app(|a| a.live.as_mut().unwrap().activity.timing = original);
+    assert!(WARNING.get());
+    if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
+        crate::tests::preview(w, PathBuf::from(path).with_file_name("managed.bmp"));
+    }
+    check(w, 27, false);
+    refresh(w);
+    assert!(!WARNING.get());
+    for id in [40, 41, 42, 50, 55] {
         command(w, main, id).unwrap();
     }
     assert!(app(|a| live::daw_running(a)));
@@ -994,8 +1237,8 @@ pub fn dialog_roundtrip() {
             String::from_utf16_lossy(&s[..n])
         };
         assert_eq!(shown(10), "Выберите ASIO x64");
-        assert_eq!(shown(11), "ASIO preferred");
-        assert_eq!(shown(12), "ASIO preferred");
+        assert_eq!(shown(11), "По выбору драйвера");
+        assert_eq!(shown(12), "По выбору драйвера");
         assert_eq!((shown(13), shown(14)), ("32".into(), "32".into()));
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             crate::tests::preview(w, PathBuf::from(path).with_file_name("tool.bmp"));
@@ -1026,4 +1269,42 @@ pub fn dialog_roundtrip() {
         assert!(read(w).is_err());
         close();
     }
+}
+
+#[test]
+fn shared_settings_keep_host_and_standalone_audio_separate() {
+    let guid = GUID::new().unwrap();
+    let standalone = Prefs {
+        auto: true,
+        hz: 44100,
+        frames: 128,
+        inputs: 2,
+        outputs: 8,
+        ..Default::default()
+    };
+    let raw = standalone.bytes(Some(guid), empty_profile().bytes());
+    let mut daw = Prefs {
+        hz: 48000,
+        frames: 256,
+        wdm: false,
+        net2: true,
+        strict: true,
+        ..Default::default()
+    };
+    let saved = common_bytes(Some(&raw), &daw);
+    let (mut prefs, id) = Prefs::decode(&saved).unwrap();
+    assert_eq!(id, Some(guid));
+    assert_eq!(&saved[29..], &raw[29..]);
+    assert!(prefs.auto && prefs.net2 && prefs.strict && prefs.wdm);
+    assert_eq!(
+        (prefs.hz, prefs.frames, prefs.inputs, prefs.outputs),
+        (44100, 128, 2, 8)
+    );
+    prefs.looper = true;
+    daw.use_shared(&prefs);
+    assert!(daw.looper && !daw.wdm);
+    assert_eq!(
+        (daw.hz, daw.frames, daw.inputs, daw.outputs),
+        (48000, 256, 32, 32)
+    );
 }
