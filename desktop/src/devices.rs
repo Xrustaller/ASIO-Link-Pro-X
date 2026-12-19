@@ -32,10 +32,17 @@ pub fn finish(l: &mut Live, i: usize) -> Result<(), String> {
 unsafe fn choose(win: HWND, title: &str, filter: PCWSTR, save: bool) -> Option<PathBuf> {
     let mut buf = [0u16; 32768];
     let caption = HSTRING::from(title);
+    let folder = save
+        .then(profiles::recording_dir)
+        .flatten()
+        .map(|p| HSTRING::from(p.as_os_str()));
     let mut d = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: win,
         lpstrTitle: PCWSTR(caption.as_ptr()),
+        lpstrInitialDir: folder
+            .as_ref()
+            .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
         lpstrFilter: filter,
         nFilterIndex: 1,
         lpstrFile: PWSTR(buf.as_mut_ptr()),
@@ -278,7 +285,9 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     control(|l| {
         l.jobs[0] = Some(l.stream().record(&path).map_err(|e| e.to_string())?);
         Ok(())
-    })
+    })?;
+    profiles::remember_recording(&path);
+    Ok(())
 }
 unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
     let input = g == 4;
@@ -757,15 +766,34 @@ unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
         };
         read_profile(path)?
     };
-    let p = Document::parse(bytes)
-        .map_err(|_| asio_link_host::tr!("Неверный профиль OAS", "Invalid OAS profile"))?
-        .auxiliary(second)
-        .map_err(|_| {
-            asio_link_host::tr!(
-                "В OAS нет нужной пары каналов.",
-                "This OAS lacks the required channel pair."
-            )
-        })?;
+    let doc = Document::parse(bytes)
+        .map_err(|_| asio_link_host::tr!("Неверный профиль OAS", "Invalid OAS profile"))?;
+    // Legacy five-rack files only contain the first NETWORK pair.
+    // Keep explicit import possible without silently using unrelated routes.
+    if doc.extra.is_empty()
+        && !confirm(
+            win,
+            if second {
+                asio_link_host::tr!(
+                    "Использовать маршруты NETWORK для NETWORK 2?",
+                    "Use NETWORK routes for NETWORK 2?"
+                )
+            } else {
+                asio_link_host::tr!(
+                    "Использовать маршруты NETWORK для LOOPER?",
+                    "Use NETWORK routes for LOOPER?"
+                )
+            },
+        )
+    {
+        return Ok(());
+    }
+    let p = doc.auxiliary(second).map_err(|_| {
+        asio_link_host::tr!(
+            "В OAS нет нужной пары каналов.",
+            "This OAS lacks the required channel pair."
+        )
+    })?;
     if !second {
         if !confirm(
             win,

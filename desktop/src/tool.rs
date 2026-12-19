@@ -272,6 +272,7 @@ pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
         }
     }
     if !w.0.is_null() {
+        check(w, 31, check_at_start());
         if lang != asio_link_host::english() {
             translate(w);
         }
@@ -321,7 +322,28 @@ pub unsafe fn load_language() {
     };
     asio_link_host::set_english(en)
 }
+pub fn check_at_start() -> bool {
+    file()
+        .ok()
+        .and_then(|p| std::fs::read(p.with_file_name("Updates.txt")).ok())
+        .as_deref()
+        != Some(b"0")
+}
+fn save_update_setting(on: bool) -> io::Result<()> {
+    let path = file()?.with_file_name("Updates.txt");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    profiles::replace(&path, if on { b"1" } else { b"0" })
+}
+pub unsafe fn update_controls(w: HWND) {
+    let (label, button, busy) = updates::labels();
+    let _ = SetDlgItemTextW(w, 72, &HSTRING::from(label));
+    let _ = SetDlgItemTextW(w, 57, &HSTRING::from(button));
+    if let Ok(b) = GetDlgItem(Some(w), 57) {
+        let _ = EnableWindow(b, !busy);
+    }
+}
 unsafe fn translate(w: HWND) {
+    update_controls(w);
     layout(Some(w));
     let pick = selected(w, 10);
     driver_list(w, Some(pick));
@@ -358,7 +380,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         0,
         0,
         354,
-        383,
+        405,
         0,
         0,
     ];
@@ -383,7 +405,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         if b.len() % 2 == 1 {
             b.push(0)
         }
-        let style = if cls == 0x80 && matches!(id, 1 | 2 | 50..=56) {
+        let style = if cls == 0x80 && matches!(id, 1 | 2 | 50..=57) {
             WS_TABSTOP.0 | BS_OWNERDRAW as u32
         } else {
             style
@@ -575,18 +597,33 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         15,
         96,
         330,
-        162,
+        97,
         72,
         tab | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32 | CBS_OWNERDRAWFIXED as u32,
         "",
     );
+    item(0x82, 72, 202, 333, 142, 13, 0, "");
+    item(
+        0x80,
+        31,
+        16,
+        355,
+        190,
+        13,
+        cb,
+        asio_link_host::tr!(
+            "Проверять обновления при запуске",
+            "Check for updates at startup"
+        ),
+    );
+    item(0x80, 57, 211, 351, 134, 19, tab, "");
     for (id, x, w, label) in [
         (55, 10, 89, asio_link_host::tr!("Сбросить", "Reset")),
         (56, 104, 68, asio_link_host::tr!("О программе", "About")),
         (1, 178, 82, asio_link_host::tr!("Применить", "Apply")),
         (2, 265, 80, asio_link_host::tr!("Закрыть", "Close")),
     ] {
-        item(0x80, id, x, 356, w, 19, tab | u32::from(id == 1), label)
+        item(0x80, id, x, 378, w, 19, tab | u32::from(id == 1), label)
     }
     b.push(0);
     b.chunks_exact(2)
@@ -973,17 +1010,15 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
             fill(w, Prefs::default());
             send(w, 10, CB_SETCURSEL, 0, 0);
         }
-        56 => {
-            parameter::notice(
-                w,
-                asio_link_host::tr!("О программе", "About"),
-                asio_link_host::tr!(
-                    "ASIO Link Pro X\nАвтор порта на Rust — Xrustaller\n\nr8brain-free-src · MIT",
-                    "ASIO Link Pro X\nRust port by Xrustaller\n\nr8brain-free-src · MIT"
-                ),
-                false,
-            );
+        57 => {
+            if updates::available().is_some() {
+                updates::open(w)
+            } else {
+                updates::start(main);
+                update_controls(w);
+            }
         }
+        56 => about::show(w)?,
         40..=42 if active => {
             let on = checked(w, id);
             if on
@@ -1047,6 +1082,8 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
     match msg {
         WM_INITDIALOG => {
             SetWindowLongPtrW(w, GWLP_USERDATA, lp.0);
+            check(w, 31, check_at_start());
+            update_controls(w);
             combo(
                 w,
                 15,
@@ -1077,11 +1114,20 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 }
                 return 1;
             }
+            if id == 31 && (wp.0 >> 16) as u32 == BN_CLICKED {
+                if let Err(e) = save_update_setting(checked(w, 31)) {
+                    check(w, 31, check_at_start());
+                    alert(w, &e.to_string());
+                } else {
+                    notify();
+                }
+                return 1;
+            }
             if (20..=30).contains(&id) {
                 refresh(w);
                 return 1;
             }
-            if !matches!(id,1|2|40..=42|50..=56) {
+            if !matches!(id,1|2|40..=42|50..=57) {
                 return 0;
             }
             if let Err(e) = command(w, main, id) {
@@ -1188,7 +1234,9 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     for id in [10, 11, 12, 13, 14, 20, 21, 40, 41, 42, 50, 55] {
         assert!(!enabled(id), "control {id}");
     }
-    for id in [1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 53, 54, 56] {
+    for id in [
+        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 53, 54, 56, 57,
+    ] {
         assert!(enabled(id), "control {id}");
     }
     let original = app(|a| {
@@ -1237,6 +1285,8 @@ pub fn dialog_roundtrip() {
             String::from_utf16_lossy(&s[..n])
         };
         assert_eq!(shown(10), "Выберите ASIO x64");
+        assert_eq!(shown(57), "Проверить обновления");
+        assert_eq!(shown(72), concat!("v", env!("CARGO_PKG_VERSION")));
         assert_eq!(shown(11), "По выбору драйвера");
         assert_eq!(shown(12), "По выбору драйвера");
         assert_eq!((shown(13), shown(14)), ("32".into(), "32".into()));

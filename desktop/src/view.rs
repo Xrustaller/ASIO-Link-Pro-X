@@ -1,4 +1,5 @@
 use crate::model::*;
+pub(crate) mod about;
 use asio_link_core::oas::Route;
 use windows::{
     core::w,
@@ -16,6 +17,7 @@ pub enum Action {
     Record,
     Net(u32),
     Tool,
+    Update,
     Rack(u8),
     Profiles,
     Create,
@@ -237,6 +239,14 @@ impl Layout {
                 asio_link_host::local_format!("Уровень  {}    ▾", "Level  {}    ▾", db(r.level)),
                 true,
             ))
+        }
+        if let Some(tag) = crate::updates::available() {
+            c.push((
+                (w - 530, 10, w - 385, 43),
+                Update,
+                format!("↑  {tag}"),
+                !a.switching,
+            ));
         }
         if primary {
             c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), true));
@@ -465,6 +475,7 @@ fn hint(act: Action, a: &App) -> String {
             "Передача по TCP · адрес и формат",
             "TCP output · address and format"
         ),
+        Update => tr!("Открыть релиз на GitHub", "Open release on GitHub"),
         Tool => tr!(
             "Настройки ASIO, WDM и языка",
             "ASIO, WDM and language settings"
@@ -628,7 +639,12 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         asio_link_host::tr!("Драйвер не выбран", "No driver selected"),
         |d| d.name.as_str(),
     );
-    d.label((202, 10, w - 375, 43), driver, TEXT, 1, false);
+    let right = if crate::updates::available().is_some() {
+        w - 540
+    } else {
+        w - 375
+    };
+    d.label((202, 10, right, 43), driver, TEXT, 1, false);
     let cfg = a.prefs.config(a.channels);
     d.label(
         (w - 370, 10, w - 226, 43),
@@ -681,8 +697,8 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             let area = l.cell(p, a);
             let highlighted = a.selected.is_some_and(|r| ends(r).contains(&p))
                 || a.drag.is_some_and(|t| t.origin == p);
-            let peak = if a.preview.is_some() && matches!(g, 4 | 5) {
-                0.
+            let peak = if let (Some(rack @ (6 | 8)), 4 | 5, Some(live)) = (a.preview, g, &a.live) {
+                live.activity.aux_peaks[(rack - 6) as usize + (g - 4) as usize].0[p.1 as usize]
             } else if let Some(live) = &a.live {
                 live.activity.peaks[g as usize].0[p.1 as usize]
             } else if a.rack == 6 && matches!(g, 4 | 5) {
@@ -765,6 +781,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             Delay(g, _) => (0x111923, 0x111923, tone(g), 4),
             Master(g) => (0x111923, 0x111923, tone(g), 0),
             Map(..) => (0x1d2a39, 0x324154, 0xc0d1e4, 4),
+            Update => (0x173833, 0x34615a, MINT, 1),
             Flow if a.flow => (0x173833, 0x34615a, MINT, 1),
             Record if recorder != Recording::Idle => (0xe12337, 0xff4352, 0xffffff, 1),
             Record => (0x1a2533, 0x303f51, 0xff3848, 1),

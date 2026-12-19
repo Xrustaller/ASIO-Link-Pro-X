@@ -113,6 +113,7 @@ impl Plan {
 }
 pub(crate) struct Ports {
     pub plan: Plan,
+    pub(crate) aux_peaks: [bridge::Meter; 4],
     secondary: Option<Box<Ports>>,
     looping: Option<Loop>,
     delay: usize,
@@ -131,6 +132,7 @@ impl Ports {
     pub fn new(plan: Plan, f: usize, n: usize) -> Result<Self> {
         Ok(Self {
             plan,
+            aux_peaks: Default::default(),
             secondary: None,
             looping: None,
             delay: 0,
@@ -156,10 +158,11 @@ impl Ports {
         meter: Option<&mut bridge::Meter>,
     ) {
         if let Some(l) = &mut self.looping {
+            self.aux_peaks[0].record(&l.last, self.f);
             l.mix(self.f, host, driver);
         }
         if let Some(net) = &mut self.secondary {
-            net.receive(host, driver, None);
+            net.receive(host, driver, Some(&mut self.aux_peaks[2]));
         }
         let Some(r) = &self.input else { return };
         self.clock.fetch_add(self.f as u64, Ordering::Relaxed);
@@ -192,9 +195,10 @@ impl Ports {
             for (dst, x) in l.last.iter_mut().zip(&l.local) {
                 *dst += *x;
             }
+            self.aux_peaks[1].record(&l.last, self.f);
         }
         if let Some(net) = &mut self.secondary {
-            net.send(host, driver, None);
+            net.send(host, driver, Some(&mut self.aux_peaks[3]));
         }
         if let Some(rec) = &self.record {
             rec.push(driver)

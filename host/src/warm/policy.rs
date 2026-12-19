@@ -26,21 +26,33 @@ fn check(hr: i32) -> Result<(), String> {
         Ok(())
     }
 }
-fn first(name: &str) -> bool {
-    let s = name.to_ascii_lowercase();
-    s.contains("asiovadpro")
-        && (s.split(|c: char| !c.is_ascii_digit()).any(|n| n == "01")
-            || s.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|n| n == "wave1" || n == "mix1"))
+// WinMM returns the same UTF-16 endpoint ID as IMMDevice::GetId.
+// A renamed or truncated friendly name is not an endpoint identifier.
+unsafe fn wave_id(index: u32) -> Option<String> {
+    const INSTANCE: u32 = 2065;
+    const SIZE: u32 = 2066;
+    let h = Some(HWAVEOUT(index as usize as _));
+    let mut bytes = 0u32;
+    if waveOutMessage(h, SIZE, (&mut bytes as *mut u32) as usize, 0) != 0
+        || !(2..=65536).contains(&bytes)
+        || bytes % 2 != 0
+    {
+        return None;
+    }
+    let mut id = vec![0u16; bytes as usize / 2];
+    if waveOutMessage(h, INSTANCE, id.as_mut_ptr() as usize, bytes as usize) != 0 {
+        return None;
+    }
+    String::from_utf16(&id[..id.iter().position(|v| *v == 0)?]).ok()
+}
+fn unique_first(devices: &[Endpoint]) -> Option<&str> {
+    let mut matches = devices.iter().filter(|d| d.slot == Some(0));
+    let id = matches.next()?.id.as_str();
+    matches.next().is_none().then_some(id)
 }
 // Never guess a default from a user-editable label or change just one side.
 fn default_pair<'a>(render: &'a [Endpoint], capture: &'a [Endpoint]) -> Option<[&'a str; 2]> {
-    fn unique(devices: &[Endpoint]) -> Option<&str> {
-        let mut matches = devices.iter().filter(|d| d.slot == Some(0));
-        let id = matches.next()?.id.as_str();
-        matches.next().is_none().then_some(id)
-    }
-    Some([unique(render)?, unique(capture)?])
+    Some([unique_first(render)?, unique_first(capture)?])
 }
 fn update(b: &mut [u8], rate: u32, bits: u16) -> Result<(), String> {
     let channels = u16::from_le_bytes([b[2], b[3]]);
@@ -102,8 +114,8 @@ impl PolicySession {
         if !format && !default {
             return Ok(None);
         }
-        let render = enumerate(eRender).map_err(|e| e.to_string())?;
-        let capture = enumerate(eCapture).map_err(|e| e.to_string())?;
+        let render = enumerate(eRender).unwrap_or_default();
+        let capture = enumerate(eCapture).unwrap_or_default();
         let defaults = default_pair(&render, &capture).filter(|_| default);
         if defaults.is_none() && (!format || (render.is_empty() && capture.is_empty())) {
             return Ok(None);
@@ -126,33 +138,47 @@ impl PolicySession {
         };
         if format {
             for device in render.iter().chain(&capture) {
-                let id = HSTRING::from(&device.id);
-                let mut ptr: *mut u8 = null_mut();
-                check(
-                    call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
-                )?;
-                if ptr.is_null() {
-                    return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
-                }
-                let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
-                let original = std::slice::from_raw_parts(ptr, n).to_vec();
-                CoTaskMemFree(Some(ptr.cast()));
-                let mut next = original.clone();
-                update(&mut next, rate, bits)?;
-                if next != original {
-                    s.format(&id, &next)?;
-                    s.changed.push((id, original))
+                let mut apply_format = || -> Result<(), String> {
+                    let id = HSTRING::from(&device.id);
+                    let mut ptr: *mut u8 = null_mut();
+                    check(
+                        call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
+                    )?;
+                    if ptr.is_null() {
+                        return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
+                    }
+                    let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
+                    let original = std::slice::from_raw_parts(ptr, n).to_vec();
+                    CoTaskMemFree(Some(ptr.cast()));
+                    let mut next = original.clone();
+                    update(&mut next, rate, bits)?;
+                    if next != original {
+                        s.format(&id, &next)?;
+                        s.changed.push((id, original))
+                    }
+                    Ok(())
+                };
+                if let Err(e) = apply_format() {
+                    eprintln!("ASIOVADPRO {}: {e}", device.name);
                 }
             }
         }
         if let Some(ids) = defaults {
-            for (flow, id) in [eRender, eCapture].into_iter().zip(ids) {
-                let id = HSTRING::from(id);
-                let old = default_id(flow)?;
-                if old != id {
-                    s.set_default(&id)?;
-                    s.previous.push((flow, id, old))
+            let mut apply_pair = || -> Result<(), String> {
+                let previous = [default_id(eRender)?, default_id(eCapture)?];
+                for ((flow, id), old) in [eRender, eCapture].into_iter().zip(ids).zip(previous) {
+                    let id = HSTRING::from(id);
+
+                    if old != id {
+                        s.set_default(&id)?;
+                        s.previous.push((flow, id, old))
+                    }
                 }
+                Ok(())
+            };
+            if let Err(e) = apply_pair() {
+                eprintln!("ASIOVADPRO defaults: {e}");
+                s.restore_defaults();
             }
         }
         Ok(Some(s))
@@ -161,14 +187,23 @@ impl PolicySession {
         self.changed.clear()
     }
 }
+impl PolicySession {
+    unsafe fn restore_defaults(&mut self) {
+        self.previous
+            .retain(|(flow, id, old)| match default_id(*flow) {
+                Ok(v) if v == *id => {
+                    check(call!(self.policy.as_raw(),12,i32,*const u16=>old.as_ptr(),i32=>0))
+                        .is_err()
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            });
+    }
+}
 impl Drop for PolicySession {
     fn drop(&mut self) {
         unsafe {
-            for (flow, id, old) in &self.previous {
-                if default_id(*flow).is_ok_and(|v| v == *id) {
-                    let _ = self.set_default(old);
-                }
-            }
+            self.restore_defaults();
             for (id, b) in self.changed.iter().rev() {
                 let _ = self.format(id, b);
             }
@@ -194,16 +229,13 @@ impl WaveTone {
             return Err(crate::tr!("Частота WDM вне диапазона", "WDM rate out of range").into());
         }
         unsafe {
-            let mut caps = WAVEOUTCAPSW::default();
+            let endpoints = list().map_err(|e| e.to_string())?;
+            let first = unique_first(&endpoints);
             let id = (0..waveOutGetNumDevs())
                 .find(|&i| {
-                    if waveOutGetDevCapsW(i as usize, &mut caps, size_of::<WAVEOUTCAPSW>() as u32)
-                        != 0
-                    {
-                        return false;
-                    }
-                    let name = caps.szPname;
-                    first(&String::from_utf16_lossy(&name))
+                    first.is_some_and(|target| {
+                        wave_id(i).is_some_and(|v| v.eq_ignore_ascii_case(target))
+                    })
                 })
                 .ok_or(crate::tr!(
                     "Не найден выход ASIOVADPRO Speakers 01",
@@ -310,8 +342,7 @@ mod tests {
         update(&mut b, 48000, 24).unwrap();
         assert_eq!(&b[12..16], &[6, 0, 24, 0]);
         assert_eq!(b[18], 24);
-        assert!(first("ASIOVADPRO Speakers 01"));
-        assert!(!first("ASIOVADPRO Speakers 10"));
+
         let d = samples(48000);
         assert_eq!(d.len(), 96000);
         assert_eq!(d.chunks_exact(2).filter(|p| p[0] != p[1]).count(), 0);

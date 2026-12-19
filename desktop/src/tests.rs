@@ -1,7 +1,9 @@
 use super::*;
 pub(crate) unsafe fn preview(win: HWND, path: PathBuf) {
-    let is_tool = win == tool::window();
-    let (w, h) = if is_tool {
+    capture(win, path, win == tool::window());
+}
+pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
+    let (w, h) = if is_dialog {
         let mut r = RECT::default();
         GetWindowRect(win, &mut r).unwrap();
         (r.right - r.left, r.bottom - r.top)
@@ -12,7 +14,7 @@ pub(crate) unsafe fn preview(win: HWND, path: PathBuf) {
     let dc = CreateCompatibleDC(Some(screen));
     let bitmap = CreateCompatibleBitmap(screen, w, h);
     let old = SelectObject(dc, bitmap.into());
-    if is_tool {
+    if is_dialog {
         SendMessageW(
             win,
             WM_PRINT,
@@ -67,6 +69,9 @@ pub(crate) unsafe fn preview(win: HWND, path: PathBuf) {
 #[test]
 fn desktop_roundtrip() {
     unsafe {
+        if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
+            negotiation(std::path::Path::new(&exe));
+        }
         profiles::roundtrip();
         STATE.with(|s| *s.borrow_mut() = Some(App::new()));
         tool::dialog_roundtrip();
@@ -667,6 +672,11 @@ fn desktop_roundtrip() {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 assert_eq!(live.stream().peer_status(key), Some(1));
+                assert_eq!(live.mock().change_latency([23, 41]), 1);
+                assert!(!live.stream().poll().unwrap().reset);
+                assert_eq!(live.stream().latency(), Some([23, 41]));
+                assert_eq!(live.mock().notify(5), 1);
+                assert!(!live.stream().poll().unwrap().reset);
                 live.stream().request_daw_reset(key).unwrap();
                 let signal = live.pulse(34);
                 assert_eq!((signal[2], signal[39]), (1., 0.5));
@@ -767,6 +777,9 @@ fn desktop_roundtrip() {
             assert_eq!(live.pulse(32)[9], 0.);
             assert_eq!(live.mock().silence().unwrap()[9], 1.);
             assert_eq!(live.mock().silence().unwrap()[9], 0.);
+            let m = live.stream().poll().unwrap();
+            assert_eq!(m.aux_peaks[0].0[0], 1.);
+            assert_eq!(m.aux_peaks[1].0[0], 1.);
             live.stream().looper(None).unwrap();
             for (rate, sync, threshold) in [(48000, false, 0.999), (44100, true, 0.5)] {
                 live.stream().secondary(Some(&aux)).unwrap();
@@ -787,6 +800,9 @@ fn desktop_roundtrip() {
                     }
                 }
                 assert!(received);
+                let m = live.stream().poll().unwrap();
+                assert!(m.aux_peaks[2].0[0] > threshold);
+                assert!(m.aux_peaks[3].0[0] > 0.);
                 if rate == 48000 {
                     assert!(live.stream().reset_network_input(true, -1.).is_err());
                     live.stream().reset_network_input(true, 10.).unwrap();
@@ -917,5 +933,64 @@ fn asymmetric_channel_layout() {
         a.map(2, 0, false);
         assert_eq!(a.routes.len(), inputs.min(32));
         a.map(2, 0, true);
+    }
+}
+
+#[inline(never)]
+fn negotiation(exe: &std::path::Path) {
+    use asio_link_host::{invite::Invite, probe::Probe};
+    use std::time::{Duration, Instant};
+    let marker =
+        std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
+    let mut child = std::process::Command::new(exe)
+        .args(["-B", "tests/client_com.py", "negotiate"])
+        .arg(&marker)
+        .current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut probe = Probe::new(daw::direct(32).main).unwrap();
+    for expected in [Some((44100, 256)), Some((44100, 512)), None] {
+        let s = probe.stream();
+        let key = s.add_daw_configured(500, true, true).unwrap();
+        let ticket = Invite {
+            key,
+            rate: s.rate(),
+            frames: s.frames() as u32,
+            channels: 32,
+            profile: daw::direct(32),
+        }
+        .publish_daw(exe, child.id())
+        .unwrap();
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap()
+        }
+        if let Some(want) = expected {
+            loop {
+                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+                if let Some(req) = s.change_request(key, true) {
+                    assert_eq!(req, want);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            drop(ticket);
+            if want.1 == 512 {
+                assert!(probe.request_buffer_change())
+            } else {
+                probe.request_rate(want.0)
+            }
+            probe = probe.reopen(daw::direct(32).main).unwrap();
+        } else {
+            assert!(child.wait().unwrap().success());
+        }
     }
 }

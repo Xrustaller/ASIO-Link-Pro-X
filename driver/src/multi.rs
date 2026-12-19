@@ -73,6 +73,9 @@ pub unsafe extern "system" fn AsioLinkProcessPeer(
         return POINTER;
     };
     let Some(render) = render else { return INVALID };
+    // The raw render API has no asioMessage callback. Consume pending
+    // notifications so they cannot keep the next block from being delivered.
+    let _ = peer.take_notices();
     match peer.process(|b, input, output| {
         render(
             user,

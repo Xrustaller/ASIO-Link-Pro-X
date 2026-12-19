@@ -362,6 +362,9 @@ impl Bridge {
             .as_mut()
             .and_then(|g| g.client.as_mut())
             .ok_or(Error::Init)?;
+        if let Some(tool) = &c.tool {
+            peer.widths(tool.config.inputs, tool.config.outputs);
+        }
         if primary && c.peers.iter().any(|p| p.primary) {
             return Err(Error::Busy);
         }
@@ -643,6 +646,7 @@ pub struct Activity {
     pub wdm: Option<asio_link_core::wdm::Monitor>,
     pub rows: [u64; 8],
     pub peaks: [Meter; 8],
+    pub aux_peaks: [Meter; 4],
     pub blocks: u64,
     pub reset: bool,
     pub reset_reason: Option<ResetReason>,
@@ -652,8 +656,6 @@ pub enum ResetReason {
     Driver,
     Rate,
     Buffer,
-    Resync,
-    Latency,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ToolConfig {
@@ -714,7 +716,7 @@ pub struct Standalone {
     rate: f64,
     frames: i32,
     physical: [i32; 2],
-    latency: Option<[i32; 2]>,
+    latency: std::cell::Cell<Option<[i32; 2]>>,
 }
 unsafe extern "system" fn silent_client(_: i32, _: i32) {}
 unsafe extern "system" fn standalone_message(
@@ -726,7 +728,11 @@ unsafe extern "system" fn standalone_message(
     match selector {
         1 => matches!(value, 2..=6) as i32,
         2 => 2,
-        3 | 5 | 6 => 1,
+        3 => 1,
+        5 | 6 => {
+            NOTICES.fetch_or(1 << selector, Ordering::Release);
+            1
+        }
         4 => {
             RESET.store(4, Ordering::Release);
             1
@@ -846,7 +852,7 @@ impl Standalone {
             rate,
             frames,
             physical,
-            latency,
+            latency: std::cell::Cell::new(latency),
         })
     }
     pub fn begin(&mut self) -> Result<()> {
@@ -918,7 +924,58 @@ impl Standalone {
         self.bridge.count
     }
     pub fn add_daw(&self, timeout: u32) -> Result<multi::Key> {
-        self.bridge.join_peer(timeout, true)
+        self.add_daw_configured(timeout, false, false)
+    }
+    pub fn add_daw_configured(
+        &self,
+        timeout: u32,
+        auto_rate: bool,
+        auto_size: bool,
+    ) -> Result<multi::Key> {
+        let [min, max, step] = if auto_size {
+            let (mut min, mut max, mut preferred, mut step) = (0, 0, 0, 0);
+            let p = self.bridge.object;
+            if unsafe {
+                call!(p,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut preferred,*mut i32=>&mut step)
+            } == 0
+                && min > 0
+                && max >= min
+            {
+                [min, max, step]
+            } else {
+                [self.frames, self.frames, 0]
+            }
+        } else {
+            [self.frames, self.frames, 0]
+        };
+        let mut rates = 0;
+        if auto_rate {
+            for (i, &rate) in multi::RATES.iter().enumerate() {
+                if unsafe { call!(self.bridge.object,12,i32,f64=>rate as f64) } == 0 {
+                    rates |= 1 << i
+                }
+            }
+        }
+        let key = self.bridge.join_peer(timeout, true)?;
+        // Publish capabilities before the ticket can be read by the client.
+        let mut guard = GRAPH.lock().map_err(|_| Error::Init)?;
+        let peer = guard
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .and_then(|c| c.peers.iter().find(|p| p.key == key))
+            .ok_or(Error::Init)?;
+        peer.capabilities(multi::Capabilities {
+            min,
+            max,
+            step,
+            rates,
+        });
+        Ok(key)
+    }
+    pub fn change_request(&self, key: multi::Key, allowed: bool) -> Option<(u32, i32)> {
+        self.with_peer(key, |p| Ok(p.change(allowed)))
+            .ok()
+            .flatten()
     }
     pub fn add_peer(&self, timeout: u32) -> Result<multi::Key> {
         self.bridge.add_peer(timeout)
@@ -936,13 +993,25 @@ impl Standalone {
         self.physical
     }
     pub fn latency(&self) -> Option<[i32; 2]> {
-        self.latency
+        self.latency.get()
     }
     pub fn update(&self, p: Profile) -> Result<()> {
         self.bridge.update_profile(p)
     }
     pub fn poll(&self) -> Result<Activity> {
-        let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
+        // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
+        let notices = NOTICES.swap(0, Ordering::AcqRel);
+        if notices & (1 << 6) != 0 {
+            let (mut li, mut lo) = (0, 0);
+            let p = self.bridge.object;
+            if unsafe { call!(p,10,i32,*mut i32=>&mut li,*mut i32=>&mut lo) } == 0 {
+                self.latency.set(Some([li, lo]));
+            }
+        }
+        let mut guard = GRAPH.try_lock().map_err(|_| {
+            NOTICES.fetch_or(notices, Ordering::Release);
+            Error::Busy
+        })?;
         let g = guard.as_mut().ok_or(Error::Init)?;
         let wdm = g
             .client
@@ -950,17 +1019,33 @@ impl Standalone {
             .and_then(|c| c.endpoint.as_ref())
             .map(|e| e.bus.monitor());
         let timing = g.client.as_ref().ok_or(Error::Init)?.timing;
+        let reset = RESET.load(Ordering::Acquire);
+        let bits = notices | if reset != 0 { 1 << 3 } else { 0 };
+        if bits != 0 {
+            for peer in &g.client.as_ref().ok_or(Error::Init)?.peers {
+                if notices & (1 << 6) != 0 {
+                    if let Some([li, lo]) = self.latency.get() {
+                        peer.latency(li, lo)
+                    }
+                }
+                peer.notify(bits);
+            }
+        }
+        let aux_peaks = g
+            .client
+            .as_mut()
+            .and_then(|c| c.ports.as_mut())
+            .map(|p| std::mem::take(&mut p.aux_peaks))
+            .unwrap_or_default();
         let rows = g
             .client
             .as_mut()
             .and_then(|c| c.activity.as_mut())
             .ok_or(Error::Init)?;
-        let reset_reason = match RESET.load(Ordering::Acquire) {
+        let reset_reason = match reset {
             0 => None,
             RATE_CHANGED => Some(ResetReason::Rate),
             4 => Some(ResetReason::Buffer),
-            5 => Some(ResetReason::Resync),
-            6 => Some(ResetReason::Latency),
             _ => Some(ResetReason::Driver),
         };
         Ok(Activity {
@@ -974,6 +1059,7 @@ impl Standalone {
                     .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
             }),
             peaks: std::mem::take(rows.as_mut()),
+            aux_peaks,
             blocks: g.processed,
             reset: reset_reason.is_some(),
             reset_reason,

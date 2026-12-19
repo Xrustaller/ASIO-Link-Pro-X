@@ -39,12 +39,13 @@ struct Work {
     buffers: Option<Buffers>,
 }
 struct ClockState {
+    latency: Mutex<[i32; 2]>,
     now: Mutex<(u64, u64)>,
     run: AtomicBool,
 }
 pub(super) struct Device {
-    latency: [i32; 2],
-    channels: i32,
+    caps: asio_link_host::multi::Capabilities,
+    channels: [i32; 2],
     frames: i32,
     rate: f64,
     work: Arc<Mutex<Work>>,
@@ -125,18 +126,18 @@ unsafe extern "system" fn channels(p: This, a: *mut i32, b: *mut i32) -> i32 {
     if a.is_null() || b.is_null() {
         return INVALID;
     }
-    *a = device(p).channels;
-    *b = *a;
+    [*a, *b] = device(p).channels;
     0
 }
 unsafe extern "system" fn size(p: This, a: *mut i32, b: *mut i32, c: *mut i32, d: *mut i32) -> i32 {
     if [a, b, c, d].iter().any(|v| v.is_null()) {
         return INVALID;
     }
-    *a = device(p).frames;
-    *b = *a;
-    *c = *a;
-    *d = -1;
+    let dev = device(p);
+    *a = dev.caps.min;
+    *b = dev.caps.max;
+    *c = dev.frames;
+    *d = dev.caps.step;
     0
 }
 unsafe extern "system" fn rate(p: This, out: *mut f64) -> i32 {
@@ -147,11 +148,64 @@ unsafe extern "system" fn rate(p: This, out: *mut f64) -> i32 {
     0
 }
 unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
-    if r == device(p).rate {
+    if r == device(p).rate || device(p).caps.supports(r) {
         0
     } else {
         -995
     }
+}
+// Only the primary, idle DAW can replace the negotiated stream. Never
+// change mappings underneath buffers held by the client or its audio thread.
+unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
+    let d = device(p);
+    if !d.initialized.load(SeqCst) || d.thread.lock().unwrap().is_some() {
+        return -997;
+    }
+    {
+        let w = d.work.lock().unwrap();
+        if w.buffers.is_some() || !w.remote.request_change(hz as u32, n) {
+            return -997;
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let Ok(inv) = asio_link_host::invite::Invite::daw() else {
+            continue;
+        };
+        let Ok(next) = Remote::reserve(
+            inv.key,
+            inv.channels as usize,
+            inv.frames as usize,
+            inv.rate,
+            &inv.profile.main,
+        ) else {
+            continue;
+        };
+        // A failed hardware change can publish the old settings again.
+        let dev = (*p).peer.as_mut().unwrap();
+        dev.rate = inv.rate;
+        dev.frames = inv.frames as i32;
+        dev.channels = next.widths();
+        dev.caps = next.capabilities();
+        *dev.clock.latency.lock().unwrap() = next.latency();
+        dev.work.lock().unwrap().remote = next;
+        return if inv.rate == hz && inv.frames as i32 == n {
+            0
+        } else {
+            -995
+        };
+    }
+    -997
+}
+unsafe extern "system" fn set_rate(p: This, r: f64) -> i32 {
+    if r == device(p).rate {
+        return 0;
+    }
+    if !device(p).caps.supports(r) {
+        return -995;
+    }
+    change(p, r, device(p).frames)
 }
 unsafe extern "system" fn position(p: This, n: *mut [u32; 2], t: *mut [u32; 2]) -> i32 {
     if n.is_null() || t.is_null() {
@@ -164,7 +218,9 @@ unsafe extern "system" fn position(p: This, n: *mut [u32; 2], t: *mut [u32; 2]) 
 }
 unsafe extern "system" fn info(p: This, ch: *mut Info) -> i32 {
     let Some(c) = ch.as_mut() else { return INVALID };
-    if !(0..device(p).channels).contains(&c.index) || !matches!(c.input, 0 | 1) {
+    if !(0..device(p).channels[usize::from(c.input != 1)]).contains(&c.index)
+        || !matches!(c.input, 0 | 1)
+    {
         return -1000;
     }
     c.kind = 20;
@@ -196,11 +252,15 @@ unsafe extern "system" fn create(
     if !d.initialized.load(SeqCst) || d.thread.lock().unwrap().is_some() {
         return -997;
     }
-    if b.is_null() || c.is_null() || n <= 0 || n as i64 > d.channels as i64 * 2 || f != d.frames {
+    if b.is_null()
+        || c.is_null()
+        || n <= 0
+        || n as i64 > i64::from(d.channels.iter().sum::<i32>())
+        || (f != d.frames && !d.caps.accepts(f))
+    {
         return INVALID;
     }
-    let mut work = d.work.lock().unwrap();
-    if work.buffers.is_some() {
+    if d.work.lock().unwrap().buffers.is_some() {
         return -997;
     }
     let timed = (*c).time;
@@ -213,12 +273,28 @@ unsafe extern "system" fn create(
         return INVALID;
     }
     let desc = std::slice::from_raw_parts_mut(b, n as usize);
+    if desc.iter().enumerate().any(|(i, x)| {
+        !matches!(x.input, 0 | 1)
+            || !(0..d.channels[usize::from(x.input != 1)]).contains(&x.index)
+            || desc[..i]
+                .iter()
+                .any(|prev| prev.input == x.input && prev.index == x.index)
+    }) {
+        return INVALID;
+    }
+    if f != d.frames {
+        let rc = change(p, d.rate, f);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    let d = device(p);
     let mut lanes = Vec::<Lane>::new();
     for x in desc.iter() {
         let input = x.input == 1;
         let index = x.index as usize;
         if !matches!(x.input, 0 | 1)
-            || index >= d.channels as usize
+            || index >= d.channels[usize::from(!input)] as usize
             || lanes.iter().any(|l| l.index == index && l.input == input)
         {
             return INVALID;
@@ -233,7 +309,7 @@ unsafe extern "system" fn create(
         x.halves = l.data.each_mut().map(|b| b.as_mut_ptr().cast())
     }
     *d.active.lock().unwrap() = lanes.iter().map(|l| (l.input, l.index)).collect();
-    work.buffers = Some(Buffers {
+    d.work.lock().unwrap().buffers = Some(Buffers {
         message: if (*c).message.is_null() {
             None
         } else {
@@ -268,6 +344,17 @@ unsafe extern "system" fn start(p: This) -> i32 {
             let Work { remote, buffers } = &mut *w;
             let b = buffers.as_mut().unwrap();
             while clock.run.load(SeqCst) {
+                let flags = remote.take_notices();
+                if flags & (1 << 6) != 0 {
+                    *clock.latency.lock().unwrap() = remote.latency();
+                }
+                if let Some(message) = b.message {
+                    for selector in [6, 5, 3] {
+                        if flags & (1 << selector) != 0 {
+                            message(selector, 0, null_mut(), null_mut());
+                        }
+                    }
+                }
                 if remote
                     .process(|block, src, dst| b.process(block, src, dst, hz, &clock))
                     .is_err()
@@ -304,7 +391,7 @@ unsafe extern "system" fn latency(p: This, a: *mut i32, b: *mut i32) -> i32 {
     if a.is_null() || b.is_null() {
         return INVALID;
     }
-    let [li, lo] = device(p).latency;
+    let [li, lo] = *device(p).clock.latency.lock().unwrap();
     if li < 0 || lo < 0 {
         return -997;
     }
@@ -327,7 +414,7 @@ static METHODS: Table<24> = Table([
     size as Ptr,
     can_rate as Ptr,
     rate as Ptr,
-    can_rate as Ptr,
+    set_rate as Ptr,
     clocks as Ptr,
     clock as Ptr,
     position as Ptr,
@@ -381,9 +468,10 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
     }
     let obj = &mut *(*out as This);
     obj.table = METHODS.0.as_ptr();
+    let latency = remote.latency();
     obj.peer = Some(Device {
-        latency: remote.latency(),
-        channels: channels as i32,
+        caps: remote.capabilities(),
+        channels: remote.widths(),
         frames: frames as i32,
         rate: hz,
         work: Arc::new(Mutex::new(Work {
@@ -391,6 +479,7 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
             buffers: None,
         })),
         clock: Arc::new(ClockState {
+            latency: Mutex::new(latency),
             now: Mutex::new((0, 0)),
             run: AtomicBool::new(false),
         }),

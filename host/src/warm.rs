@@ -56,7 +56,7 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
     let devices = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
     let mut choices = Vec::new();
     for i in 0..devices.GetCount()? {
-        let d = devices.Item(i)?;
+        let Ok(d) = devices.Item(i) else { continue };
         let Ok(store) = d.OpenPropertyStore(STGM_READ) else {
             continue;
         };
@@ -68,14 +68,11 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
             .and_then(|path| wave_index(&path));
         let name =
             property(&store, &PKEY_Device_FriendlyName).unwrap_or_else(|_| "ASIOVADPRO".into());
-        let p = d.GetId()?;
+        let Ok(p) = d.GetId() else { continue };
         let id = p.to_string();
         CoTaskMemFree(Some(p.0.cast()));
-        choices.push(Endpoint {
-            name,
-            id: id?,
-            slot,
-        });
+        let Ok(id) = id else { continue };
+        choices.push(Endpoint { name, id, slot });
     }
     Ok(choices)
 }

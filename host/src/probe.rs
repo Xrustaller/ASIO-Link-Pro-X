@@ -13,6 +13,7 @@ struct Device {
     table: *const Ptr,
     hz: u32,
     frames: usize,
+    latency: [i32; 2],
     callback: *mut Callbacks,
     samples: Vec<[UnsafeCell<Vec<f32>>; 2]>,
 }
@@ -27,9 +28,8 @@ unsafe extern "system" fn channels(_: Ptr, i: *mut i32, o: *mut i32) -> i32 {
     *o = N as i32;
     0
 }
-unsafe extern "system" fn latency(_: Ptr, i: *mut i32, o: *mut i32) -> i32 {
-    *i = 0;
-    *o = 0;
+unsafe extern "system" fn latency(p: Ptr, i: *mut i32, o: *mut i32) -> i32 {
+    [*i, *o] = (*p.cast::<Device>()).latency;
     0
 }
 unsafe extern "system" fn rate(p: Ptr, r: *mut f64) -> i32 {
@@ -168,6 +168,16 @@ impl Probe {
     pub fn update(&self, p: Profile) -> Result<()> {
         self.stream.update(p)
     }
+    pub fn change_latency(&mut self, values: [i32; 2]) -> i32 {
+        unsafe { (*self.device.get()).latency = values }
+        self.notify(6)
+    }
+    pub fn notify(&mut self, selector: i32) -> i32 {
+        unsafe {
+            let cb = (*self.device.get()).callback;
+            ((*cb).message)(selector, 0, null_mut(), null_mut())
+        }
+    }
     /// Simulate a device requesting a reset, without restarting anything.
     pub fn request_reset(&mut self) -> bool {
         unsafe {
@@ -266,6 +276,7 @@ fn simulated_device(hz: u32, frames: usize) -> (Rc<[Ptr; 24]>, Rc<UnsafeCell<Dev
         table: table.as_ptr(),
         hz,
         frames,
+        latency: [0; 2],
         callback: null_mut(),
         samples: (0..N * 2)
             .map(|_| std::array::from_fn(|_| UnsafeCell::new(vec![0.; frames])))

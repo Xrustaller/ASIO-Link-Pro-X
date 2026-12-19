@@ -9,6 +9,7 @@ mod profiles;
 mod theme;
 mod tool;
 mod tray;
+mod updates;
 mod vad_version;
 mod view;
 use model::*;
@@ -177,6 +178,7 @@ unsafe fn action(win: HWND, act: Action) {
         }),
         Audio => live::toggle(win),
         Tool => tool::show(win),
+        Update => updates::open(win),
         Rack(id) => {
             if let Err(e) = app(|a| a.show_pair(id)) {
                 alert(win, &e)
@@ -317,6 +319,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 redraw()
             }
         }
+        WM_TIMER if wp.0 == updates::TIMER => updates::poll(win),
         WM_TIMER if wp.0 == daw::TIMER => daw::tick(win),
         WM_TIMER => live::tick(win, wp.0),
         WM_GETMINMAXINFO => {
@@ -557,6 +560,9 @@ unsafe fn run() -> windows::core::Result<()> {
         daw::startup(win, auto)?
     } else {
         tool::startup(win, auto);
+    }
+    if tool::check_at_start() {
+        updates::start(win);
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

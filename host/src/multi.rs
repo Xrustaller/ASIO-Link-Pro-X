@@ -22,7 +22,7 @@ use windows::{
     },
 };
 
-const MAGIC: u64 = 0x41534c4d554c5403;
+const MAGIC: u64 = 0x41534c4d554c5404;
 const FORMAT: usize = 0;
 const CHANNELS: usize = 1;
 const FRAMES: usize = 2;
@@ -38,7 +38,45 @@ const POSITION: usize = 11;
 const LATENCY: usize = 12;
 const LOOP_CAPABLE: usize = 14;
 const LOOP_ACTIVE: usize = 15;
-const BASE: usize = 16;
+const NOTICES: usize = 16;
+const WIDTHS: usize = 17;
+const LIMITS: usize = 18;
+const OPTIONS: usize = 19;
+const CHANGE: usize = 20;
+const BASE: usize = 21;
+const PENDING: u64 = 1 << 63;
+const BUSY: u64 = 1 << 62;
+const DECLINED: u64 = 1 << 61;
+pub const RATES: [u32; 15] = [
+    8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
+    352800, 384000,
+];
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capabilities {
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+    pub rates: u32,
+}
+impl Capabilities {
+    pub fn supports(&self, rate: f64) -> bool {
+        RATES
+            .iter()
+            .enumerate()
+            .any(|(i, &r)| r as f64 == rate && self.rates & (1 << i) != 0)
+    }
+    pub fn accepts(&self, n: i32) -> bool {
+        n > 0
+            && n >= self.min
+            && n <= self.max
+            && match self.step {
+                -1 => (n as u32).is_power_of_two(),
+                1..=i32::MAX => (n - self.min) % self.step == 0,
+                _ => self.min == self.max,
+            }
+    }
+}
+
 pub type Key = [u8; 16];
 
 fn handle(h: &OwnedHandle) -> HANDLE {
@@ -225,6 +263,50 @@ impl Peer {
     pub fn state(&self) -> u64 {
         self.pipe.get(CLAIM)
     }
+    pub fn capabilities(&self, c: Capabilities) {
+        self.pipe
+            .put(LIMITS, (c.min as u64) << 32 | c.max as u32 as u64);
+        self.pipe
+            .put(OPTIONS, (c.rates as u64) << 32 | c.step as u32 as u64);
+    }
+    pub fn change(&self, allowed: bool) -> Option<(u32, i32)> {
+        let word = self.pipe.word(CHANGE);
+        let v = word.load(Acquire);
+        if v & PENDING == 0 {
+            return None;
+        }
+        let rate = ((v >> 32) & 0x7fff_ffff) as u32;
+        let size = v as i32;
+        let limits = self.pipe.get(LIMITS);
+        let options = self.pipe.get(OPTIONS);
+        let caps = Capabilities {
+            min: (limits >> 32) as i32,
+            max: limits as i32,
+            step: options as i32,
+            rates: (options >> 32) as u32,
+        };
+        let accept = allowed
+            && self.primary
+            && self.state() == 3
+            && ((size == self.pipe.frames as i32 && caps.supports(rate as f64))
+                || (rate as f64 == f64::from_bits(self.pipe.get(RATE)) && caps.accepts(size)));
+        word.compare_exchange(
+            v,
+            if accept { BUSY } else { DECLINED },
+            std::sync::atomic::Ordering::AcqRel,
+            Acquire,
+        )
+        .ok()?;
+        accept.then_some((rate, size))
+    }
+    pub fn widths(&self, input: usize, output: usize) {
+        self.pipe
+            .put(WIDTHS, ((input as u64) << 32) | output as u64);
+    }
+    pub fn notify(&self, bits: u32) {
+        self.pipe.word(NOTICES).fetch_or(bits as u64, Release);
+        signal(&self.pipe.request);
+    }
     pub fn latency(&self, input: i32, output: i32) {
         self.pipe.put(LATENCY, input as u64);
         self.pipe.put(LATENCY + 1, output as u64);
@@ -378,7 +460,63 @@ impl Remote {
             })
             .map_err(|_| Error::Busy)?;
         remote.claimed = true;
+        remote.pipe.put(NOTICES, 0);
         Ok(remote)
+    }
+    pub fn capabilities(&self) -> Capabilities {
+        let l = self.pipe.get(LIMITS);
+        let o = self.pipe.get(OPTIONS);
+        let f = self.pipe.frames as i32;
+        if l == 0 {
+            return Capabilities {
+                min: f,
+                max: f,
+                step: -1,
+                rates: 0,
+            };
+        }
+        Capabilities {
+            min: (l >> 32) as i32,
+            max: l as i32,
+            step: o as i32,
+            rates: (o >> 32) as u32,
+        }
+    }
+    // Called only during serialized IASIO setup, never from a render callback.
+    pub fn request_change(&self, hz: u32, n: i32) -> bool {
+        if self.pipe.get(CLAIM) != 3 || self.pipe.get(CLOSED) != 0 {
+            return false;
+        }
+        let word = self.pipe.word(CHANGE);
+        let v = PENDING | ((hz as u64) << 32) | n as u32 as u64;
+        if word
+            .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |old| {
+                matches!(old, 0 | DECLINED).then_some(v)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && word.load(Acquire) == v {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        // Withdraw an unclaimed request so a delayed UI cannot reset a later session.
+        matches!(
+            word.compare_exchange(v, 0, std::sync::atomic::Ordering::AcqRel, Acquire),
+            Err(BUSY)
+        )
+    }
+    pub fn widths(&self) -> [i32; 2] {
+        let v = self.pipe.get(WIDTHS);
+        let counts = [v >> 32, v & 0xffffffff];
+        if v == 0 || counts.iter().any(|&n| n > self.pipe.channels as u64) {
+            return [self.pipe.channels as i32; 2];
+        }
+        counts.map(|n| n as i32)
+    }
+    pub fn take_notices(&self) -> u32 {
+        self.pipe.word(NOTICES).swap(0, Acquire) as u32
     }
     pub fn latency(&self) -> [i32; 2] {
         [
@@ -412,6 +550,9 @@ impl Remote {
         let p = &self.pipe;
         let until = Instant::now() + Duration::from_millis(500);
         let seq = loop {
+            if p.get(NOTICES) != 0 {
+                return Ok(false);
+            }
             if p.get(CLOSED) != 0 {
                 return Err(Error::Init);
             }
@@ -485,6 +626,44 @@ impl Drop for Remote {
         if self.claimed {
             self.pipe.put(CLAIM, 2);
             signal(&self.pipe.done)
+        }
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+    #[test]
+    fn supported_sizes_and_rates() {
+        let mut c = Capabilities {
+            min: 64,
+            max: 1024,
+            step: -1,
+            rates: 1 << RATES.iter().position(|&r| r == 48000).unwrap(),
+        };
+        assert!(c.supports(48000.) && !c.supports(44100.) && !c.supports(f64::NAN));
+        assert!(c.accepts(256) && !c.accepts(257) && !c.accepts(2048));
+        c.step = 16;
+        assert!(c.accepts(80) && !c.accepts(81));
+    }
+    #[test]
+    fn separate_counts_and_rejected_change() {
+        let mut peer = Peer::new(16, 64, 48000., 20).unwrap();
+        peer.primary = true;
+        peer.widths(8, 16);
+        peer.capabilities(Capabilities {
+            min: 64,
+            max: 512,
+            step: -1,
+            rates: 0,
+        });
+        let p = Pipe::open(peer.key, 16, 64, 48000., false).unwrap();
+        assert_eq!(p.get(WIDTHS), 8 << 32 | 16);
+        p.put(CLAIM, 3);
+        for (size, allowed, ok) in [(128, false, false), (123, true, false), (128, true, true)] {
+            p.put(CHANGE, PENDING | (48000 << 32) | size);
+            assert_eq!(peer.change(allowed), ok.then_some((48000, size as i32)));
+            assert_eq!(p.get(CHANGE), if ok { BUSY } else { DECLINED });
         }
     }
 }

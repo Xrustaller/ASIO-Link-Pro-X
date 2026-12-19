@@ -3,9 +3,9 @@ use asio_link_core::oas::Profile;
 use asio_link_host::{catalog::Preset, Activity, Error, ResetReason, Standalone};
 
 enum Owner {
-    Device(Standalone),
+    Device(Box<Standalone>),
     #[cfg(test)]
-    Mock(asio_link_host::probe::Probe),
+    Mock(Box<asio_link_host::probe::Probe>),
 }
 pub struct Live {
     pub jobs: [Option<asio_link_host::media::Job>; 5],
@@ -24,7 +24,7 @@ pub struct Live {
     policy: Option<asio_link_host::warm::PolicySession>,
     pub wdm: bool,
     pub initial_flags: [bool; 11],
-    pub activity: Activity,
+    pub activity: Box<Activity>,
     pending: bool,
     pub rejected: bool,
 }
@@ -47,7 +47,7 @@ impl Live {
             owner,
             wdm,
             initial_flags: tool::Prefs::default().flags(),
-            activity: Activity::default(),
+            activity: Box::default(),
             pending: false,
             rejected: false,
         }
@@ -62,7 +62,7 @@ impl Live {
     #[cfg(test)]
     pub fn simulated(p: Profile) -> Self {
         Self::new(
-            Owner::Mock(asio_link_host::probe::Probe::new(p).unwrap()),
+            Owner::Mock(Box::new(asio_link_host::probe::Probe::new(p).unwrap())),
             true,
         )
     }
@@ -115,7 +115,7 @@ impl Live {
         }
         match self.stream().poll() {
             Ok(a) => {
-                self.activity = a;
+                *self.activity = a;
                 !self.activity.reset
             }
             Err(Error::Busy) => true,
@@ -229,8 +229,97 @@ pub unsafe fn stop(win: HWND) {
         alert(win, &msg)
     }
 }
+// A primary client can negotiate before createBuffers or after dispose.
+// Do not stop a recording, another client, a test tone or network job.
+#[inline(never)]
+unsafe fn negotiate(win: HWND) -> bool {
+    let request = app(|a| {
+        if a.switching || a.daw.is_none() {
+            return None;
+        }
+        let l = a.live.as_ref()?;
+        let key = l.primary.as_ref()?.key;
+        let allowed = l.started
+            && !l.looping
+            && l.jobs.iter().all(Option::is_none)
+            && !l.tone
+            && !l.through
+            && l.wave.is_none()
+            && l.clients.is_empty()
+            && !l.rejected
+            && !l.pending
+            && a.driver.is_some();
+        let change = l.stream().change_request(key, allowed)?;
+        let prior = (l.stream().rate() as u32, l.stream().frames());
+        let wdm = l.wdm;
+        let id = a.driver?;
+        a.switching = true;
+        Some((
+            Box::new(a.live.take().unwrap()),
+            change,
+            prior,
+            wdm,
+            id,
+            a.channels,
+            a.prefs.clone(),
+        ))
+    });
+    let Some((mut old, wanted, prior, wdm, id, channels, prefs)) = request else {
+        return false;
+    };
+    let warm = std::mem::take(&mut old.warm);
+    let initial = old.initial_flags;
+    drop(old);
+    let build = |(hz, frames)| -> Result<Box<Live>, String> {
+        let mut settings = prefs.clone();
+        settings.hz = hz;
+        settings.frames = frames;
+        let profile = app(|a| Profile::parse(a.profile.bytes().to_vec()).unwrap());
+        let mut l = open(
+            win,
+            Preset {
+                id,
+                channels,
+                profile,
+            },
+            "ASIO",
+            wdm,
+            true,
+            settings,
+        )?;
+        if l.stream().rate() != hz as f64 || l.stream().frames() != frames {
+            return Err(
+                asio_link_host::tr!("Формат ASIO недоступен", "ASIO format unavailable").into(),
+            );
+        }
+        l.initial_flags = initial;
+        app(|a| daw::attach(a, &mut l))?;
+        Ok(Box::new(l))
+    };
+    let next = build(wanted).or_else(|_| build(prior));
+    let running = next.is_ok();
+    app(|a| {
+        a.switching = false;
+        match next {
+            Ok(mut l) => {
+                l.warm = warm;
+                a.live = Some(*l);
+            }
+            Err(e) => a.note = e,
+        }
+    });
+    if !running {
+        let _ = KillTimer(Some(win), TIMER);
+        daw::needs_setup(win);
+        tray::set_running(win, false);
+    }
+    true
+}
 pub unsafe fn tick(win: HWND, id: usize) {
     if id != TIMER {
+        return;
+    }
+    if negotiate(win) {
         return;
     }
     let event = app(|a| {
@@ -248,12 +337,6 @@ pub unsafe fn tick(win: HWND, id: usize) {
             }
             Some(ResetReason::Buffer) => {
                 asio_link_host::tr!("изменился размер буфера", "buffer size changed")
-            }
-            Some(ResetReason::Latency) => {
-                asio_link_host::tr!("изменилась задержка", "latency changed")
-            }
-            Some(ResetReason::Resync) => {
-                asio_link_host::tr!("запрошена синхронизация", "resync requested")
             }
             Some(ResetReason::Driver) => {
                 asio_link_host::tr!("драйвер запросил сброс", "driver requested a reset")
@@ -399,6 +482,7 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
     }
 }
 
+#[inline(never)]
 unsafe fn open(
     win: HWND,
     preset: Preset,
@@ -434,7 +518,11 @@ unsafe fn open(
             stream.pcm_bits,
             settings.format,
             settings.default_audio,
-        )?
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("ASIOVADPRO policy: {e}");
+            None
+        })
     } else {
         None
     };
@@ -457,7 +545,7 @@ unsafe fn open(
             p.commit()
         }
     }
-    let mut l = Live::new(Owner::Device(stream), wdm);
+    let mut l = Live::new(Owner::Device(Box::new(stream)), wdm);
     l.started = start;
     l.initial_flags = settings.flags();
     l.policy = policy;
@@ -509,7 +597,7 @@ unsafe fn reopen(win: HWND, why: &str) {
         #[cfg(test)]
         Owner::Mock(probe) => probe
             .reopen(profile)
-            .map(|p| Live::new(Owner::Mock(p), wdm))
+            .map(|p| Live::new(Owner::Mock(Box::new(p)), wdm))
             .map_err(|e| format!("{e:?}")),
     };
     match result {

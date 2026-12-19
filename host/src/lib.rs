@@ -77,6 +77,7 @@ pub use bridge::{
     Activity, Bridge, ClientCallbacks, Meter, ResetReason, Standalone, ToolConfig, Transfer,
 };
 struct Graph {
+    ready: Ptr,
     lanes: Vec<Lane>,
     frames: usize,
     src: Vec<f64>,
@@ -122,6 +123,10 @@ impl Graph {
                 return;
             }
         }
+        // IASIO::outputReady, once per encoded block until the driver declines.
+        if !self.ready.is_null() && call!(self.ready, 23, i32) != 0 {
+            self.ready = null_mut();
+        }
         self.processed = self.processed.wrapping_add(1)
     }
 }
@@ -138,6 +143,7 @@ fn client_callbacks() -> Option<ClientCallbacks> {
 }
 // Single process-wide IASIO owner. Callbacks only signal the UI thread.
 static RESET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static NOTICES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const RATE_CHANGED: i32 = -1;
 unsafe extern "system" fn switch(index: i32, direct: i32) {
     dispatch(index, direct, null_mut())
@@ -174,7 +180,7 @@ unsafe extern "system" fn changed(_rate: f64) {
 }
 unsafe extern "system" fn message(selector: i32, value: i32, data: Ptr, opt: *mut f64) -> i32 {
     if let Some(c) = client_callbacks() {
-        if matches!(selector, 3 | 5 | 6) {
+        if selector == 3 {
             RESET.store(selector, Ordering::Release)
         }
         let Some(cb) = c.message else { return 0 };
@@ -189,7 +195,8 @@ unsafe extern "system" fn message(selector: i32, value: i32, data: Ptr, opt: *mu
     match selector {
         1 => matches!(value, 2 | 3 | 5 | 6 | 7) as i32,
         2 => 2,
-        3 | 5 | 6 => {
+        5 | 6 => 1,
+        3 => {
             RESET.store(selector, Ordering::Release);
             1
         }
@@ -261,6 +268,7 @@ impl Session {
             channels: [0; 2],
         };
         RESET.store(0, Ordering::Release);
+        NOTICES.store(0, Ordering::Release);
         if frames <= 0 || inputs > i32::MAX as usize || outputs > i32::MAX as usize {
             return Err(Error::InvalidConfig);
         }
@@ -345,6 +353,11 @@ impl Session {
         }
         let f = frames as usize;
         let graph = Graph {
+            ready: if (*(*(object as *const *const Ptr)).add(23)).is_null() {
+                null_mut()
+            } else {
+                object
+            },
             lanes,
             frames: f,
             src: zeros(inputs * f)?,

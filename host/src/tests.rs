@@ -88,7 +88,12 @@ unsafe extern "system" fn dispose(p: Ptr) -> i32 {
 }
 #[test]
 fn lifecycle_and_mixed_sample_types() {
+    unsafe extern "system" fn ready(p: Ptr) -> i32 {
+        (*(p as *mut Fake)).events.push(23);
+        -1000
+    }
     let mut vt = [null_mut(); 24];
+    vt[23] = ready as Ptr;
     for (i, ptr) in [
         (2, release as Ptr),
         (3, init as Ptr),
@@ -150,7 +155,7 @@ fn lifecycle_and_mixed_sample_types() {
                 assert!(session.reset_requested());
                 session.stop().unwrap();
                 drop(session);
-                assert_eq!(d.events, [3, 13, 9, 19, 18, 18, 7, 8, 20, 2]);
+                assert_eq!(d.events, [3, 13, 9, 19, 18, 18, 7, 23, 8, 20, 2]);
             }
         }
     }

@@ -33,18 +33,52 @@ def shared_settings(daw_pid):
         return u.SendDlgItemMessageW(win,item,0xf0,0,0)==1
     def click(win,item):
         u.SendDlgItemMessageW(win,item,0xf5,0,0)
+    def about(settings,language):
+        assert u.PostMessageW(P(u.GetDlgItem(settings,56)),0xf5,0,0)
+        title=('О программе','About')[language]
+        win=P(wait_for(lambda:u.FindWindowW("#32770",title)))
+        assert all(u.GetDlgItem(win,item) for item in (301,302,303,1))
+        click(win,1)
+        wait_for(lambda:not u.IsWindow(win) and u.IsWindowEnabled(settings))
     daw=wait_for(lambda:dialog(daw_pid))
+    online=os.environ.get('ASIO_TEST_GITHUB')=='1'
+    assert checked(daw,31)==online
+    if online:
+        def status(window,item=72):
+            buf=c.create_unicode_buffer(128)
+            u.GetDlgItemTextW(window,item,buf,128)
+            return buf.value
+        def released(window):
+            return ('Обновлений нет' in status(window) or 'Up to date' in status(window)
+                    or 'GitHub' in status(window,57))
+        wait_for(lambda:released(daw))
+        click(daw,31)
     proc=subprocess.Popen([str(Path.cwd()/"ASIO Link Pro X.exe")])
     try:
         main=P(wait_for(lambda:u.FindWindowW("AsioRustDesktopX64",None)))
         other=wait_for(lambda:dialog(proc.pid))
+        assert not checked(other,31)
+        if online:
+            assert ' · ' not in status(other) and 'GitHub' not in status(other,57)
+            click(other,57)
+            wait_for(lambda:released(other))
+            assert not checked(other,31)
+        click(other,31)
+        wait_for(lambda:checked(daw,31))
+        saved_check=Path.cwd()/"AsioLinkRust"/"Updates.txt"
+        assert saved_check.read_bytes()==b"1"
+        click(daw,31)
+        wait_for(lambda:not checked(other,31))
+        assert saved_check.read_bytes()==b"0"
         # Language updates must not discard unsaved controls either.
         click(other,25)
         lang=u.SendDlgItemMessageW(other,15,0x147,0,0)
         assert lang in (0,1)
+        about(other,lang)
         u.SendDlgItemMessageW(daw,15,0x14e,1-lang,0)
         u.SendMessageW(daw,0x111,15|(1<<16),0)
         wait_for(lambda:u.SendDlgItemMessageW(other,15,0x147,0,0)==1-lang)
+        about(daw,1-lang)
         assert checked(other,25)
         # A local edit must survive an incoming update.
         click(daw,27)
@@ -139,6 +173,9 @@ def main():
         shutil.copy(release/'asio-desktop.exe',d/'ASIO Link Pro X.exe')
         shutil.copy(release/'asio_link_driver.dll',d/'asio_link_driver.dll')
         os.environ['LOCALAPPDATA']=name
+        if os.environ.get('ASIO_TEST_GITHUB')!='1':
+            (d/'AsioLinkRust').mkdir()
+            (d/'AsioLinkRust'/'Updates.txt').write_bytes(b"0")
         desktop='ASIO-test-'+uuid.uuid4().hex
         u.CreateDesktopW.restype=P
         desk=u.CreateDesktopW(desktop,None,None,0,0x1ff,None)
@@ -160,6 +197,8 @@ def main():
         finally:
             u.CloseDesktop(P(desk))
     print("PASS: DAW and standalone settings sync, pending edits and persistence")
+    print("PASS: About opens and closes in both languages")
+    print("PASS: startup update preference shared between DAW and standalone")
     print("PASS: ASIO init launches one DAW window, controlPanel restores it, manual setup and retry return without blocking, COM released")
 if __name__=="__main__":
     if len(sys.argv)>1:

@@ -88,18 +88,13 @@ pub fn discover() -> Result<Discovery> {
             Some(&CLASS),
             PCWSTR::null(),
             None,
-            DIGCF_DEVICEINTERFACE,
+            DIGCF_DEVICEINTERFACE | DIGCF_PRESENT,
         )?);
-        let mut dev = SP_DEVINFO_DATA {
-            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
-            ..Default::default()
-        };
-        SetupDiEnumDeviceInfo(set.0, 0, &mut dev)?;
         let mut iface = SP_DEVICE_INTERFACE_DATA {
             cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
             ..Default::default()
         };
-        SetupDiEnumDeviceInterfaces(set.0, Some(&dev), &CLASS, 0, &mut iface)?;
+        SetupDiEnumDeviceInterfaces(set.0, None, &CLASS, 0, &mut iface)?;
         let mut detail = [0u32; 520];
         detail[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         SetupDiGetDeviceInterfaceDetailW(

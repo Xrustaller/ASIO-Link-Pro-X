@@ -18,7 +18,7 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1]=='daw':
+if sys.argv[1] in ('daw','negotiate'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
@@ -39,11 +39,33 @@ if sys.argv[1]=='daw':
         dst.value=src.value*.5
         received.append(src.value)
     messages=[]
+    updates=[]
     @c.WINFUNCTYPE(I,I,I,P,P)
     def message(selector,value,ptr,opt):
+        if selector==6:
+            a,b=I(),I()
+            updates.append((call(device,10,P,P)(c.byref(a),c.byref(b)),a.value,b.value))
         messages.append(selector)
         return 1
     callbacks=(P*4)(c.cast(process,P),None,c.cast(message,P),None)
+    if sys.argv[1]=='negotiate':
+        import faulthandler
+        faulthandler.dump_traceback_later(6,exit=True)
+        sizes=[I() for _ in range(4)]
+        assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
+        assert [x.value for x in sizes]==[64,1024,256,-1]
+        assert call(device,12,c.c_double)(96000)==-995
+        assert call(device,12,c.c_double)(44100)==0
+        assert call(device,14,c.c_double)(44100)==0
+        rate=c.c_double()
+        assert call(device,13,P)(c.byref(rate))==0 and rate.value==44100
+        assert call(device,19,P,I,I,P)(lanes,2,123,callbacks)!=0
+        assert call(device,19,P,I,I,P)(lanes,2,512,callbacks)==0
+        assert call(device,14,c.c_double)(48000)!=0
+        assert call(device,20)()==0
+        assert call(device,2)()==0
+        assert call(factory,2)()==0
+        sys.exit(0)
     assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)==0
     assert call(device,7)()==0
     until=time.monotonic()+5
@@ -51,7 +73,8 @@ if sys.argv[1]=='daw':
     assert call(device,8)()==0
     assert call(device,20)()==0
     assert received==[1.,0.],received
-    assert messages==[3],messages
+    assert messages==[6,5,3],messages
+    assert updates==[(0,23,41)],updates
     assert call(device,2)()==0
 elif sys.argv[1] in ('yes','looper'):
     assert rc==0 and device,rc

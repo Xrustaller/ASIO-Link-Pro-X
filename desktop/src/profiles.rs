@@ -244,6 +244,15 @@ pub fn client_file(exe: &Path, id: GUID) -> io::Result<PathBuf> {
     let key = asio_link_host::invite::profile_key(exe)?;
     Ok(index()?.with_file_name(format!("Client-{key}-{id:?}.bin")))
 }
+pub fn recording_dir() -> Option<PathBuf> {
+    let file = index().ok()?.with_file_name("RecordingFolder.bin");
+    client_path(&file).filter(|dir| dir.is_dir())
+}
+pub fn remember_recording(path: &Path) {
+    if let (Ok(file), Some(folder)) = (index(), path.parent()) {
+        let _ = save_client(&file.with_file_name("RecordingFolder.bin"), folder);
+    }
+}
 pub fn client_path(file: &Path) -> Option<PathBuf> {
     paths(&fs::read(file).ok()?).ok()?.into_iter().next()
 }

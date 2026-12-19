@@ -175,7 +175,7 @@ pub fn attach(a: &App, l: &mut live::Live) -> Result<(), String> {
         .clamp(1., 1000.) as u32;
     let mut retries = 20;
     let key = loop {
-        match s.add_daw(timeout) {
+        match s.add_daw_configured(timeout, a.prefs.hz == 0, a.prefs.frames == 0) {
             Ok(k) => break k,
             Err(asio_link_host::Error::Busy) if retries > 0 => {
                 retries -= 1;
