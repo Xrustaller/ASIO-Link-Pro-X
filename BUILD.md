@@ -60,9 +60,9 @@ Packaging does not install the driver or change Windows settings. Both installer
 ## GitHub Actions
 
 - Pushes to `master` or `main`, pull requests and manual runs from **Actions → Windows x64 → Run workflow** produce a build artifact.
-- Pushing a tag such as `v0.1.1` runs the same checks and publishes the installer, ZIP and checksums to GitHub Releases. The release job needs write access to repository contents. GitHub provides the token automatically.
+- Pushing a tag such as `v0.1.2` runs the same checks and publishes the installer, ZIP and checksums to GitHub Releases. The release job needs write access to repository contents. GitHub provides the token automatically.
 - To bundle the WDM driver, set the repository variable **BUNDLE_VAD** to `true` under **Settings → Secrets and variables → Actions → Variables**. If the variable is absent, the installer omits the WDM driver.
 
 All four packages share the version in `[workspace.package]` in the root [Cargo.toml](Cargo.toml). After changing the version, run `cargo metadata --format-version 1 > $null` to update `Cargo.lock`. Include both files in the release revision.
 
-The EXE, DLL and installer use the package version. The tag must match that version with a leading `v`. To check the current tag locally, run `./package-desktop.ps1 -Tag v0.1.1`.
+The EXE, DLL and installer use the package version. The tag must match that version with a leading `v`. To check the current tag locally, run `./package-desktop.ps1 -Tag v0.1.2`.
