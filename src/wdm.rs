@@ -291,17 +291,13 @@ fn samples(n: usize) -> Result<Vec<f64>, &'static str> {
     data.resize(n, 0.);
     Ok(data)
 }
-/// Compiled without touching the live packet or its negotiated formats.
-pub struct Routing {
+/// Validate both directions before locking the live graph.
+pub struct Delays {
     rate: u32,
     read_offsets: [i32; 16],
     write_offsets: [i32; 16],
-    to_host: Matrix,
-    to_driver: Matrix,
-    from_host: Matrix,
-    from_driver: Matrix,
 }
-impl Routing {
+impl Delays {
     pub fn prepare(profile: &Profile, rate: u32) -> Result<Self, &'static str> {
         Ok(Self {
             rate,
@@ -311,6 +307,21 @@ impl Routing {
             write_offsets: profile
                 .wdm_offsets(3, rate)
                 .ok_or("Invalid capture delay")?,
+        })
+    }
+}
+/// Compiled without touching the live packet or its negotiated formats.
+pub struct Routing {
+    delays: Delays,
+    to_host: Matrix,
+    to_driver: Matrix,
+    from_host: Matrix,
+    from_driver: Matrix,
+}
+impl Routing {
+    pub fn prepare(profile: &Profile, rate: u32) -> Result<Self, &'static str> {
+        Ok(Self {
+            delays: Delays::prepare(profile, rate)?,
             to_host: Matrix::from_profile(profile, 2, 0, false)?,
             to_driver: Matrix::from_profile(profile, 2, 1, false)?,
             from_host: Matrix::from_profile(profile, 3, 0, true)?,
@@ -319,8 +330,16 @@ impl Routing {
     }
 }
 impl Bus {
+    pub fn set_delays(&mut self, delays: Delays) -> Result<(), &'static str> {
+        if self.rate != delays.rate {
+            return Err("Sample rate changed");
+        }
+        self.routing.delays = delays;
+        Ok(())
+    }
+
     pub fn swap_routing(&mut self, next: &mut Routing) -> Result<(), &'static str> {
-        if self.rate != next.rate {
+        if self.rate != next.delays.rate {
             return Err("Sample rate changed");
         }
         std::mem::swap(&mut self.routing, next);
@@ -378,9 +397,9 @@ impl Bus {
         send: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<Outcome, &'static str> {
         let offsets = if write {
-            &self.routing.write_offsets
+            &self.routing.delays.write_offsets
         } else {
-            &self.routing.read_offsets
+            &self.routing.delays.read_offsets
         };
         let speakers = self.native
             && (self.shared

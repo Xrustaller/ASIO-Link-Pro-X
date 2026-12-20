@@ -1,6 +1,7 @@
 use crate::matrix::Matrix;
 // ASIO Link Pro 2.4.4.2 OAS. Preserve unknown fields and inactive cells verbatim.
 const SIZE: usize = 0x8128;
+const WDM_DELAYS: usize = 0x80a8;
 const SIDE: usize = 64;
 const BANK_BYTES: usize = SIDE * SIDE * 4;
 fn bank_cells(block: &[u8], bank: u8) -> impl Iterator<Item = (u8, u8, i32)> + '_ {
@@ -108,6 +109,20 @@ impl Profile {
     pub fn group_level(&self, group: u32) -> Option<i32> {
         self.group(group).map(|b| word(&b[12..]) as i32)
     }
+    /// Only the final 16 f64 values of SPEAKERS and MIX may differ.
+    /// A record reordering or a change to any unknown field falls back to a full update.
+    pub fn matches_except_wdm_delays(&self, other: &Self) -> bool {
+        self.0
+            .chunks_exact(SIZE)
+            .zip(other.0.chunks_exact(SIZE))
+            .all(|(a, b)| {
+                let end = match word(&a[8..]) {
+                    2 | 3 => WDM_DELAYS,
+                    _ => SIZE,
+                };
+                a[..end] == b[..end]
+            })
+    }
     /// WDM timing arrays start at offset 0x80a8 in each OAS group.
     pub fn wdm_offsets(&self, group: u32, rate: u32) -> Option<[i32; 16]> {
         let divisor = match group {
@@ -118,7 +133,7 @@ impl Profile {
         let block = self.group(group)?;
         let mut offsets = [0; 16];
         for (i, offset) in offsets.iter_mut().enumerate() {
-            let start = 0x80a8 + i * 8;
+            let start = WDM_DELAYS + i * 8;
             let ms = f64::from_le_bytes(block[start..start + 8].try_into().ok()?);
             let frames = (rate as f64 * ms / divisor).trunc();
             if !(i32::MIN as f64..=i32::MAX as f64).contains(&frames) {

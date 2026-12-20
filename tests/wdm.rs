@@ -127,6 +127,28 @@ fn empty_profile() -> asio_link_core::oas::Profile {
     }
     asio_link_core::oas::Profile::parse(raw).unwrap()
 }
+#[test]
+fn delay_update_requires_unchanged_routes_and_record_order() {
+    use asio_link_core::oas::Profile;
+    const SIZE: usize = 0x8128;
+    let mut raw = empty_profile().bytes().to_vec();
+    raw.rotate_left(SIZE * 2);
+    let p = Profile::parse(raw.clone()).unwrap();
+    for block in raw.chunks_exact_mut(SIZE) {
+        if matches!(block[8], 2 | 3) {
+            block[0x80a8..].fill(1);
+        }
+    }
+    assert!(p.matches_except_wdm_delays(&Profile::parse(raw.clone()).unwrap()));
+    for index in [12, 16, 0x80a7, SIZE + 0x80a8, 3 * SIZE - 1, 4 * SIZE - 1] {
+        let mut changed = raw.clone();
+        changed[index] ^= 1;
+        assert!(!p.matches_except_wdm_delays(&Profile::parse(changed).unwrap()));
+    }
+    raw.rotate_left(SIZE);
+    assert!(!p.matches_except_wdm_delays(&Profile::parse(raw).unwrap()));
+}
+
 fn mic_bus(speakers: bool) -> Bus {
     mic_bus_for(speakers, LegacyDeviceLayout::SixteenStereo)
 }

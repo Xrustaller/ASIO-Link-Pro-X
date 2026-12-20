@@ -1,7 +1,7 @@
 use super::*;
 use asio_link_core::oas::Profile;
 use asio_link_core::{
-    wdm::{Bus, Outcome, Routing},
+    wdm::{Bus, Delays, Outcome, Routing},
     LegacyDeviceLayout,
 };
 use std::{
@@ -383,6 +383,26 @@ impl Bridge {
     /// No driver calls, allocations or frees while the render graph is locked.
     pub fn update_profile(&self, profile: Profile) -> Result<()> {
         let mut settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
+        if let Some(rate) = settings.active_rate.filter(|_| {
+            self.transport.is_some() && settings.profile.matches_except_wdm_delays(&profile)
+        }) {
+            let delays =
+                Delays::prepare(&profile, rate as u32).map_err(|_| Error::InvalidConfig)?;
+            {
+                let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
+                let endpoint = guard
+                    .as_mut()
+                    .and_then(|g| g.client.as_mut())
+                    .and_then(|c| c.endpoint.as_mut())
+                    .ok_or(Error::Init)?;
+                endpoint
+                    .bus
+                    .set_delays(delays)
+                    .map_err(|_| Error::InvalidConfig)?;
+            }
+            settings.profile = profile;
+            return Ok(());
+        }
         let mut input =
             Matrix::from_profile(&profile, 1, 0, false).map_err(|_| Error::InvalidConfig)?;
         let mut output =

@@ -272,6 +272,29 @@ for devices in (16,4):
             assert packets==[r,('write',1200,samples)]*2,packets
     assert call(7)()==0
     old_buffers=[list(b.halves) for b in buffers]
+    # Delay-only updates must preserve live routes, both buffer halves and PCM.
+    delays=bytearray(profile)
+    struct.pack_into('<d',delays,33064+0x80a8+8*idx,-2.5)
+    struct.pack_into('<d',delays,2*33064+0x80a8+8*idx,7.25)
+    probe=delays
+    backend[0](0,1)
+    probe=None
+    assert busy_results==[-997,False],busy_results
+    busy_results.clear()
+    invalid=bytearray(delays)
+    struct.pack_into('<d',invalid,2*33064+0x80a8+8*idx,float('nan'))
+    assert apply_profile(invalid)==-998
+    packets.clear()
+    backend[0](0,1)
+    assert packets==[r,('write',1200,samples)],packets
+    assert apply_profile(delays)==0
+    assert apply_profile(invalid)==-998
+    for half in (1,0):
+        packets.clear()
+        backend[0](half,1)
+        assert packets==[('read',120,48000,4,512),('write',348,samples)],packets
+        assert seen[-1][-1]==[32767,0,0,0] and list(out[half])==[.75,-.25,.25,-.25]
+    assert apply_profile(profile)==0
     changed=bytearray(profile)
     struct.pack_into('<i',changed,33064+12,0)
     struct.pack_into('<i',changed,2*33064+12,0)
