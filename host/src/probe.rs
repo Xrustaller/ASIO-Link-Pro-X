@@ -156,7 +156,7 @@ impl Probe {
     pub fn new(profile: Profile) -> Result<Self> {
         Self::configured(profile, 48000, F)
     }
-    fn configured(profile: Profile, hz: u32, frames: usize) -> Result<Self> {
+    pub(crate) fn configured(profile: Profile, hz: u32, frames: usize) -> Result<Self> {
         if !(8000..=384000).contains(&hz) {
             return Err(Error::InvalidConfig);
         }

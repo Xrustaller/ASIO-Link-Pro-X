@@ -136,19 +136,32 @@ enum ReturnWait {
     },
 }
 impl ReturnWait {
-    fn wait(&self, done: &OwnedHandle, started: Instant) -> bool {
+    fn wait(&self, pipe: &Pipe, seq: u64, started: Instant) -> bool {
         match self {
-            Self::Fixed(timeout) => wait(done, started + *timeout),
+            Self::Fixed(timeout) => wait(&pipe.done, started + *timeout),
             Self::Realtime { budget, timer } => {
-                wait_return(done, timer.as_ref(), started + *budget)
+                wait_return(pipe, seq, timer.as_ref(), started + *budget)
             }
         }
     }
 }
 
-fn wait_return(done: &OwnedHandle, timer: Option<&OwnedHandle>, until: Instant) -> bool {
+// Reserve up to 300 us for Windows to dispatch the timer on short blocks.
+// Below 500 us advancing it would leave very little time for an event wait.
+// Longer waits already have enough margin and need no active polling.
+fn timer_delay(remaining: Duration) -> Duration {
+    if remaining > Duration::from_micros(500) && remaining < Duration::from_millis(3) {
+        remaining - Duration::from_micros(300)
+    } else {
+        remaining
+    }
+}
+
+fn wait_return(pipe: &Pipe, seq: u64, timer: Option<&OwnedHandle>, until: Instant) -> bool {
     let remaining = until.saturating_duration_since(Instant::now());
-    let ticks = (remaining.as_nanos() / 100) as i64;
+    let done = &pipe.done;
+    let delay = timer_delay(remaining);
+    let ticks = (delay.as_nanos() / 100) as i64;
     if ticks == 0 {
         return false;
     }
@@ -159,8 +172,18 @@ fn wait_return(done: &OwnedHandle, timer: Option<&OwnedHandle>, until: Instant) 
             // also clears a previous timeout when the event won the last wait.
             if SetWaitableTimer(timer, &-ticks, 0, None, None, false).is_ok() {
                 let handles = [handle(done), timer];
-                return WaitForMultipleObjects(&handles, false, remaining.as_millis() as u32 + 1)
-                    == WAIT_OBJECT_0;
+                let result =
+                    WaitForMultipleObjects(&handles, false, remaining.as_millis() as u32 + 1);
+                if delay < remaining && result.0 == WAIT_OBJECT_0.0 + 1 {
+                    // Only the timer won. A normal event return never spins.
+                    while Instant::now() < until && pipe.get(CLAIM) == 1 {
+                        if pipe.get(FINISHED) == seq {
+                            return true;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+                return result == WAIT_OBJECT_0;
             }
         }
         // Older Windows without high-resolution timers: never round up.
@@ -555,7 +578,7 @@ impl Peer {
         self.pending = false;
         let p = &self.pipe;
         while p.get(FINISHED) != self.seq {
-            if p.get(CLAIM) != 1 || !self.return_wait.wait(&p.done, started) {
+            if p.get(CLAIM) != 1 || !self.return_wait.wait(p, self.seq, started) {
                 break;
             }
         }
@@ -1163,6 +1186,24 @@ mod configuration_tests {
     }
 
     #[test]
+    fn only_short_realtime_waits_get_a_bounded_wake_margin() {
+        for (remaining, delay) in [
+            (0, 0),
+            (500, 500),
+            (501, 201),
+            (2000, 1700),
+            (2999, 2699),
+            (3000, 3000),
+            (5000, 5000),
+        ] {
+            assert_eq!(
+                timer_delay(Duration::from_micros(remaining)),
+                Duration::from_micros(delay)
+            );
+        }
+    }
+
+    #[test]
     fn realtime_peers_share_the_callback_budget() {
         for rate in [44100., 48000., 96000.] {
             for frames in [64, 128, 256, 512] {
@@ -1180,6 +1221,106 @@ mod configuration_tests {
                     unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
                     WAIT_OBJECT_0
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "local timing with simulated microphone, DAW and WDM"]
+    fn measure_daw_margin() {
+        use crate::probe::Probe;
+        for (rate, frames) in [
+            (96000, 64),
+            (48000, 64),
+            (96000, 128),
+            (48000, 128),
+            (44100, 128),
+            (96000, 256),
+            (48000, 256),
+        ] {
+            let period = Duration::from_secs_f64(frames as f64 / rate as f64);
+            for stalled in [true, false] {
+                let mut bytes = direct_profile(32).bytes().to_vec();
+                for b in bytes.chunks_exact_mut(0x8128) {
+                    b[0x8010..].fill(0);
+                }
+                let probe =
+                    Probe::configured(Profile::parse(bytes).unwrap(), rate, frames).unwrap();
+                let key = probe.stream().add_realtime_daw(false, false).unwrap();
+                let remote =
+                    Remote::open(key, 32, frames, rate as f64, &direct_profile(32)).unwrap();
+                let samples = std::env::var("ASIO_BENCH_BLOCKS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .clamp(100, 10000);
+                let mut metrics = Vec::with_capacity(samples);
+                let mut lost = 0;
+                let mut before = probe.stream().poll().unwrap().timing;
+                std::thread::scope(|scope| {
+                    let mut probe = probe;
+                    let mut late = Some(remote);
+                    if !stalled {
+                        let mut client = late.take().unwrap();
+                        scope.spawn(move || {
+                            while client
+                                .process(|_, input, out| {
+                                    let start = Instant::now();
+                                    while start.elapsed() < period * 2 / 5 {
+                                        std::hint::spin_loop();
+                                    }
+                                    out[0] = input[0] * 0.5;
+                                })
+                                .is_ok()
+                            {}
+                        });
+                    }
+                    for i in 0..samples + 5 {
+                        let start = Instant::now();
+                        let result = probe.measure(0).unwrap();
+                        let t = probe.stream().poll().unwrap().timing;
+                        if i >= 5 {
+                            if !stalled && result[32] != 0.5 {
+                                lost += 1;
+                                assert!(
+                                    t.missed > before.missed,
+                                    "unexpected mic return {}",
+                                    result[32]
+                                );
+                            }
+                            let tail = t.wdm_write + t.output;
+                            metrics.push((
+                                t.processing,
+                                tail,
+                                t.missed - before.missed,
+                                t.overruns - before.overruns,
+                            ));
+                        }
+                        before = t;
+                        if let Some(client) = &mut late {
+                            // Acknowledge only after the callback, so each block waits.
+                            assert!(client.process(|_, _, _| {}).unwrap());
+                        } else {
+                            std::thread::sleep(period.saturating_sub(start.elapsed()));
+                        }
+                    }
+                    probe.stream().remove_peer(key).unwrap();
+                });
+                metrics.sort_unstable();
+                // Spare microseconds after the whole callback at p95.
+                let mut tails: Vec<_> = metrics.iter().map(|t| t.1).collect();
+                tails.sort_unstable();
+                let p95 = (samples * 95).div_ceil(100) - 1;
+                let tail = tails[p95];
+                let margin = period.as_micros() as i64 - metrics[p95].0 as i64;
+                let missed: u64 = metrics.iter().map(|t| t.2).sum();
+                let over: u64 = metrics.iter().map(|t| t.3).sum();
+                if stalled {
+                    assert_eq!(missed, samples as u64);
+                } else {
+                    assert_eq!(lost, missed);
+                }
+                println!("MARGIN {rate} {frames} {stalled} {margin} {tail} {missed} {over}");
             }
         }
     }
