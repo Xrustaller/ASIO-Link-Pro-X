@@ -18,7 +18,7 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate'):
+if sys.argv[1] in ('daw','negotiate','hardware'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
@@ -40,14 +40,56 @@ if sys.argv[1] in ('daw','negotiate'):
         received.append(src.value)
     messages=[]
     updates=[]
+    rates=[]
+    sizes_seen=[]
+    @c.WINFUNCTYPE(None,c.c_double)
+    def rate_changed(hz):
+        rates.append(hz)
     @c.WINFUNCTYPE(I,I,I,P,P)
     def message(selector,value,ptr,opt):
         if selector==6:
             a,b=I(),I()
             updates.append((call(device,10,P,P)(c.byref(a),c.byref(b)),a.value,b.value))
         messages.append(selector)
+        if selector==4:
+            sizes_seen.append(value)
+            return int(value==512)  # Reject 128 to exercise the reset fallback.
         return 1
-    callbacks=(P*4)(c.cast(process,P),None,c.cast(message,P),None)
+    callbacks=(P*4)(c.cast(process,P),c.cast(rate_changed,P),c.cast(message,P),None)
+    if sys.argv[1]=='hardware':
+        import faulthandler
+        faulthandler.enable()
+        # The card stops delivering callbacks before announcing its new format.
+        # Keep the same COM object and rebuild the DAW's buffers on its owner thread.
+        formats=[(48000,256),(48000,512),(44100,512),(44100,512),(48000,128)]
+        expected=[[4],[4,3],[4,3,3],[4,3,3,4,3],[4,3,3,4,3]]
+        for i,(hz,frames) in enumerate(formats):
+            print("Hardware reset",i,hz,frames,messages,rates,flush=True)
+            if i==4:
+                # A full COM reinitialization must see the replacement ticket too.
+                assert call(device,2)()==0
+                device=P()
+                assert call(factory,3,P,P,P)(None,cls,c.byref(device))==0
+                assert call(device,3,P)(None)==1
+            sizes=[I() for _ in range(4)]
+            rate=c.c_double()
+            assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
+            assert sizes[2].value==frames,(sizes[2].value,frames)
+            assert call(device,13,P)(c.byref(rate))==0 and rate.value==hz,rate.value
+            assert call(device,19,P,I,I,P)(lanes,2,frames,callbacks)==0
+            assert call(device,7)()==0
+            until=time.monotonic()+4
+            while (len(messages)<len(expected[i]) or len(received)<=i) and time.monotonic()<until:
+                time.sleep(.002)
+            assert call(device,8)()==0
+            assert call(device,20)()==0
+            assert messages==expected[i],messages
+            assert received==[1.]*(i+1),received
+        assert rates==[44100,48000],rates
+        assert sizes_seen==[512,128],sizes_seen
+        assert call(device,2)()==0
+        assert call(factory,2)()==0
+        sys.exit(0)
     if sys.argv[1]=='negotiate':
         import faulthandler
         faulthandler.dump_traceback_later(6,exit=True)

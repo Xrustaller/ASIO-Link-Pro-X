@@ -350,8 +350,21 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     .into_iter()
                     .find(|(area, _, _, enabled)| *enabled && inside(xy, *area))
             });
-            if let Some((_, act, _, _)) = button {
+            if let Some((area, act, _, _)) = button {
                 if let Action::Delay(group, _) | Action::Master(group) = act {
+                    if let Action::Delay(_, i) = act {
+                        if msg == WM_RBUTTONDOWN {
+                            app(|a| a.reset_delay(group, i));
+                            redraw();
+                            return LRESULT(0);
+                        }
+                        if xy.0 > area.0 + 17 || xy.1 > area.1 + 15 {
+                            if msg == WM_LBUTTONDBLCLK && group != 4 {
+                                action(win, act);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
                     if msg != WM_RBUTTONDOWN {
                         app(|a| {
                             let (pair, initial) = match act {
@@ -614,7 +627,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     let win = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class,
-        w!("ASIO Link Pro X"),
+        &daw::title(),
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -626,7 +639,6 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         None,
     )?;
     theme::caption(win);
-    daw::title(win);
     Ok(win)
 }
 #[cfg(test)]

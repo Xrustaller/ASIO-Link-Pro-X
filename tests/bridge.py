@@ -48,9 +48,10 @@ def latency(p,a,b):
 def rate(p,hz):
     hz[0]=48000
     return 0
+output_kind=19
 @slot(18,c.POINTER(Info))
 def info(p,o):
-    o[0].kind=16 if o[0].input else 19
+    o[0].kind=16 if o[0].input else output_kind
     o[0].name=b'Synthetic'
     return 0
 @slot(17,c.POINTER(U),c.POINTER(U))
@@ -150,9 +151,10 @@ def process(t,index,direct):
     clock=(U*2)()
     rc=call(17,P,P)(sample,clock)
     source=(c.c_int16*4).from_address(buffers[0].halves[index])
-    target=(c.c_float*4).from_address(buffers[1].halves[index])
+    kind=c.c_float if output_kind==19 else c.c_int16
+    target=(kind*4).from_address(buffers[1].halves[index])
     seen.append((t,index,direct,rc,sample[1],list(source)))
-    target[:]=[.25,-.25,.25,-.25]
+    target[:]=[.25,-.25,.25,-.25] if output_kind==19 else [8192,-8192,8192,-8192]
 @plain
 def basic(index,direct):process(0,index,direct)
 @timed
@@ -299,6 +301,20 @@ for devices in (16,4):
     assert call(8)()==0
     assert call(20)()==0 and call(2)()==0 and refs==1
 assert dll.DllCanUnloadNow()==0
+# Sum microphone, Windows audio and DAW return at an integer hardware output.
+output_kind=16
+float_out=out
+out=[(c.c_int16*4)() for _ in range(2)]
+route(1,1,1,0)
+assert transport(device,bytes(profile),len(profile),32,devices,send,c.byref(obj))==0
+assert call(3,P)(None)==1 and call(19,P,I,I,P)(buffers,3,4,callbacks)==0
+assert call(7)()==0
+assert list(out[0])==[32767,-8192,-24575,-8192],list(out[0])
+assert list(out[1])==[24575,-32767,8192,24575],list(out[1])
+assert call(8)()==0 and call(20)()==0 and call(2)()==0 and refs==1
+out=float_out
+output_kind=19
+print('PASS: integer device overload with microphone, WDM and DAW')
 print('PASS: injected WDM 16x2 and 4x8, idle to impulse, matrix routing, clipping, timing offsets, failed/short transfers, recovery')
 
 print("PASS: live ASIO/WDM profile replacement, busy, rollback, persistence and buffer identity")

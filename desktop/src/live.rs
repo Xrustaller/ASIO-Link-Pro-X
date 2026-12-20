@@ -1,13 +1,53 @@
 use super::*;
 use asio_link_core::oas::Profile;
 use asio_link_host::{catalog::Preset, Activity, Error, ResetReason, Standalone};
+use std::time::{Duration, Instant};
 
 enum Owner {
     Device(Box<Standalone>),
     #[cfg(test)]
     Mock(Box<asio_link_host::probe::Probe>),
 }
+#[derive(Clone, Copy)]
+pub enum Network {
+    Input(std::net::SocketAddrV4, f64, bool),
+    Output(std::net::SocketAddrV4, u32, u16),
+}
+
+const PEAK_HOLD: Duration = Duration::from_millis(700);
+struct Peaks([[Option<Instant>; 64]; 12]);
+impl Peaks {
+    fn observe(&mut self, a: &Activity, now: Instant) {
+        for (row, meter) in self.0.iter_mut().zip(a.peaks.iter().chain(&a.aux_peaks)) {
+            for (last, &level) in row.iter_mut().zip(&meter.0) {
+                if level > 1. {
+                    *last = Some(now);
+                }
+            }
+        }
+    }
+    fn hot(&self, row: usize, ch: usize, now: Instant) -> bool {
+        self.0[row][ch].is_some_and(|at| now.saturating_duration_since(at) < PEAK_HOLD)
+    }
+}
+#[test]
+fn clip_hold_is_local_to_rack_and_channel() {
+    let mut peaks = Peaks([[None; 64]; 12]);
+    let mut a = Activity::default();
+    a.peaks[7].0[63] = 1.;
+    a.aux_peaks[3].0[2] = 1.01;
+    let now = Instant::now();
+    peaks.observe(&a, now);
+    peaks.observe(&Activity::default(), now + Duration::from_millis(80));
+    assert!(!peaks.hot(7, 63, now));
+    assert!(!peaks.hot(5, 2, now));
+    assert!(!peaks.hot(11, 3, now));
+    assert!(peaks.hot(11, 2, now + Duration::from_millis(600)));
+    assert!(!peaks.hot(11, 2, now + PEAK_HOLD));
+}
+
 pub struct Live {
+    clips: Box<Peaks>,
     pub jobs: [Option<asio_link_host::media::Job>; 5],
     pub looping: bool,
     pub started: bool,
@@ -18,6 +58,15 @@ pub struct Live {
     pub recover: bool,
 
     recovered: bool,
+    restarted_at: Option<Instant>,
+    restart_window: Option<(Instant, u8)>,
+    previous: Option<asio_link_host::DawReset>,
+    last_progress: Instant,
+    last_hardware: Instant,
+    pub loop_profile: Option<Profile>,
+    pub secondary_profile: Option<Profile>,
+    network: [Option<Network>; 4],
+    deferred: Option<asio_link_host::DawReset>,
     pub primary: Option<asio_link_host::invite::Ticket>,
     pub clients: Vec<asio_link_host::invite::Ticket>,
     owner: Owner,
@@ -31,6 +80,7 @@ pub struct Live {
 impl Live {
     fn new(owner: Owner, wdm: bool) -> Self {
         Self {
+            clips: Box::new(Peaks([[None; 64]; 12])),
             jobs: [None, None, None, None, None],
             looping: false,
             started: true,
@@ -39,8 +89,17 @@ impl Live {
             wave: None,
             policy: None,
             warm: Vec::new(),
-            recover: false,
+            recover: true,
             recovered: false,
+            restarted_at: None,
+            restart_window: None,
+            previous: None,
+            last_progress: Instant::now(),
+            last_hardware: Instant::now(),
+            loop_profile: None,
+            secondary_profile: None,
+            network: [None; 4],
+            deferred: None,
 
             primary: None,
             clients: vec![],
@@ -51,6 +110,23 @@ impl Live {
             pending: false,
             rejected: false,
         }
+    }
+    pub fn start_network(&mut self, second: bool, config: Network) -> std::io::Result<()> {
+        let (output, job) = match config {
+            Network::Input(addr, ms, sync) => (0, self.stream().listen(second, addr, ms, sync)?),
+            Network::Output(addr, hz, bits) => (1, self.stream().transmit(second, addr, hz, bits)?),
+        };
+        let index = usize::from(second) * 2 + output;
+        self.network[index] = Some(config);
+        self.jobs[index + 1] = Some(job);
+        Ok(())
+    }
+    pub fn network_delay(&mut self, ms: f64) -> std::io::Result<()> {
+        self.stream().reset_network_input(false, ms)?;
+        if let Some(Network::Input(_, delay, _)) = &mut self.network[0] {
+            *delay = ms;
+        }
+        Ok(())
     }
     pub fn stream(&self) -> &Standalone {
         match &self.owner {
@@ -113,8 +189,56 @@ impl Live {
         if self.pending {
             self.apply(profile)
         }
-        match self.stream().poll() {
-            Ok(a) => {
+        // Only a previously working stream can stall. Paused and unclaimed
+        // sessions must not trigger device changes.
+        let stalled = (self.started
+            && self.activity.blocks > 0
+            && self.last_hardware.elapsed() >= Duration::from_secs(2)
+            && self.jobs.iter().all(Option::is_none)
+            && (self.recover || self.primary.is_some()))
+        .then_some(self.activity.blocks);
+        let poll = if self.started {
+            self.stream().poll_for_restart(stalled)
+        } else {
+            self.stream().poll().map(|a| (a, None))
+        };
+        match poll {
+            Ok((a, deferred)) => {
+                if a.blocks != self.activity.blocks {
+                    if !a.reset
+                        && self
+                            .restarted_at
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+                    {
+                        self.restart_window = None;
+                    }
+                    self.last_hardware = Instant::now();
+                }
+                if a.daw_progress != self.activity.daw_progress
+                    || matches!(a.daw_progress, Some((3, _)))
+                {
+                    self.last_progress = Instant::now();
+                }
+                if let Some(old) = self.previous.as_ref() {
+                    if a.daw_progress
+                        .is_some_and(|(state, done)| state == 1 && done > 0)
+                    {
+                        self.previous = None;
+                        self.recovered = true;
+                    } else if self
+                        .restarted_at
+                        .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
+                    {
+                        if matches!(a.daw_progress, Some((0, _))) {
+                            old.retry();
+                        }
+                        self.previous = None;
+                    }
+                }
+                self.deferred = deferred;
+                if self.started {
+                    self.clips.observe(&a, Instant::now());
+                }
                 *self.activity = a;
                 !self.activity.reset
             }
@@ -124,15 +248,74 @@ impl Live {
     }
     pub fn can_recover(&self) -> bool {
         self.started
-            && self.recover
+            && (self.recover || self.primary.is_some())
             && !self.rejected
-            && !self.pending
-            && self.jobs.iter().all(Option::is_none)
-            && !self.looping
-            && self.primary.is_none()
-            && self.clients.is_empty()
+            && (self.activity.reset || self.jobs.iter().all(Option::is_none))
+            && !self
+                .restart_window
+                .is_some_and(|(since, n)| n >= 5 && since.elapsed() < Duration::from_secs(15))
+    }
+    #[cfg(test)]
+    pub(crate) fn simulate_indicators(&mut self) {
+        let now = Instant::now();
+        self.activity.peaks[7].0[0] = 1.25;
+        self.activity.peaks[7].0[1] = 1.;
+        self.clips.observe(&self.activity, now);
+        self.activity.wdm.as_mut().unwrap().streams[0][1].code = 0x80000064;
+        assert!(self.lost_row(1, now + Duration::from_secs(3)));
+        assert!(!self.lost_row(1, now));
+    }
+    pub fn hot(&self, row: usize, ch: usize, now: Instant) -> bool {
+        self.started && self.clips.hot(row, ch, now)
+    }
+    pub fn lost_row(&self, row: usize, now: Instant) -> bool {
+        if !self.started {
+            return false;
+        }
+        let stalled = |at| now.saturating_duration_since(at) >= Duration::from_secs(2);
+        if self.activity.blocks > 0
+            && stalled(self.last_hardware)
+            && !matches!(self.activity.daw_progress, Some((3, _)))
+        {
+            return matches!(row, 1 | 6 | 7) || (self.wdm && matches!(row, 2 | 3));
+        }
+        match row {
+            6 | 7 if self.primary.is_some() => match self.activity.daw_progress {
+                Some((3, _)) => false,
+                Some((2, _)) => true,
+                _ => stalled(self.last_progress),
+            },
+            4 | 5 | 10 | 11 => {
+                let job = if row < 6 { row - 3 } else { row - 7 };
+                self.jobs[job].as_ref().is_some_and(|j| j.status() == 3)
+            }
+            _ => false,
+        }
+    }
+    pub fn waiting(&self) -> Option<&'static str> {
+        if !self.started {
+            return None;
+        }
+        if self.primary.is_some() {
+            match self.activity.daw_progress {
+                Some((3, _)) => return Some(asio_link_host::tr!("DAW · пауза", "DAW paused")),
+                Some((2, _)) => {
+                    return Some(asio_link_host::tr!("DAW отключена", "DAW disconnected"))
+                }
+                Some((1, n)) if n > 0 && self.last_progress.elapsed() < Duration::from_secs(2) => {}
+                _ if self.last_progress.elapsed() >= Duration::from_secs(2) => {
+                    return Some(asio_link_host::tr!("DAW не отвечает", "DAW not responding"))
+                }
+                _ => return Some(asio_link_host::tr!("Ожидание DAW", "Waiting for DAW")),
+            }
+        }
+        (self.last_hardware.elapsed() >= Duration::from_secs(2))
+            .then(|| asio_link_host::tr!("Нет блоков ASIO", "No ASIO blocks"))
     }
     pub fn status(&self) -> String {
+        if let Some(state) = self.waiting() {
+            return state.into();
+        }
         if !self.started {
             return asio_link_host::local_format!(
                 "ASIO готов · {} Гц · {} сэмплов",
@@ -332,6 +515,13 @@ pub unsafe fn tick(win: HWND, id: usize) {
     });
     if let Some((reason, retry)) = event {
         let why = match reason {
+            Some(ResetReason::Stalled) => asio_link_host::tr!("нет блоков ASIO", "no ASIO blocks"),
+            Some(ResetReason::Wdm) => {
+                asio_link_host::tr!("потеряна связь с ASIOVADPRO", "ASIOVADPRO disconnected")
+            }
+            Some(ResetReason::Clock) => {
+                asio_link_host::tr!("сбой синхронизации", "clock discontinuity")
+            }
             Some(ResetReason::Rate) => {
                 asio_link_host::tr!("изменилась частота", "sample rate changed")
             }
@@ -345,15 +535,24 @@ pub unsafe fn tick(win: HWND, id: usize) {
         };
         if retry {
             reopen(win, why);
-            tray::set_running(win, app(|a| a.live.as_ref().is_some_and(|l| l.started)));
         } else {
+            let failed = app(|a| a.live.as_ref().map(|l| l.wdm));
             stop(win);
             app(|a| {
+                a.failed_stream = failed;
                 a.note =
                     asio_link_host::local_format!("ASIO остановлен · {why}", "ASIO stopped · {why}")
             });
         }
     }
+    tray::set_running(
+        win,
+        app(|a| {
+            a.live
+                .as_ref()
+                .is_some_and(|l| l.started && l.waiting().is_none())
+        }),
+    );
     let _ = InvalidateRect(Some(win), None, false);
 }
 pub fn daw_running(a: &App) -> bool {
@@ -466,6 +665,7 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
         Ok(live) => {
             app(|a| {
                 a.note.clear();
+                a.failed_stream = None;
                 a.live = Some(live)
             });
             tray::set_running(win, start);
@@ -552,11 +752,13 @@ unsafe fn open(
     Ok(l)
 }
 
-// Recreate buffers on the controlling thread only. One attempt per user opt-in.
-// Keep WASAPI streams alive across the gap, never re-open files or network clients.
+// Recreate buffers on the controlling thread only. Hold the old DAW callback
+// until the next invitation is published, even when hardware callbacks stop.
+// Keep WASAPI streams alive. Only resume already enabled network endpoints,
+// using the approved address rather than re-reading potentially edited profiles.
 unsafe fn reopen(win: HWND, why: &str) {
     let _ = KillTimer(Some(win), TIMER);
-    let (old, profile, id, channels) = app(|a| {
+    let (mut old, profile, id, channels) = app(|a| {
         a.switching = true;
         (
             a.live.take().unwrap(),
@@ -565,13 +767,39 @@ unsafe fn reopen(win: HWND, why: &str) {
             a.channels,
         )
     });
+    let mut warnings = Vec::new();
+    if old.jobs[0].is_some() {
+        warnings.push(asio_link_host::tr!("Запись завершена", "Recording ended").to_owned());
+    }
+    let mut network = old.network;
+    for (spec, job) in network.iter_mut().zip(&old.jobs[1..]) {
+        if job.as_ref().is_none_or(|j| j.status() == 3) {
+            *spec = None;
+        }
+    }
+    for i in 0..5 {
+        if let Err(e) = devices::finish(&mut old, i) {
+            warnings.push(e);
+        }
+    }
     let Live {
+        clients,
+        secondary_profile,
+        loop_profile,
+        tone,
+        through,
+        wave,
+        restart_window,
         warm,
         owner,
         wdm,
         policy,
+        primary,
+        mut deferred,
         ..
     } = old;
+    let daw_restart = primary.is_some();
+    drop(primary); // release the per-process invitation path before republishing
     let result = match owner {
         Owner::Device(device) => {
             drop(device);
@@ -600,26 +828,129 @@ unsafe fn reopen(win: HWND, why: &str) {
             .map(|p| Live::new(Owner::Mock(Box::new(p)), wdm))
             .map_err(|e| format!("{e:?}")),
     };
+    let result = result.and_then(|mut next| {
+        if let Some(p) = loop_profile {
+            next.stream()
+                .looper(Some(&p))
+                .map_err(|e| format!("{e:?}"))?;
+            next.loop_profile = Some(p);
+            next.looping = true;
+        }
+        if tone || through {
+            next.stream()
+                .test_signal(tone, through)
+                .map_err(|e| format!("{e:?}"))?;
+            next.tone = tone;
+            next.through = through;
+        }
+        next.wave = wave;
+        if daw_restart {
+            app(|a| daw::publish(a, &mut next, false))?;
+        }
+        if let Some(p) = secondary_profile.filter(|_| network[2..].iter().any(Option::is_some)) {
+            match next.stream().secondary(Some(&p)) {
+                Ok(()) => next.secondary_profile = Some(p),
+                Err(e) => warnings.push(format!("NETWORK 2 · {e:?}")),
+            }
+        }
+        // Bind both listeners before connecting local senders.
+        for i in [0, 2, 1, 3] {
+            if let Some(spec) = network[i] {
+                if let Err(e) = next.start_network(i >= 2, spec) {
+                    warnings.push(format!("NETWORK {} · {e}", i / 2 + 1));
+                }
+            }
+        }
+        for ticket in clients {
+            let input = deferred
+                .as_ref()
+                .is_some_and(|old| old.to_input(ticket.key));
+            if let Some((exe, data)) = ticket.into_client() {
+                if let Err(e) = reinvite(&mut next, &exe, data, input) {
+                    warnings.push(e);
+                }
+            }
+        }
+        Ok(next)
+    });
     match result {
         Ok(mut next) => {
+            let now = Instant::now();
+            next.restarted_at = Some(now);
+            next.restart_window = Some(match restart_window {
+                Some((at, n)) if at.elapsed() < Duration::from_secs(15) => (at, n + 1),
+                _ => (now, 1),
+            });
             next.warm = warm;
-            next.recovered = true;
+            next.recovered = !daw_restart;
+            if let Some(old) = deferred.as_mut() {
+                old.replacement(next.stream().rate() as u32, next.stream().frames() as u32);
+            }
+            if daw_restart {
+                next.previous = deferred.take();
+            }
             app(|a| {
+                a.failed_stream = None;
                 a.live = Some(next);
                 a.switching = false;
-                a.note.clear();
+                a.note = warnings.join(" · ");
             });
         }
         Err(e) => {
+            let _ = KillTimer(Some(win), TIMER);
+            if daw_restart {
+                daw::needs_setup(win);
+            }
             drop(warm);
             app(|a| {
                 a.switching = false;
+                a.failed_stream = Some(wdm);
                 a.measure();
                 a.note = asio_link_host::local_format!(
                     "ASIO остановлен · {why}. {e}",
                     "ASIO stopped · {why}. {e}"
                 );
             });
+        }
+    }
+    drop(deferred);
+}
+
+fn reinvite(
+    next: &mut Live,
+    exe: &std::path::Path,
+    data: Vec<u8>,
+    input: bool,
+) -> Result<(), String> {
+    let s = next.stream();
+    let profile = asio_link_core::oas::Document::parse(data).map_err(str::to_owned)?;
+    let timeout = (1000. * s.frames() as f64 / s.rate())
+        .floor()
+        .clamp(1., 1000.) as u32;
+    let key = s.add_peer(timeout).map_err(|e| format!("{e:?}"))?;
+    let result = (|| {
+        if input {
+            s.peer_input(key, Some(true))
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        asio_link_host::invite::Invite {
+            key,
+            rate: s.rate(),
+            frames: s.frames() as u32,
+            channels: s.width() as u32,
+            profile,
+        }
+        .publish(exe)
+        .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(t) => {
+            next.clients.push(t);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = s.remove_peer(key);
+            Err(e)
         }
     }
 }

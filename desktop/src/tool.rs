@@ -380,7 +380,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         0,
         0,
         354,
-        405,
+        419,
         0,
         0,
     ];
@@ -581,12 +581,13 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         0,
         asio_link_host::tr!("Мониторинг", "Monitoring"),
     );
+    item(0x82, 73, 96, 328, 248, 13, 0, "");
     item(0x82, 71, 96, 314, 248, 13, 0, "");
     item(
         0x82,
         85,
         16,
-        333,
+        347,
         76,
         13,
         0,
@@ -596,18 +597,18 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         0x85,
         15,
         96,
-        330,
+        344,
         97,
         72,
         tab | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32 | CBS_OWNERDRAWFIXED as u32,
         "",
     );
-    item(0x82, 72, 202, 333, 142, 13, 0, "");
+    item(0x82, 72, 202, 347, 142, 13, 0, "");
     item(
         0x80,
         31,
         16,
-        355,
+        369,
         190,
         13,
         cb,
@@ -616,14 +617,14 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
             "Check for updates at startup"
         ),
     );
-    item(0x80, 57, 211, 351, 134, 19, tab, "");
+    item(0x80, 57, 211, 365, 134, 19, tab, "");
     for (id, x, w, label) in [
         (55, 10, 89, asio_link_host::tr!("Сбросить", "Reset")),
         (56, 104, 68, asio_link_host::tr!("О программе", "About")),
         (1, 178, 82, asio_link_host::tr!("Применить", "Apply")),
         (2, 265, 80, asio_link_host::tr!("Закрыть", "Close")),
     ] {
-        item(0x80, id, x, 378, w, 19, tab | u32::from(id == 1), label)
+        item(0x80, id, x, 392, w, 19, tab | u32::from(id == 1), label)
     }
     b.push(0);
     b.chunks_exact(2)
@@ -828,6 +829,19 @@ unsafe fn refresh(w: HWND) {
             t.max_clients
         )
     });
+    let errors = app(|a| {
+        let Some(l) = a.live.as_ref().filter(|l| l.started) else {
+            return String::new();
+        };
+        let t = l.activity.timing;
+        asio_link_host::local_format!(
+            "Пропуски клиентов {} · Пики выхода > 0 дБ {}",
+            "Missed client blocks {} · Output peaks > 0 dB {}",
+            t.missed,
+            t.overloads
+        )
+    });
+    let _ = SetDlgItemTextW(w, 73, &HSTRING::from(errors));
     let _ = SetDlgItemTextW(w, 71, &HSTRING::from(monitor));
 }
 
@@ -1242,6 +1256,8 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     let original = app(|a| {
         let t = &mut a.live.as_mut().unwrap().activity.timing;
         let old = *t;
+        t.missed = 86;
+        t.overloads = 97;
         t.processing = 1234;
         t.max_processing = 5678;
         t.clients = 234;
@@ -1256,6 +1272,9 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     assert!(["1234", "5678", "234", "456"]
         .iter()
         .all(|v| text.contains(v)));
+    let len = GetDlgItemTextW(w, 73, &mut buffer);
+    let diagnostics = String::from_utf16_lossy(&buffer[..len as usize]);
+    assert!(diagnostics.contains("86") && diagnostics.contains("97"));
     app(|a| a.live.as_mut().unwrap().activity.timing = original);
     assert!(WARNING.get());
     if let Some(path) = std::env::var_os("ASIO_PREVIEW") {

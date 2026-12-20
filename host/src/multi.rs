@@ -99,10 +99,16 @@ fn wait(h: &OwnedHandle, until: Instant) -> bool {
     let ms = remaining.as_nanos().div_ceil(1_000_000) as u32;
     unsafe { WaitForSingleObject(handle(h), ms) == WAIT_OBJECT_0 }
 }
+pub struct Wake(std::sync::Arc<OwnedHandle>);
+impl Wake {
+    pub fn signal(&self) {
+        signal(&self.0);
+    }
+}
 struct Pipe {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     _mapping: OwnedHandle,
-    request: OwnedHandle,
+    request: std::sync::Arc<OwnedHandle>,
     done: OwnedHandle,
     channels: usize,
     frames: usize,
@@ -169,7 +175,7 @@ impl Pipe {
             let p = Self {
                 view,
                 _mapping: mapping,
-                request,
+                request: std::sync::Arc::new(request),
                 done,
                 channels,
                 frames,
@@ -252,11 +258,11 @@ impl Pipe {
 pub(crate) struct Peer {
     pub primary: bool,
     pub to_input: bool,
-    pub reset: bool,
     pub key: Key,
     pipe: Pipe,
     seq: u64,
     pending: bool,
+    skipped: bool,
     timeout: Duration,
 }
 impl Peer {
@@ -272,10 +278,10 @@ impl Peer {
             key,
             primary: false,
             to_input: false,
-            reset: false,
             pipe: Pipe::open(key, channels, frames, rate, true)?,
             seq: 0,
             pending: false,
+            skipped: false,
             timeout: Duration::from_millis(timeout_ms as u64),
         })
     }
@@ -315,6 +321,32 @@ impl Peer {
         self.pipe
             .put(WIDTHS, ((input as u64) << 32) | output as u64);
     }
+    pub fn completed(&self) -> u64 {
+        self.pipe.get(FINISHED)
+    }
+    // A replacement is published only once per pipe. Retain the reset bit for
+    // older clients and pack the new format into unused high bits atomically.
+    pub fn replaced(&self, rate: u32, frames: u32) {
+        let hz = if rate as f64 != f64::from_bits(self.pipe.get(RATE)) {
+            rate
+        } else {
+            0
+        };
+        let size = if frames as usize != self.pipe.frames {
+            frames
+        } else {
+            0
+        };
+        let payload = if hz <= 0xff_ffff && size <= 0xff_ffff {
+            (u64::from(hz) << 40) | (u64::from(size) << 16)
+        } else {
+            0
+        };
+        self.pipe
+            .word(NOTICES)
+            .fetch_or(payload | (1 << 3), Release);
+        signal(&self.pipe.request);
+    }
     pub fn notify(&self, bits: u32) {
         self.pipe.word(NOTICES).fetch_or(bits as u64, Release);
         signal(&self.pipe.request);
@@ -335,7 +367,12 @@ impl Peer {
     ) {
         let p = &self.pipe;
         self.pending = false;
-        if p.get(CLAIM) != 1 || p.get(FINISHED) != self.seq {
+        self.skipped = false;
+        if p.get(CLAIM) != 1 {
+            return;
+        }
+        if p.get(FINISHED) != self.seq {
+            self.skipped = true;
             return;
         }
         p.send(BASE, physical);
@@ -353,8 +390,7 @@ impl Peer {
             p.put(LOOP_ACTIVE, 0);
         }
         // The lower 32 bits remain the ASIO buffer index, including for older readers.
-        let flags = u64::from(std::mem::take(&mut self.reset)) << 32;
-        p.put(HALF, half as u64 | flags);
+        p.put(HALF, half as u64);
         p.put(DIRECT, direct as u64);
         p.put(STAMP, stamp);
         p.put(POSITION, position);
@@ -369,9 +405,9 @@ impl Peer {
         output: &mut [f64],
         capture: Option<&mut [f64]>,
         looper: Option<&mut [f64]>,
-    ) {
+    ) -> bool {
         if !self.pending {
-            return;
+            return std::mem::take(&mut self.skipped);
         }
         self.pending = false;
         let p = &self.pipe;
@@ -390,6 +426,9 @@ impl Peer {
             if let Some(dst) = capture {
                 p.receive(p.output() + p.n(), dst, true)
             }
+            false
+        } else {
+            p.get(CLAIM) == 1
         }
     }
 }
@@ -512,7 +551,15 @@ impl Remote {
         counts.map(|n| n as i32)
     }
     pub fn take_notices(&self) -> u32 {
-        self.pipe.word(NOTICES).swap(0, Acquire) as u32
+        self.take_events().0
+    }
+    pub fn take_events(&self) -> (u32, u32, i32) {
+        let flags = self.pipe.word(NOTICES).swap(0, Acquire);
+        (
+            (flags & 0xffff) as u32,
+            (flags >> 40) as u32,
+            ((flags >> 16) & 0xff_ffff) as i32,
+        )
     }
     pub fn latency(&self) -> [i32; 2] {
         [
@@ -526,6 +573,9 @@ impl Remote {
         }
         self.looper = Some(Loop::new(profile, self.pipe.frames)?);
         Ok(())
+    }
+    pub fn wake_handle(&self) -> Wake {
+        Wake(self.pipe.request.clone())
     }
     pub fn enable(&mut self) -> Result<()> {
         if self.pipe.get(CLOSED) != 0 {
@@ -543,13 +593,24 @@ impl Remote {
         signal(&self.pipe.done)
     }
     pub fn process(&mut self, process: impl FnOnce(Block, &[f64], &mut [f64])) -> Result<bool> {
+        self.process_until(|| false, process)
+    }
+    pub fn process_until(
+        &mut self,
+        stopped: impl Fn() -> bool,
+        process: impl FnOnce(Block, &[f64], &mut [f64]),
+    ) -> Result<bool> {
         let p = &self.pipe;
         let until = Instant::now() + Duration::from_millis(500);
         let seq = loop {
-            if p.get(NOTICES) != 0 {
+            if stopped() || p.get(NOTICES) != 0 {
                 return Ok(false);
             }
             if p.get(CLOSED) != 0 {
+                // A reset may have arrived between the notices and closed loads.
+                if p.get(NOTICES) != 0 {
+                    return Ok(false);
+                }
                 return Err(Error::Init);
             }
             let s = p.get(REQUEST);
@@ -641,6 +702,27 @@ mod configuration_tests {
         assert!(c.accepts(256) && !c.accepts(257) && !c.accepts(2048));
         c.step = 16;
         assert!(c.accepts(80) && !c.accepts(81));
+    }
+    #[test]
+    fn missed_returns_exclude_paused_and_reject_stale_audio() {
+        let mut peer = Peer::new(2, 64, 48000., 0).unwrap();
+        let mut out = [0.; 128];
+        for (claim, finish, miss) in [
+            (0, false, false),
+            (1, false, true),
+            (1, true, true),
+            (1, true, false),
+            (2, false, false),
+        ] {
+            peer.pipe.put(CLAIM, claim);
+            peer.publish(&[0.; 128], None, 0, 0, 0, 0, None);
+            if finish {
+                peer.pipe.send(peer.pipe.output(), &[0.5; 128]);
+                peer.pipe.put(FINISHED, peer.seq);
+            }
+            assert_eq!(peer.collect(Instant::now(), &mut out, None, None), miss);
+        }
+        assert_eq!(out, [0.5; 128]);
     }
     #[test]
     fn separate_counts_and_rejected_change() {

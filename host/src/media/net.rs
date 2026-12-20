@@ -138,7 +138,8 @@ fn read_block(s: &mut impl Read, c: Channel, n: usize) -> io::Result<Vec<f64>> {
 fn accept(
     listener: TcpListener,
     mut tx: Sender,
-    replacements: Receiver<Sender>,
+    replacements: Receiver<(Sender, usize)>,
+    mut advance: usize,
     stop: &AtomicBool,
     state: &AtomicU8,
     rate: u32,
@@ -172,7 +173,8 @@ fn accept(
     while !stop.load(Ordering::Acquire) {
         let raw = read_block(&mut stream, c, n)?;
         // Change queues at a packet boundary. Never reuse samples from a partial block.
-        if let Ok(next) = replacements.try_recv() {
+        if let Ok((next, skip)) = replacements.try_recv() {
+            advance = skip;
             tx = next;
             cursor = 0;
         }
@@ -182,7 +184,9 @@ fn accept(
             bank.tune(tracker.observe(local, data.len() / 16))?;
         }
         let frames = data.len() / 16;
-        let mut start = 0;
+        // Negative offsets advance the read cursor once, across packets if needed.
+        let mut start = advance.min(frames);
+        advance -= start;
         while start < frames {
             let len = (frames - start).min(f - cursor);
             for i in 0..16 {
@@ -200,17 +204,21 @@ fn accept(
     }
     Ok(())
 }
-fn blocks(rate: f64, f: usize, ms: f64) -> io::Result<usize> {
-    let delay = (rate * ms / 1000. / f as f64).round() as usize;
-    if !ms.is_finite() || ms < 0. || delay.saturating_mul(f) > 524288 {
+fn offset(rate: f64, f: usize, ms: f64) -> io::Result<(usize, usize)> {
+    if !(-250. ..=250.).contains(&ms) || f == 0 {
         return Err(bad());
     }
-    Ok(delay)
+    let frames = rate * ms / 1000.;
+    let delay = (frames.max(0.) / f as f64).round() as usize;
+    if delay.saturating_mul(f) > 524288 || frames.abs() > 524288. {
+        return Err(bad());
+    }
+    Ok((delay, (-frames).max(0.) as usize))
 }
 impl Standalone {
     pub fn reset_network_input(&self, second: bool, ms: f64) -> io::Result<()> {
         let f = self.frames() as usize;
-        let delay = blocks(self.rate(), f, ms)?;
+        let (delay, advance) = offset(self.rate(), f, ms)?;
         // Allocate on the control thread, before taking the graph lock.
         let (mut tx, rx) = pool(f * 16, 8 + delay);
         let old = self.port(|p| {
@@ -222,7 +230,7 @@ impl Standalone {
             let (change, lost) = p.rebuffer.as_ref().ok_or_else(bad)?;
             tx.lost = lost.clone();
             change
-                .try_send(tx)
+                .try_send((tx, advance))
                 .map_err(|_| io::Error::other(crate::tr!("Приёмник занят", "Receiver busy")))?;
             p.delay = delay;
             p.wait = 0;
@@ -238,7 +246,7 @@ impl Standalone {
         }
         let f = self.frames() as usize;
         let rate = self.rate() as u32;
-        let delay = blocks(self.rate(), f, ms)?;
+        let (delay, advance) = offset(self.rate(), f, ms)?;
         let (change, replacements) = sync_channel(1);
         let listener = TcpListener::bind(addr)?;
         let (tx, rx) = pool(f * 16, 8 + delay);
@@ -249,6 +257,7 @@ impl Standalone {
                 listener,
                 tx,
                 replacements,
+                advance,
                 stop,
                 state,
                 rate,
@@ -372,6 +381,7 @@ mod tests {
                 l,
                 tx,
                 replacements,
+                0,
                 &AtomicBool::new(false),
                 &AtomicU8::new(0),
                 48000,
@@ -396,21 +406,18 @@ mod tests {
             .all(|v| *v == 0.));
         assert!(rx.ready.recv_timeout(Duration::from_secs(2)).unwrap()[63] > 0.99);
         let (tx2, rx2) = pool(16 * 64, 8);
-        change.send(tx2).unwrap();
+        change.send((tx2, 64)).unwrap();
         socket
             .write_all(&packet(&b, codec(24).unwrap(), 128, 0, 2).unwrap())
             .unwrap();
         drop(socket);
-        assert!(rx2
-            .ready
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .iter()
-            .all(|v| *v == 0.));
+        // Advancing by 64 samples moves the impulse into the first block.
         assert!(rx2.ready.recv_timeout(Duration::from_secs(2)).unwrap()[63] > 0.99);
         assert!(rx.ready.try_recv().is_err());
-        assert_eq!(blocks(48000., 240, 25.).unwrap(), 5);
-        assert!(blocks(48000., 240, f64::NAN).is_err());
+        assert_eq!(offset(48000., 240, 25.).unwrap(), (5, 0));
+        assert_eq!(offset(48000., 240, -25.).unwrap(), (0, 1200));
+        assert!(offset(48000., 240, -251.).is_err());
+        assert!(offset(48000., 240, f64::NAN).is_err());
         assert!(w.join().unwrap().is_err());
     }
 }

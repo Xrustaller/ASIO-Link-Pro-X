@@ -132,7 +132,7 @@ fn save(a: &App, wdm: bool) -> io::Result<()> {
     fs::create_dir_all(&d.dir)?;
     profiles::replace(
         &d.snapshot(id),
-        &cfg.bytes(Some(id), &a.encode(false).map_err(io::Error::other)?),
+        &cfg.bytes(Some(id), &a.host_snapshot().map_err(io::Error::other)?),
     )?;
     if let Some(path) = &a.path {
         profiles::save_client(&d.path(id), path)?
@@ -168,6 +168,9 @@ pub fn direct(width: usize) -> Document {
     }
 }
 pub fn attach(a: &App, l: &mut live::Live) -> Result<(), String> {
+    publish(a, l, true)
+}
+pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String> {
     let Some(d) = &a.daw else { return Ok(()) };
     let s = l.stream();
     let timeout = (1000. * s.frames() as f64 / s.rate())
@@ -196,22 +199,24 @@ pub fn attach(a: &App, l: &mut live::Live) -> Result<(), String> {
         channels: s.width() as u32,
         profile: direct(s.width()),
     };
-    save(a, l.wdm).map_err(|e| e.to_string())?;
+    if persist {
+        save(a, l.wdm).map_err(|e| e.to_string())?;
+    }
     let ticket = invite
         .publish_daw(&d.exe, d.pid)
         .map_err(|e| e.to_string())?;
     l.primary = Some(ticket);
     Ok(())
 }
-pub unsafe fn title(win: HWND) {
-    let name = app(|a| {
-        a.daw
-            .as_ref()
-            .and_then(|d| d.exe.file_name().map(|n| n.to_string_lossy().into_owned()))
+pub fn title() -> HSTRING {
+    let mut caption = String::from(concat!("ASIO Link Pro X ", env!("CARGO_PKG_VERSION")));
+    app(|a| {
+        if let Some(name) = a.daw.as_ref().and_then(|d| d.exe.file_name()) {
+            caption.push_str(" - ");
+            caption.push_str(&name.to_string_lossy());
+        }
     });
-    if let Some(name) = name {
-        let _ = SetWindowTextW(win, &HSTRING::from(format!("ASIO Link Pro X · {name}")));
-    }
+    HSTRING::from(caption)
 }
 pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     if SetTimer(Some(win), TIMER, 250, None) == 0 {
@@ -315,6 +320,12 @@ fn restores_profile_by_driver() {
         assert_eq!(a.routes.is_empty(), i == 1);
         assert_eq!(a.path, Some(dir.join(format!("{i}.oas"))));
     }
+    assert!(restore(&mut a, ids[0]));
+    let saved = a.delay(2, 0);
+    a.parameter(2, Some(0), 11.);
+    save(&a, true).unwrap();
+    assert!(restore(&mut a, ids[0]));
+    assert_eq!(a.delay(2, 0), saved);
     fs::copy(dir.join("1.oas"), dir.join("0.oas")).unwrap();
     assert!(!restore(&mut a, ids[0]));
     fs::remove_file(dir.join("1.oas")).unwrap();

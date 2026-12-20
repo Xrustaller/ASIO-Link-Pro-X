@@ -83,6 +83,25 @@ impl Channel {
         }
         Ok(())
     }
+    /// Saturate only at the physical integer output, after all sends have been summed.
+    /// Returns true if this lane exceeded full scale.
+    pub fn encode_device(self, src: &[f64], bytes: &mut [u8]) -> Result<bool, &'static str> {
+        self.check(bytes.len(), src.len())?;
+        let integer = matches!(self.format, Format::I16 | Format::I24 | Format::I32);
+        let mut overload = false;
+        for (&x, chunk) in src.iter().zip(bytes.chunks_mut(self.stride)) {
+            overload |= x.abs() > 1. || x.is_nan();
+            let sample = if x.is_nan() {
+                0.
+            } else if integer {
+                x.clamp(-1., 1.)
+            } else {
+                x
+            };
+            self.format.put(chunk, sample);
+        }
+        Ok(overload)
+    }
     pub fn encode(
         self,
         src: &[f64],
@@ -125,5 +144,37 @@ impl Drop for Peak<'_> {
                 v as i64
             };
         }
+    }
+}
+
+#[test]
+fn game_music_and_mic_keep_polarity_on_device_overload() {
+    let peak = 0.75 + 0.5 + 0.25;
+    for format in [
+        Format::I16,
+        Format::I24,
+        Format::I32,
+        Format::F32,
+        Format::F64,
+    ] {
+        let c = Channel {
+            format,
+            stride: format.width(),
+        };
+        let mut raw = [0; 48];
+        let mut result = [0.; 6];
+        assert!(c
+            .encode_device(&[peak, -peak, 0.25, -0.25, 0., f64::NAN], &mut raw)
+            .unwrap());
+        c.decode(&raw, &mut result, 256, false, None).unwrap();
+        let limit = if matches!(format, Format::F32 | Format::F64) {
+            peak
+        } else {
+            1.
+        };
+        for (x, y) in result.into_iter().zip([limit, -limit, 0.25, -0.25, 0., 0.]) {
+            assert!((x - y).abs() < 0.00004, "{format:?} {x} != {y}");
+        }
+        assert!(!c.encode_device(&[-1., 0., 1.], &mut raw).unwrap());
     }
 }

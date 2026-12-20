@@ -6,6 +6,25 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     thread::JoinHandle,
 };
+// This worker executes the DAW callback outside the hardware driver's thread.
+// MMCSS registration belongs to this thread and must be released here too.
+struct AudioTask(windows::Win32::Foundation::HANDLE);
+impl AudioTask {
+    fn register() -> Option<Self> {
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut index = 0;
+        unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) }
+            .ok()
+            .map(Self)
+    }
+}
+impl Drop for AudioTask {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
 type Plain = unsafe extern "system" fn(i32, i32);
 #[repr(C)]
 struct Descriptor {
@@ -29,6 +48,7 @@ struct Lane {
 }
 type Message = unsafe extern "system" fn(i32, i32, Ptr, *mut f64) -> i32;
 struct Buffers {
+    rate: Option<unsafe extern "system" fn(f64)>,
     message: Option<Message>,
     lanes: Vec<Lane>,
     plain: Option<Plain>,
@@ -44,13 +64,14 @@ struct ClockState {
     run: AtomicBool,
 }
 pub(super) struct Device {
+    key: Key,
     caps: asio_link_host::multi::Capabilities,
     channels: [i32; 2],
     frames: i32,
     rate: f64,
     work: Arc<Mutex<Work>>,
     clock: Arc<ClockState>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Mutex<Option<(JoinHandle<()>, asio_link_host::multi::Wake)>>,
     initialized: AtomicBool,
     active: Mutex<Vec<(bool, usize)>>,
 }
@@ -58,7 +79,8 @@ impl Device {
     pub(super) fn halt(&self) {
         let mut thread = self.thread.lock().unwrap();
         self.clock.run.store(false, SeqCst);
-        if let Some(worker) = thread.take() {
+        if let Some((worker, wake)) = thread.take() {
+            wake.signal();
             let _ = worker.join();
         }
     }
@@ -154,6 +176,40 @@ unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
         -995
     }
 }
+// Only after the ASIO thread has stopped and the DAW has released its buffers.
+// Some hosts keep their IASIO object across a hardware reset.
+unsafe fn refresh(p: This) -> Option<(f64, i32)> {
+    let inv = if (*p).primary {
+        asio_link_host::invite::Invite::daw()
+    } else {
+        asio_link_host::invite::Invite::current()
+    }
+    .ok()?;
+    if inv.key == device(p).key {
+        return None;
+    }
+    let mut next = Remote::reserve(
+        inv.key,
+        inv.channels as usize,
+        inv.frames as usize,
+        inv.rate,
+        &inv.profile.main,
+    )
+    .ok()?;
+    if inv.profile.has_looper() {
+        next.set_looper(&inv.profile.auxiliary(false).ok()?).ok()?;
+    }
+    let dev = (*p).peer.as_mut().unwrap();
+    dev.key = inv.key;
+    dev.rate = inv.rate;
+    dev.frames = inv.frames as i32;
+    dev.channels = next.widths();
+    dev.caps = next.capabilities();
+    *dev.clock.latency.lock().unwrap() = next.latency();
+    *dev.clock.now.lock().unwrap() = (0, 0);
+    dev.work.lock().unwrap().remote = next;
+    Some((dev.rate, dev.frames))
+}
 // Only the primary, idle DAW can replace the negotiated stream. Never
 // change mappings underneath buffers held by the client or its audio thread.
 unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
@@ -170,31 +226,10 @@ unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let Ok(inv) = asio_link_host::invite::Invite::daw() else {
+        let Some((rate, frames)) = refresh(p) else {
             continue;
         };
-        let Ok(next) = Remote::reserve(
-            inv.key,
-            inv.channels as usize,
-            inv.frames as usize,
-            inv.rate,
-            &inv.profile.main,
-        ) else {
-            continue;
-        };
-        // A failed hardware change can publish the old settings again.
-        let dev = (*p).peer.as_mut().unwrap();
-        dev.rate = inv.rate;
-        dev.frames = inv.frames as i32;
-        dev.channels = next.widths();
-        dev.caps = next.capabilities();
-        *dev.clock.latency.lock().unwrap() = next.latency();
-        dev.work.lock().unwrap().remote = next;
-        return if inv.rate == hz && inv.frames as i32 == n {
-            0
-        } else {
-            -995
-        };
+        return if rate == hz && frames == n { 0 } else { -995 };
     }
     -997
 }
@@ -326,6 +361,13 @@ unsafe extern "system" fn create(
     }
     *d.active.lock().unwrap() = lanes.iter().map(|l| (l.input, l.index)).collect();
     d.work.lock().unwrap().buffers = Some(Buffers {
+        rate: if (*c).rate.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<Ptr, unsafe extern "system" fn(f64)>(
+                (*c).rate,
+            ))
+        },
         message: if (*c).message.is_null() {
             None
         } else {
@@ -346,12 +388,14 @@ unsafe extern "system" fn start(p: This) -> i32 {
     let work = d.work.clone();
     let clock = d.clock.clone();
     let hz = d.rate;
-    {
-        let mut w = work.lock().unwrap();
-        if w.buffers.is_none() || w.remote.enable().is_err() {
+    let wake = {
+        let w = work.lock().unwrap();
+        if w.buffers.is_none() {
             return -997;
         }
-    }
+        w.remote.wake_handle()
+    };
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
     clock.run.store(true, SeqCst);
     match std::thread::Builder::new()
         .name("ASIO Link client".into())
@@ -359,20 +403,41 @@ unsafe extern "system" fn start(p: This) -> i32 {
             let mut w = work.lock().unwrap();
             let Work { remote, buffers } = &mut *w;
             let b = buffers.as_mut().unwrap();
+            let _task = AudioTask::register();
+            // Announce the first block only after the callback thread exists.
+            let enabled = remote.enable().is_ok();
+            if ready.send(enabled).is_err() || !enabled {
+                clock.run.store(false, SeqCst);
+                return;
+            }
             while clock.run.load(SeqCst) {
-                let flags = remote.take_notices();
+                let (flags, rate, frames) = remote.take_events();
+                if rate != 0 {
+                    if let Some(changed) = b.rate {
+                        changed(rate as f64);
+                    }
+                }
                 if flags & (1 << 6) != 0 {
                     *clock.latency.lock().unwrap() = remote.latency();
                 }
                 if let Some(message) = b.message {
+                    // A host that handles kAsioBufferSizeChange rebuilds its
+                    // buffers itself. Otherwise request a full reset.
+                    let handled = frames > 0 && message(4, frames, null_mut(), null_mut()) == 1;
                     for selector in [6, 5, 3] {
+                        if selector == 3 && handled {
+                            continue;
+                        }
                         if flags & (1 << selector) != 0 {
                             message(selector, 0, null_mut(), null_mut());
                         }
                     }
                 }
                 if remote
-                    .process(|block, src, dst| b.process(block, src, dst, hz, &clock))
+                    .process_until(
+                        || !clock.run.load(SeqCst),
+                        |block, src, dst| b.process(block, src, dst, hz, &clock),
+                    )
                     .is_err()
                 {
                     break;
@@ -382,7 +447,11 @@ unsafe extern "system" fn start(p: This) -> i32 {
             clock.run.store(false, SeqCst);
         }) {
         Ok(h) => {
-            *thread = Some(h);
+            if started.recv() != Ok(true) {
+                let _ = h.join();
+                return -997;
+            }
+            *thread = Some((h, wake));
             0
         }
         Err(_) => {
@@ -401,6 +470,9 @@ unsafe extern "system" fn dispose(p: This) -> i32 {
     d.halt();
     d.work.lock().unwrap().buffers = None;
     d.active.lock().unwrap().clear();
+    if (*p).desktop {
+        let _ = refresh(p);
+    }
     0
 }
 unsafe extern "system" fn latency(p: This, a: *mut i32, b: *mut i32) -> i32 {
@@ -486,6 +558,7 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
     obj.table = METHODS.0.as_ptr();
     let latency = remote.latency();
     obj.peer = Some(Device {
+        key: *key,
         caps: remote.capabilities(),
         channels: remote.widths(),
         frames: frames as i32,

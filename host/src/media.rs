@@ -122,7 +122,7 @@ pub(crate) struct Ports {
     record: Option<Sender>,
     clock: Arc<AtomicU64>,
     input: Option<Reader>,
-    rebuffer: Option<(SyncSender<Sender>, Arc<AtomicU64>)>,
+    rebuffer: Option<(SyncSender<(Sender, usize)>, Arc<AtomicU64>)>,
     output: Option<Sender>,
     scratch: Vec<f64>,
     out: Vec<f64>,

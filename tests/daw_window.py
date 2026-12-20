@@ -131,7 +131,8 @@ def worker():
     while not u.IsWindowVisible(hwnd) and time.monotonic()<until:time.sleep(.025)
     caption=c.create_unicode_buffer(256)
     u.GetWindowTextW(hwnd,caption,256)
-    assert 'ASIO Link Pro X' in caption.value and Path(sys.executable).name.lower() in caption.value.lower(),caption.value
+    import re
+    assert re.fullmatch(r'ASIO Link Pro X \d+\.\d+\.\d+(?:[-+][^ ]+)? - '+re.escape(Path(sys.executable).name),caption.value,re.I),caption.value
     # No hardware selected. init must return while setup is still open.
     thread.join(1)
     assert result==[0], "ASIO init blocked on manual setup"

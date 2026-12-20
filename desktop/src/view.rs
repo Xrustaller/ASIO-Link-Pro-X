@@ -585,8 +585,8 @@ fn hint(act: Action, a: &App) -> String {
                 return format!("{} {:02} · {desc}", name(g, a.tab()), pair + 1);
             }
             tr!(
-                "Задержка WDM · тяните вверх или вниз",
-                "WDM latency · drag up or down"
+                "Задержка WDM · ПКМ — сброс · двойной щелчок по числу — ввод",
+                "WDM latency · right-click to reset · double-click value to edit"
             )
         }
         Map(..) => tr!(
@@ -647,7 +647,21 @@ fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
     };
     (format!("{number:02} {status}"), DIM)
 }
+fn wdm_lost(code: u32, mismatch: bool) -> bool {
+    mismatch || code >= 5
+}
+#[test]
+fn idle_and_paused_channels_are_not_lost() {
+    for code in 0..=4 {
+        assert!(!wdm_lost(code, false));
+    }
+    for code in [5, 0x80000064, 0x80000065, 0x80000066] {
+        assert!(wdm_lost(code, false));
+    }
+    assert!(wdm_lost(1, true));
+}
 pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
+    let now = std::time::Instant::now();
     let saved = SaveDC(dc);
     if saved == 0 {
         return;
@@ -730,15 +744,46 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             };
             d.label((l.x(16) + 18, y + 25, w - 165, z - 6), &note, DIM, 0, false);
         }
+        let row = match (a.preview, g) {
+            (Some(rack @ (6 | 8)), 4 | 5) => 8 + (rack - 6) as usize + (g - 4) as usize,
+            _ => g as usize,
+        };
+        let row_lost = match &a.live {
+            Some(l) => l.lost_row(row, now),
+            None => a
+                .failed_stream
+                .is_some_and(|wdm| matches!(row, 1 | 6 | 7) || wdm && matches!(row, 2 | 3)),
+        };
         for i in 0..a.count(g) {
             let p = Pin(g, i);
             let area = l.cell(p, a);
             let highlighted = a.selected.is_some_and(|r| ends(r).contains(&p))
                 || a.drag.is_some_and(|t| t.origin == p);
-            let peak = if let (Some(rack @ (6 | 8)), 4 | 5, Some(live)) = (a.preview, g, &a.live) {
-                live.activity.aux_peaks[(rack - 6) as usize + (g - 4) as usize].0[p.1 as usize]
+            let lost = row_lost
+                || matches!(g, 2 | 3)
+                    && a.live
+                        .as_ref()
+                        .filter(|l| l.started)
+                        .and_then(|l| l.activity.wdm.as_ref())
+                        .is_some_and(|m| {
+                            let pair = usize::from(i / a.wdm_width());
+                            let mismatch = if g == 2 {
+                                m.mismatched_hz[pair]
+                            } else {
+                                m.mix_mismatched_hz[pair]
+                            };
+                            wdm_lost(m.streams[row - 2][pair].code, mismatch.is_some())
+                        });
+            let hot = a.live.as_ref().is_some_and(|l| l.hot(row, i as usize, now));
+            let peak = if lost {
+                0.
             } else if let Some(live) = &a.live {
-                live.activity.peaks[g as usize].0[p.1 as usize]
+                let meter = if row >= 8 {
+                    &live.activity.aux_peaks[row - 8]
+                } else {
+                    &live.activity.peaks[row]
+                };
+                meter.0[i as usize]
             } else if a.rack == 6 && matches!(g, 4 | 5) {
                 u8::from(a.loop_signal & (1u64 << p.1) != 0) as f32
             } else if p.1 < 32 {
@@ -760,7 +805,9 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             d.rect(
                 area,
                 bg,
-                if highlighted {
+                if hot {
+                    0xff394d
+                } else if highlighted {
                     0xffffff
                 } else if signal {
                     MINT
@@ -776,18 +823,24 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             };
             let (left, top, right, bottom) = area;
             let mut bright = false;
+            let inset = if hot && right - left > 7 && bottom - top > 7 {
+                d.rect((left + 1, top + 1, right - 1, bottom - 1), bg, 0xff394d, 5);
+                2
+            } else {
+                1
+            };
             if signal {
-                let height = meter_height(peak, bottom - top - 2);
-                let edge = bottom - 1 - height.max(1);
+                let height = meter_height(peak, bottom - top - 2 * inset);
+                let edge = bottom - inset - height.max(1);
                 d.rect(
-                    (left + 1, edge, right - 1, bottom - 1),
+                    (left + inset, edge, right - inset, bottom - inset),
                     0x69ea9f,
                     0x69ea9f,
                     2,
                 );
                 bright = edge <= (top + bottom) / 2;
             }
-            labels.push((area, num, bright, signal, bg));
+            labels.push((area, num, bright, signal, bg, lost));
             let (x, y) = l.dot(p, a);
             d.rect((x - 2, y - 2, x + 3, y + 3), 0x546479, 0x546479, 4)
         }
@@ -798,16 +851,34 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         let (y, _) = l.row(g);
         d.label((29, y, 390, y + 24), name(g, a.tab()), TEXT, 1, false);
     }
-    for (area, num, bright, signal, bg) in labels {
+    for (area, num, bright, signal, bg, lost) in labels {
         let _ = SetBkMode(dc, if signal { TRANSPARENT } else { OPAQUE });
         let _ = SetBkColor(dc, color(bg));
         d.label(
             area,
             &num.to_string(),
-            if bright { BG } else { TEXT },
+            if lost {
+                DIM
+            } else if bright {
+                BG
+            } else {
+                TEXT
+            },
             if area.2 - area.0 < 20 { 4 } else { 2 },
             true,
         );
+        if lost {
+            let (left, top, right, bottom) = area;
+            let size = 7.min(right - left - 4).min(bottom - top - 4);
+            if size >= 3 {
+                let x = right - 3 - size;
+                let y = top + 3;
+                for dx in [0, 1] {
+                    d.line((x + dx, y), (x + dx + size, y + size), 0xff5264);
+                    d.line((x + dx, y + size - 1), (x + dx + size, y - 1), 0xff5264);
+                }
+            }
+        }
     }
     let _ = SetBkMode(dc, TRANSPARENT);
     let recorder = recording(a);
@@ -924,7 +995,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         if let Master(g) = action {
             let (left, top, right, bottom) = area;
             let v = a.profile.group_level(g).unwrap().max(0) as f64;
-            let angle = ((v / 256.).log10() * 1.6).clamp(-2.35, 2.35);
+            let angle = (v.min(256.) / 256. - 0.5) * 4.7;
             let active = a.knob.is_some_and(|k| k.group == g && k.pair.is_none());
             d.label((left, top, right - 19, bottom), &label, fg, font, true);
             d.knob(right - 9, (top + bottom) / 2, angle, active);
@@ -934,8 +1005,14 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             let (left, top, right, bottom) = area;
             let active = a.knob.is_some_and(|k| k.group == g && k.pair == Some(pair));
             let ink = if active { MINT } else { 0xb9e2e0 };
-            let ms = a.delay(g, pair).max(0.);
-            d.knob(left + 10, top + 9, (ms / (ms + 12.5) - 0.5) * 4.7, active);
+            let ms = a.delay(g, pair);
+            let limit = if g == 4 { 250. } else { 50. };
+            d.knob(
+                left + 10,
+                top + 9,
+                (ms / limit).clamp(-1., 1.) * 2.35,
+                active,
+            );
             d.label((left + 19, top, right, top + 17), &label, ink, 4, false);
             if g == 4 {
                 continue;
@@ -993,6 +1070,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         w - 16
     };
     let (state, ink) = match a.live.as_ref() {
+        Some(l) if l.waiting().is_some() => (l.waiting().unwrap(), 0xffc460),
         Some(l) if l.started => (if l.wdm { "● ASIO + WDM" } else { "● ASIO" }, MINT),
         Some(_) => (asio_link_host::tr!("ASIO готов", "ASIO ready"), DIM),
         None => (asio_link_host::tr!("ASIO остановлен", "ASIO stopped"), DIM),

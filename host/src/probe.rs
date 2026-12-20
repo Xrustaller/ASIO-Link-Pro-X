@@ -198,10 +198,16 @@ impl Probe {
         }
     }
     pub fn request_buffer_change(&mut self) -> bool {
-        self.next.1 = 512;
+        self.request_buffer_size(512)
+    }
+    pub fn request_buffer_size(&mut self, frames: usize) -> bool {
+        if !(64..=1024).contains(&frames) || !frames.is_power_of_two() {
+            return false;
+        }
+        self.next.1 = frames;
         unsafe {
             let cb = (*self.device.get()).callback;
-            ((*cb).message)(4, 512, null_mut(), null_mut()) == 1
+            ((*cb).message)(4, frames as i32, null_mut(), null_mut()) == 1
         }
     }
     /// One block on the first stereo device, left channel. None models SYS state 0.

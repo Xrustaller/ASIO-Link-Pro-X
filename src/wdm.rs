@@ -262,6 +262,8 @@ pub struct Monitor {
 }
 pub struct Bus {
     monitor: Monitor,
+    clock_reset: bool,
+    failed_frames: [u64; 2],
     native: bool,
     // SYS returns the MIX format on either operation. Keep only the negotiated
     // descriptors, never audio, across a deferred or failed SPEAKERS read.
@@ -274,6 +276,7 @@ pub struct Bus {
     rate: u32,
     speakers: Vec<f64>,
     capture: Vec<f64>,
+    capture_peaks: [f32; 32],
     scratch: Vec<f64>,
     routing: Routing,
 }
@@ -334,6 +337,8 @@ impl Bus {
             .checked_mul(channels.max(32))
             .ok_or("Channel overflow")?;
         Ok(Self {
+            clock_reset: false,
+            failed_frames: [0; 2],
             monitor: Monitor {
                 devices: layout.settings().0 as usize,
                 ..Default::default()
@@ -348,6 +353,7 @@ impl Bus {
             rate,
             speakers: samples(frames * 32)?,
             capture: samples(frames * 32)?,
+            capture_peaks: [0.; 32],
             scratch: samples(scratch)?,
             routing: Routing::prepare(profile, rate)?,
         })
@@ -402,7 +408,14 @@ impl Bus {
             send,
         )?;
         if outcome == Outcome::Complete {
+            self.failed_frames[usize::from(write)] = 0;
+            self.clock_reset |= self.packet.changed();
             self.negotiated = true;
+        } else if matches!(outcome, Outcome::Failed | Outcome::Short) {
+            let count = &mut self.failed_frames[usize::from(write)];
+            *count = count.saturating_add(self.frames as u64);
+        } else {
+            self.failed_frames[usize::from(write)] = 0;
         }
         for i in 0..self.packet.devices {
             if outcome == Outcome::Complete && (!write || self.native) {
@@ -486,6 +499,15 @@ impl Bus {
         }
         Ok(outcome)
     }
+    /// A stopped endpoint or a sample-rate mismatch is not a broken transport.
+    pub fn disconnected(&self) -> bool {
+        self.failed_frames
+            .iter()
+            .any(|&n| n >= 2 * u64::from(self.rate))
+    }
+    pub fn take_clock_reset(&mut self) -> bool {
+        std::mem::take(&mut self.clock_reset)
+    }
     pub fn monitor(&self) -> Monitor {
         self.monitor
     }
@@ -494,6 +516,10 @@ impl Bus {
         &self.speakers
     }
     /// Planar capture mix, valid after a completed write.
+    /// Pre-clamp peaks of channels actually delivered by the last successful write.
+    pub fn capture_peaks(&self) -> &[f32; 32] {
+        &self.capture_peaks
+    }
     pub fn capture_samples(&self) -> &[f64] {
         &self.capture
     }
@@ -517,6 +543,7 @@ impl Bus {
         let f = self.frames;
         let count = self.packet.devices;
         let per = 32 / count;
+        self.capture_peaks.fill(0.);
         if shared.is_some_and(|s| s.len() != 32 * f) {
             return Err("Invalid shared capture size");
         }
@@ -532,9 +559,16 @@ impl Bus {
         self.routing
             .from_driver
             .render(f, driver, &mut self.scratch[..32 * f])?;
-        for (i, (x, y)) in self.capture.iter_mut().zip(&self.scratch).enumerate() {
-            let mixed = *x + *y;
-            *x = shared.map_or(mixed, |s| mixed + s[i]).clamp(-1., 1.)
+        for (ch, lane) in self.capture.chunks_exact_mut(f).enumerate() {
+            let start = ch * f;
+            let mut peak = 0.0_f64;
+            for (i, (x, y)) in lane.iter_mut().zip(&self.scratch[start..]).enumerate() {
+                let mixed = *x + *y;
+                let sample = shared.map_or(mixed, |s| mixed + s[start + i]);
+                peak = peak.max(sample.abs());
+                *x = sample.clamp(-1., 1.);
+            }
+            self.capture_peaks[ch] = peak as f32;
         }
         self.packet.audio().fill(0);
         for i in 0..count {
@@ -561,6 +595,7 @@ impl Bus {
         }
         let outcome = self.request(true, timestamp, send)?;
         if outcome != Outcome::Complete {
+            self.capture_peaks.fill(0.);
             self.monitor.failed_writes += 1;
         } else if self.native {
             // SYS accepts a packet but substitutes silence if the 18-byte
@@ -575,6 +610,7 @@ impl Bus {
                 } else {
                     0
                 };
+                self.capture_peaks[i * per + delivered..(i + 1) * per].fill(0.);
                 self.capture[(i * per + delivered) * f..(i + 1) * per * f].fill(0.);
             }
         }

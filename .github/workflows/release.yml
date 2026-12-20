@@ -47,6 +47,12 @@ jobs:
             ./fetch-vad.ps1 -Destination $options.VadRoot
           }
           ./package-desktop.ps1 @options
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $notes = "releases/$env:GITHUB_REF_NAME.md"
+            if (Test-Path -LiteralPath $notes) {
+              Copy-Item -LiteralPath $notes -Destination target/package/notes.md
+            }
+          }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ASIO-Link-Pro-X-x64
@@ -55,6 +61,7 @@ jobs:
             target/package/ASIO-Link-Pro-X-x64-Setup.exe
             target/package/ASIO-Link-Pro-X-x64.zip
             target/package/SHA256SUMS.txt
+            target/package/notes.md
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -71,6 +78,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check SHA256SUMS.txt
+          notes=()
+          if [[ -s notes.md ]]; then notes=(--notes-file notes.md); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "ASIO Link Pro X $GITHUB_REF_NAME" \
+            --verify-tag --generate-notes "${notes[@]}" --title "ASIO Link Pro X $GITHUB_REF_NAME" \
             ASIO-Link-Pro-X-x64-Setup.exe ASIO-Link-Pro-X-x64.zip SHA256SUMS.txt

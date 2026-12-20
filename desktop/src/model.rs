@@ -50,6 +50,8 @@ pub struct App {
     pub loop_signal: u64,
     pub(crate) probe: Option<Probe>,
     pub live: Option<crate::live::Live>,
+    /// A failed stream stays marked until the next successful open. Value includes WDM.
+    pub failed_stream: Option<bool>,
     pub switching: bool,
     pub flow: bool,
     pub hover: Option<crate::view::Action>,
@@ -145,6 +147,7 @@ impl App {
             loop_signal: 0,
             probe: None,
             live: None,
+            failed_stream: None,
             switching: false,
             flow: true,
             hover: None,
@@ -181,6 +184,14 @@ impl App {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(asio_link_host::tr!("Без профиля", "No profile").into())
+    }
+    pub fn host_snapshot(&self) -> Result<Vec<u8>, String> {
+        // An on-disk profile must be compared to its last saved revision on restart.
+        if self.path.is_some() {
+            Ok(self.saved.clone())
+        } else {
+            self.encode(false)
+        }
     }
     pub fn dirty(&self) -> bool {
         (if self.rack == 4 {
@@ -643,21 +654,30 @@ impl App {
             self.show_document(b, if self.live.is_some() { 4 } else { rack })
         }
     }
+    pub fn reset_delay(&mut self, group: u32, pair: usize) {
+        let k = Knob {
+            group,
+            pair: Some(pair),
+            initial: self.delay(group, pair),
+            y: 0,
+        };
+        self.knob = Some(k);
+        self.write_knob(k, if group == 2 { 0. } else { 25. });
+        self.finish_turn(false);
+    }
     pub fn turn(&mut self, y: i32) {
         let Some(k) = self.knob else { return };
-        let dy = k.y - y;
-        let value = if k.pair.is_some() {
-            if dy / 3 == 0 {
-                k.initial
-            } else {
-                (k.initial + (dy / 3) as f64).max(0.)
-            }
-        } else if dy == 0 {
+        let steps = (y - k.y) / 3;
+        let value = if steps == 0 {
             k.initial
+        } else if k.pair.is_some() {
+            let limit = if k.group == 4 { 250. } else { 50. };
+            (k.initial + f64::from(steps)).clamp(-limit, limit)
         } else {
-            // A quarter dB per logical pixel, quantized to native OAS units.
-            let v = k.initial.max(0.5) * 10f64.powf(dy as f64 / 80.);
-            v.round().clamp(0., i32::MAX as f64)
+            // The original rack control traverses 0..256 in 100 linear steps.
+            (k.initial - f64::from(steps) * 256. / 100.)
+                .clamp(0., 256.)
+                .trunc()
         };
         if self.knob_value(k).to_bits() != value.to_bits() {
             self.write_knob(k, value);
@@ -696,8 +716,9 @@ impl App {
             return;
         }
         if k.group == 4 && k.pair.is_some() {
-            if let Some(l) = self.live.as_ref().filter(|l| l.jobs[1].is_some()) {
-                if let Err(e) = l.stream().reset_network_input(false, self.knob_value(k)) {
+            let delay = self.knob_value(k);
+            if let Some(l) = self.live.as_mut().filter(|l| l.jobs[1].is_some()) {
+                if let Err(e) = l.network_delay(delay) {
                     self.write_knob(k, k.initial);
                     self.note = e.to_string();
                     return;

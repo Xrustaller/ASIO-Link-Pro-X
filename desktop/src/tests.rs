@@ -66,6 +66,33 @@ pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
     let _ = DeleteDC(dc);
     ReleaseDC(Some(win), screen);
 }
+unsafe fn channel_indicators(win: HWND) {
+    let layout = Layout { w: 1180, h: 704 };
+    let screen = GetDC(Some(win));
+    let dc = CreateCompatibleDC(Some(screen));
+    let bitmap = CreateCompatibleBitmap(screen, layout.w, layout.h);
+    let old = SelectObject(dc, bitmap.into());
+    app(|a| {
+        a.live.as_mut().unwrap().simulate_indicators();
+        draw(dc, layout, a);
+        let contains = |pin, ink| {
+            let (x, y, r, b) = layout.cell(pin, a);
+            (y..b).any(|j| (x..r).any(|i| GetPixel(dc, i, j) == view::color(ink)))
+        };
+        assert!(contains(Pin(7, 0), 0xff394d));
+        assert!(!contains(Pin(7, 1), 0xff394d));
+        assert!(contains(Pin(2, a.wdm_width()), 0xff5264));
+        assert!(contains(Pin(2, a.wdm_width() + 1), 0xff5264));
+        assert!(!contains(Pin(2, 0), 0xff5264));
+    });
+    let _ = SelectObject(dc, old);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    ReleaseDC(Some(win), screen);
+    if let Some(path) = std::env::var_os("ASIO_INDICATORS") {
+        preview(win, path.into());
+    }
+}
 #[test]
 fn desktop_roundtrip() {
     unsafe {
@@ -88,7 +115,7 @@ fn desktop_roundtrip() {
         let n = GetWindowTextW(win, &mut title);
         assert_eq!(
             String::from_utf16_lossy(&title[..n as usize]),
-            "ASIO Link Pro X"
+            concat!("ASIO Link Pro X ", env!("CARGO_PKG_VERSION"))
         );
         theme::test_menu(win);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
@@ -179,7 +206,7 @@ fn desktop_roundtrip() {
         proc(win, WM_LBUTTONDOWN, WPARAM(1), knob(0));
         proc(win, WM_LBUTTONUP, WPARAM(0), knob(-30));
         app(|a| {
-            assert_eq!(a.delay(4, 0), 10.);
+            assert_eq!(a.delay(4, 0), -10.);
             a.undo();
             assert_eq!(a.delay(4, 0), 0.);
         });
@@ -201,9 +228,9 @@ fn desktop_roundtrip() {
         proc(win, WM_LBUTTONDOWN, WPARAM(1), gain(0));
         proc(win, WM_MOUSEMOVE, WPARAM(1), gain(24));
         app(|a| assert!(a.profile.group_level(3).unwrap() < 256));
-        proc(win, WM_LBUTTONUP, WPARAM(0), gain(-24));
+        proc(win, WM_LBUTTONUP, WPARAM(0), gain(30));
         app(|a| {
-            assert!(a.profile.group_level(3).unwrap() > 256);
+            assert_eq!(a.profile.group_level(3), Some(230));
             assert_eq!(a.delay(3, 0), 25.);
             assert_eq!(a.undo.len(), 1);
             a.undo();
@@ -219,11 +246,11 @@ fn desktop_roundtrip() {
         let k = |dy| at(knob.0 + 10, knob.1 + 9 + dy);
         proc(win, WM_LBUTTONDOWN, WPARAM(1), k(0));
         proc(win, WM_MOUSEMOVE, WPARAM(1), k(-30));
-        app(|a| assert!(a.delay(3, 0) > 25.));
+        app(|a| assert_eq!(a.delay(3, 0), 15.));
         proc(win, WM_MOUSEMOVE, WPARAM(1), k(18));
         proc(win, WM_LBUTTONUP, WPARAM(0), k(18));
         app(|a| {
-            assert!(a.delay(3, 0) < 25.);
+            assert_eq!(a.delay(3, 0), 31.);
             assert_eq!(a.delay(3, 1), 25.);
             assert_eq!(a.undo.len(), 1);
             a.undo();
@@ -231,9 +258,18 @@ fn desktop_roundtrip() {
         });
         proc(win, WM_LBUTTONDOWN, WPARAM(1), k(0));
         proc(win, WM_MOUSEMOVE, WPARAM(1), k(120));
-        app(|a| assert_eq!(a.delay(3, 0), 0.));
+        app(|a| assert_eq!(a.delay(3, 0), 50.));
         proc(win, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
         app(|a| assert_eq!(a.delay(3, 0), 25.));
+        proc(win, WM_LBUTTONDOWN, WPARAM(1), k(0));
+        proc(win, WM_LBUTTONUP, WPARAM(0), k(-300));
+        app(|a| assert_eq!(a.delay(3, 0), -50.));
+        proc(win, WM_RBUTTONDOWN, WPARAM(0), k(0));
+        app(|a| {
+            assert_eq!(a.delay(3, 0), 25.);
+            a.undo();
+            a.undo();
+        });
         let (wire, route, count) = app(|a| {
             let x = 16 + (l.w - 32) * 21 / 64;
             let y = l
@@ -528,6 +564,7 @@ fn desktop_roundtrip() {
             assert_eq!(activity.rows[7], 1 | (1 << 31));
             assert_ne!(activity.rows[3] & 1, 0);
         });
+        channel_indicators(win);
         live::tick(win, 71);
         app(|a| assert_eq!(a.live.as_ref().unwrap().activity.rows, [0; 8]));
         app(|a| {
@@ -808,7 +845,7 @@ fn desktop_roundtrip() {
                 assert!(m.aux_peaks[2].0[0] > threshold);
                 assert!(m.aux_peaks[3].0[0] > 0.);
                 if rate == 48000 {
-                    assert!(live.stream().reset_network_input(true, -1.).is_err());
+                    assert!(live.stream().reset_network_input(true, -251.).is_err());
                     live.stream().reset_network_input(true, 10.).unwrap();
                     live.pulse(32);
                     let mut after = None;
@@ -878,7 +915,7 @@ fn desktop_roundtrip() {
         app(|a| {
             let live = a.live.as_mut().unwrap();
             assert_eq!(live.stream().rate(), 44100.);
-            assert!(!live.recover);
+            assert!(live.recover);
             assert!(live.wdm);
             let mut first = [0i16; 256];
             first[0] = 32767;
@@ -889,10 +926,11 @@ fn desktop_roundtrip() {
         live::tick(win, 71);
         app(|a| {
             let live = a.live.as_mut().unwrap();
-            assert!(!live.recover);
+            assert!(live.recover);
             assert_eq!(live.stream().frames(), 512);
             assert_eq!(live.stream().rate(), 44100.);
             assert_eq!(live.pulse(32)[32], 1.);
+            live.recover = false;
             assert!(live.mock().request_reset());
         });
         live::tick(win, 71);
@@ -912,8 +950,114 @@ fn desktop_roundtrip() {
             assert!(a.live.is_none() && !a.switching && a.levels.is_some());
             assert!(a.note.contains("частота"));
         });
+        if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
+            hardware_reset(win, std::path::Path::new(&exe));
+            recovery_edges(win);
+        }
         DestroyWindow(win).unwrap();
     }
+}
+
+#[inline(never)]
+unsafe fn hardware_reset(win: HWND, exe: &std::path::Path) {
+    use std::time::{Duration, Instant};
+    let marker =
+        std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
+    let mut child = std::process::Command::new(exe)
+        .args(["-B", "tests/client_com.py", "hardware"])
+        .arg(&marker)
+        .current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app(|a| {
+        *a = App::new();
+        let _ = daw::load(a, child.id()).unwrap();
+        a.driver = Some(windows::core::GUID::new().unwrap());
+        a.profile = daw::direct(32).main;
+        a.profile
+            .set(asio_link_core::oas::Route {
+                group: 2,
+                bank: 0,
+                row: 2,
+                column: 2,
+                level: 256,
+            })
+            .unwrap();
+        a.profile
+            .set(asio_link_core::oas::Route {
+                group: 3,
+                bank: 1,
+                row: 2,
+                column: 7,
+                level: 256,
+            })
+            .unwrap();
+        let mut l = live::Live::simulated(
+            asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
+        );
+        daw::publish(a, &mut l, false).unwrap();
+        a.live = Some(l);
+    });
+    std::fs::remove_file(marker).unwrap();
+    for i in 0..5 {
+        while !app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        }) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("DAW exited before step {i}: {status:?}")
+            }
+            assert!(Instant::now() < deadline, "DAW timeout at step {i}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        app(|a| {
+            if i == 0 {
+                a.parameter(2, Some(16), 25.);
+            }
+            assert_eq!(a.delay(2, 1), 25.);
+            assert_eq!(a.profile.group_level(2), Some(256));
+            let l = a.live.as_mut().unwrap();
+            let input = if i % 2 == 0 { 2 } else { 34 };
+            let result = l.pulse(input);
+            assert_eq!(result[2], 1.);
+            assert_eq!(result[32 + 7], 0.5, "DAW output at {i}");
+            assert!((result[64 + 2] - 0.5).abs() < 0.0001, "MIX 02 at {i}");
+        });
+        live::tick(win, 71);
+        if i == 4 {
+            break;
+        }
+        app(|a| {
+            let p = a.live.as_mut().unwrap().mock();
+            match i {
+                0 => assert!(p.request_buffer_change()),
+                1 => p.request_rate(44100),
+                2 => assert!(p.request_reset()),
+                _ => {
+                    p.request_rate(48000);
+                    assert!(p.request_buffer_size(128));
+                    assert!(p.request_reset());
+                }
+            }
+        });
+        live::tick(win, 71);
+        app(|a| assert!(a.live.is_some() && live::daw_running(a), "{}", a.note));
+    }
+    assert!(child.wait().unwrap().success());
+    app(|a| {
+        a.live = None;
+        a.daw = None;
+    });
+    eprintln!("DAW hardware buffer, rate and reset recovery passed");
 }
 
 #[test]
@@ -997,4 +1141,111 @@ fn negotiation(exe: &std::path::Path) {
             assert!(child.wait().unwrap().success());
         }
     }
+}
+
+#[inline(never)]
+unsafe fn recovery_edges(win: HWND) {
+    use asio_link_host::{invite::Invite, multi::Remote};
+    let client = || {
+        let i = Invite::daw().unwrap();
+        Remote::open(
+            i.key,
+            i.channels as usize,
+            i.frames as usize,
+            i.rate,
+            &i.profile.main,
+        )
+        .unwrap()
+    };
+    app(|a| {
+        *a = App::new();
+        let _ = daw::load(a, std::process::id()).unwrap();
+        a.driver = Some(windows::core::GUID::new().unwrap());
+        a.profile = daw::direct(32).main;
+        let mut l = live::Live::simulated(daw::direct(32).main);
+        daw::publish(a, &mut l, false).unwrap();
+        let key = l.stream().add_peer(50).unwrap();
+        l.stream().peer_input(key, Some(true)).unwrap();
+        l.clients.push(
+            Invite {
+                key,
+                rate: 48000.,
+                frames: 256,
+                channels: 32,
+                profile: daw::direct(32),
+            }
+            .publish(&std::env::current_exe().unwrap())
+            .unwrap(),
+        );
+        a.live = Some(l);
+    });
+    let old = client();
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.stream()
+            .request_daw_reset(l.primary.as_ref().unwrap().key)
+            .unwrap();
+        assert_eq!(old.take_notices(), 8); // No audio callback was needed.
+        assert!(l.mock().request_buffer_change());
+    });
+    live::tick(win, 71);
+    assert_eq!(old.take_events(), (8, 0, 512));
+    assert_eq!(Invite::current().unwrap().frames, 512);
+    let next = client();
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.clients.len(), 1);
+        assert!(l.stream().peer_input(l.clients[0].key, None).unwrap());
+        assert!(l.mock().request_reset()); // second reset before the first block
+    });
+    live::tick(win, 71);
+    assert_eq!(next.take_notices(), 8);
+    app(|a| {
+        assert!(a.live.as_ref().unwrap().waiting().is_some());
+        a.live = None;
+        a.daw = None;
+    });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    drop(listener);
+    app(|a| {
+        let mut l = live::Live::simulated(daw::direct(32).main);
+        let mut aux = empty_profile();
+        for (group, column) in [(5, 0), (4, 9)] {
+            aux.set(asio_link_core::oas::Route {
+                group,
+                bank: 0,
+                row: 0,
+                column,
+                level: 256,
+            })
+            .unwrap();
+        }
+        l.stream().secondary(Some(&aux)).unwrap();
+        l.secondary_profile = Some(aux);
+        l.start_network(true, live::Network::Input(addr, 0., false))
+            .unwrap();
+        l.start_network(true, live::Network::Output(addr, 48000, 24))
+            .unwrap();
+        assert!(l.mock().request_buffer_change());
+        a.live = Some(l);
+    });
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.stream().frames(), 512);
+        assert!(l.jobs[3].is_some() && l.jobs[4].is_some(), "{}", a.note);
+        l.pulse(0);
+        let received = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            l.mock().silence().unwrap()[9] > 0.99
+        });
+        assert!(received, "NETWORK 2 after buffer change: {}", a.note);
+        devices::finish(l, 3).unwrap();
+        devices::finish(l, 4).unwrap();
+        a.live = None;
+    });
+    eprintln!("Control-only reset, repeated reset, client invitations and network recovery passed");
 }

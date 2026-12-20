@@ -55,6 +55,7 @@ pub(super) struct Client {
     endpoint: Option<Endpoint>,
     peers: Vec<multi::Peer>,
     sample_position: u64,
+    last_stamp: Option<u64>,
     pub(crate) ports: Option<media::Ports>,
     pub(crate) timing: Timing,
     activity: Option<Box<[Meter; 8]>>,
@@ -89,6 +90,13 @@ impl Client {
         } else {
             0
         };
+        if self
+            .last_stamp
+            .replace(stamp)
+            .is_some_and(|prev| prev.saturating_sub(stamp) > 1_000_000_000)
+        {
+            let _ = RESET.compare_exchange(0, CLOCK_RESET, Ordering::AcqRel, Ordering::Acquire);
+        }
         let position = if !self.peers.is_empty() && !t.is_null() {
             let words = t.cast::<u32>();
             (u64::from(words.add(8).read_unaligned()) << 32)
@@ -154,12 +162,14 @@ impl Client {
             // Route selected clients into this block before publishing HOST IN MIX.
             // All participants share the original block deadline.
             for peer in self.peers.iter_mut().filter(|p| p.to_input) {
-                peer.collect(
+                if peer.collect(
                     start,
                     &mut self.mix,
                     capture.as_deref_mut(),
                     looper.as_deref_mut(),
-                );
+                ) {
+                    self.timing.missed = self.timing.missed.saturating_add(1);
+                }
             }
             for peer in self.peers.iter_mut().filter(|p| p.primary) {
                 peer.publish(&self.mix, None, half, direct, stamp, position, None);
@@ -213,7 +223,9 @@ impl Client {
                 .filter(|_| ready)
                 .map(|e| e.capture.as_mut_slice());
             for peer in self.peers.iter_mut().filter(|p| !p.to_input) {
-                peer.collect(start, output, capture.as_deref_mut(), looper.as_deref_mut())
+                if peer.collect(start, output, capture.as_deref_mut(), looper.as_deref_mut()) {
+                    self.timing.missed = self.timing.missed.saturating_add(1);
+                }
             }
             self.timing.clients = start.elapsed().as_micros() as u64;
             self.timing.max_clients = self.timing.max_clients.max(self.timing.clients);
@@ -241,7 +253,9 @@ impl Client {
                 if let Some(rows) = &mut self.activity {
                     rows[2].record(e.bus.speaker_samples(), f);
                     if matches!(written, Ok(Outcome::Complete)) {
-                        rows[3].record(e.bus.capture_samples(), f);
+                        for (dst, peak) in rows[3].0.iter_mut().zip(e.bus.capture_peaks()) {
+                            *dst = dst.max(*peak);
+                        }
                     }
                 }
             }
@@ -526,6 +540,7 @@ impl Bridge {
             endpoint: None,
             peers: Vec::new(),
             sample_position: 0,
+            last_stamp: None,
             ports: None,
             timing: Timing::default(),
             activity: None,
@@ -638,6 +653,8 @@ pub struct Timing {
     pub clients: u64,
     pub max_processing: u64,
     pub max_clients: u64,
+    pub missed: u64,
+    pub overloads: u64,
 }
 /// Activity since the last successful poll, including single-sample transients.
 #[derive(Default, Debug)]
@@ -650,9 +667,13 @@ pub struct Activity {
     pub blocks: u64,
     pub reset: bool,
     pub reset_reason: Option<ResetReason>,
+    pub daw_progress: Option<(u64, u64)>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResetReason {
+    Stalled,
+    Wdm,
+    Clock,
     Driver,
     Rate,
     Buffer,
@@ -738,6 +759,36 @@ unsafe extern "system" fn standalone_message(
             1
         }
         _ => 0,
+    }
+}
+/// Keep the old control channel alive until the replacement invitation is visible.
+/// The DAW can then re-create its driver immediately from the reset callback.
+pub struct DawReset(Vec<multi::Peer>, Option<(u32, u32)>);
+impl DawReset {
+    pub fn replacement(&mut self, hz: u32, frames: u32) {
+        self.1 = Some((hz, frames));
+        for p in &self.0 {
+            p.replaced(hz, frames)
+        }
+    }
+    pub fn retry(&self) {
+        for p in &self.0 {
+            if p.primary && p.state() == 1 {
+                p.notify(1 << 3);
+            }
+        }
+    }
+    pub fn to_input(&self, key: multi::Key) -> bool {
+        self.0.iter().any(|p| p.key == key && p.to_input)
+    }
+}
+impl Drop for DawReset {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            if self.1.is_none() {
+                p.notify(1 << 3)
+            }
+        }
     }
 }
 impl Standalone {
@@ -898,7 +949,7 @@ impl Standalone {
             if !p.primary || p.state() != 1 {
                 return Err(Error::Init);
             }
-            p.reset = true;
+            p.notify(1 << 3);
             Ok(())
         })
     }
@@ -999,6 +1050,16 @@ impl Standalone {
         self.bridge.update_profile(p)
     }
     pub fn poll(&self) -> Result<Activity> {
+        self.poll_inner(false, None).map(|(activity, _)| activity)
+    }
+    pub fn poll_for_restart(&self, stalled: Option<u64>) -> Result<(Activity, Option<DawReset>)> {
+        self.poll_inner(true, stalled)
+    }
+    fn poll_inner(
+        &self,
+        defer: bool,
+        stalled: Option<u64>,
+    ) -> Result<(Activity, Option<DawReset>)> {
         // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
         let notices = NOTICES.swap(0, Ordering::AcqRel);
         if notices & (1 << 6) != 0 {
@@ -1019,8 +1080,45 @@ impl Standalone {
             .and_then(|c| c.endpoint.as_ref())
             .map(|e| e.bus.monitor());
         let timing = g.client.as_ref().ok_or(Error::Init)?.timing;
-        let reset = RESET.load(Ordering::Acquire);
-        let bits = notices | if reset != 0 { 1 << 3 } else { 0 };
+        let client = g.client.as_mut().ok_or(Error::Init)?;
+        let daw_progress = client
+            .peers
+            .iter()
+            .find(|p| p.primary)
+            .map(|p| (p.state(), p.completed()));
+        let mut reset = RESET.load(Ordering::Acquire);
+        if client
+            .endpoint
+            .as_mut()
+            .is_some_and(|e| e.bus.take_clock_reset())
+            && reset == 0
+        {
+            reset = CLOCK_RESET;
+        }
+        // Recheck the counter under GRAPH. A block may have arrived after the UI timeout.
+        let fault = if stalled == Some(g.processed) && !matches!(daw_progress, Some((0 | 2 | 3, _)))
+        {
+            Some(ResetReason::Stalled)
+        } else if client
+            .endpoint
+            .as_ref()
+            .is_some_and(|e| e.bus.disconnected())
+        {
+            Some(ResetReason::Wdm)
+        } else {
+            None
+        };
+        let deferred = if defer && (reset != 0 || fault.is_some()) && !client.peers.is_empty() {
+            Some(DawReset(std::mem::take(&mut client.peers), None))
+        } else {
+            None
+        };
+        let bits = notices
+            | if reset != 0 || fault.is_some() {
+                1 << 3
+            } else {
+                0
+            };
         if bits != 0 {
             for peer in &g.client.as_ref().ok_or(Error::Init)?.peers {
                 if notices & (1 << 6) != 0 {
@@ -1043,27 +1141,32 @@ impl Standalone {
             .and_then(|c| c.activity.as_mut())
             .ok_or(Error::Init)?;
         let reset_reason = match reset {
-            0 => None,
+            0 => fault,
+            CLOCK_RESET => Some(ResetReason::Clock),
             RATE_CHANGED => Some(ResetReason::Rate),
             4 => Some(ResetReason::Buffer),
             _ => Some(ResetReason::Driver),
         };
-        Ok(Activity {
-            timing,
-            wdm,
-            rows: rows.each_ref().map(|meter| {
-                meter
-                    .0
-                    .iter()
-                    .enumerate()
-                    .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
-            }),
-            peaks: std::mem::take(rows.as_mut()),
-            aux_peaks,
-            blocks: g.processed,
-            reset: reset_reason.is_some(),
-            reset_reason,
-        })
+        Ok((
+            Activity {
+                timing,
+                wdm,
+                rows: rows.each_ref().map(|meter| {
+                    meter
+                        .0
+                        .iter()
+                        .enumerate()
+                        .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
+                }),
+                peaks: std::mem::take(rows.as_mut()),
+                aux_peaks,
+                blocks: g.processed,
+                reset: reset_reason.is_some(),
+                reset_reason,
+                daw_progress,
+            },
+            deferred,
+        ))
     }
 }
 

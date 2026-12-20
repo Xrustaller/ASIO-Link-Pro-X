@@ -74,7 +74,8 @@ struct Lane {
 }
 mod bridge;
 pub use bridge::{
-    Activity, Bridge, ClientCallbacks, Meter, ResetReason, Standalone, ToolConfig, Transfer,
+    Activity, Bridge, ClientCallbacks, DawReset, Meter, ResetReason, Standalone, ToolConfig,
+    Transfer,
 };
 struct Graph {
     ready: Ptr,
@@ -113,15 +114,17 @@ impl Graph {
         if let Some(client) = &mut self.client {
             client.process(half, time, direct, &self.src, &mut self.dst);
         }
+        let mut overload = false;
         for l in self.lanes.iter().filter(|l| !l.input) {
             let n = l.index * self.frames;
             let raw = std::slice::from_raw_parts_mut(l.halves[half], self.frames * l.codec.stride);
-            if l.codec
-                .encode(&self.dst[n..n + self.frames], raw, 256, None)
-                .is_err()
-            {
-                return;
+            match l.codec.encode_device(&self.dst[n..n + self.frames], raw) {
+                Ok(peak) => overload |= peak,
+                Err(_) => return,
             }
+        }
+        if let Some(c) = self.client.as_mut().filter(|_| overload) {
+            c.timing.overloads = c.timing.overloads.saturating_add(1);
         }
         // IASIO::outputReady, once per encoded block until the driver declines.
         if !self.ready.is_null() && call!(self.ready, 23, i32) != 0 {
@@ -145,6 +148,7 @@ fn client_callbacks() -> Option<ClientCallbacks> {
 static RESET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static NOTICES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const RATE_CHANGED: i32 = -1;
+const CLOCK_RESET: i32 = -2;
 unsafe extern "system" fn switch(index: i32, direct: i32) {
     dispatch(index, direct, null_mut())
 }

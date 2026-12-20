@@ -2,11 +2,18 @@ use super::*;
 struct Input {
     value: f64,
     timing: bool,
+    master: bool,
     all: bool,
 }
 fn number(s: &str, timing: bool) -> Option<f64> {
     let x = s.trim().replace(',', ".").parse::<f64>().ok()?;
-    (x.is_finite() && x >= 0. && (timing || (x.fract() == 0. && x <= i32::MAX as f64))).then_some(x)
+    (x.is_finite()
+        && if timing {
+            (-50. ..=50.).contains(&x)
+        } else {
+            x >= 0. && x.fract() == 0. && x <= i32::MAX as f64
+        })
+    .then_some(x)
 }
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     if let Some(result) = theme::handle(hwnd, msg, wp, lp) {
@@ -28,14 +35,18 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let mut s = [0u16; 128];
             let n = GetDlgItemTextW(hwnd, 101, &mut s) as usize;
             let timing = (*p).timing;
-            let Some(v) = number(&String::from_utf16_lossy(&s[..n]), timing) else {
+            let Some(v) = number(&String::from_utf16_lossy(&s[..n]), timing)
+                .filter(|v| !(*p).master || *v <= 256.)
+            else {
                 alert(
                     hwnd,
                     if timing {
                         asio_link_host::tr!(
-                            "Введите неотрицательное число миллисекунд.",
-                            "Enter a nonnegative latency in milliseconds."
+                            "Задержка от −50 до 50 мс.",
+                            "Enter a latency from −50 to 50 ms."
                         )
+                    } else if (*p).master {
+                        asio_link_host::tr!("Уровень от 0 до 256.", "Enter a level from 0 to 256.")
                     } else {
                         asio_link_host::tr!(
                             "Введите целое число от 0 до 2147483647.",
@@ -188,13 +199,11 @@ pub unsafe fn ask(win: HWND, act: Action) {
     let Some(value) = initial else { return };
     let mut input = Input {
         timing: matches!(act, Action::Delay(..)),
+        master: matches!(act, Action::Master(_)),
         all: false,
         value,
     };
-    let data = template(
-        input.timing,
-        if value.is_finite() { value.max(0.) } else { 0. },
-    );
+    let data = template(input.timing, if value.is_finite() { value } else { 0. });
     let result = DialogBoxIndirectParamW(
         None,
         data.as_ptr().cast(),
@@ -223,6 +232,8 @@ pub unsafe fn ask(win: HWND, act: Action) {
 }
 #[test]
 fn values() {
+    assert_eq!(number("-50", true), Some(-50.));
+    assert_eq!(number("50.1", true), None);
     assert_eq!(number("12,5", true), Some(12.5));
     assert_eq!(number("12.5", false), None);
     assert_eq!(number("NaN", true), None);
@@ -236,6 +247,7 @@ fn native_controls() {
         let data = template(timing, 12.5);
         let mut input = Input {
             timing,
+            master: false,
             value: 12.5,
             all: false,
         };

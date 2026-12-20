@@ -246,3 +246,44 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
     assert_eq!(bus.monitor().failed_writes, 1);
     assert_eq!(bus.capture_samples()[8], 0.5);
 }
+
+#[test]
+fn clock_reset_is_latched_and_transient_errors_are_not_disconnects() {
+    let mut bus = mic_bus(true);
+    let mut input = vec![0.; 32 * 4];
+    let mut output = input.clone();
+    bus.read(&mut input, &mut output, 0, |b| {
+        b[0x50c] = 1;
+        Some(RESPONSE)
+    })
+    .unwrap();
+    bus.read(&mut input, &mut output, 1, |_| Some(RESPONSE))
+        .unwrap();
+    assert!(bus.take_clock_reset());
+    assert!(!bus.take_clock_reset());
+    bus.read(&mut input, &mut output, 2, |_| None).unwrap();
+    assert!(!bus.disconnected());
+    for i in 3..24_002 {
+        bus.read(&mut input, &mut output, i, |_| None).unwrap();
+    }
+    assert!(bus.disconnected());
+    bus.read(&mut input, &mut output, 24_002, |_| Some(RESPONSE))
+        .unwrap();
+    assert!(!bus.disconnected());
+}
+
+#[test]
+fn mix_reports_overload_before_clamping_only_on_delivered_channels() {
+    let mut bus = mic_bus(false);
+    bus.read(&mut [0.; 128], &mut [0.; 128], 0, |b| mix_reply(b, 48000))
+        .unwrap();
+    let mut driver = [0.; 128];
+    driver[16] = -1.5;
+    driver[20] = 1.;
+    bus.write(&[0.; 128], &driver, 0, |b| mix_reply(b, 48000))
+        .unwrap();
+    assert_eq!(bus.capture_samples()[8], -1.);
+    assert_eq!(&bus.capture_peaks()[2..4], &[1.5, 1.]);
+    bus.write(&[0.; 128], &driver, 0, |_| None).unwrap();
+    assert_eq!(bus.capture_peaks(), &[0.; 32]);
+}

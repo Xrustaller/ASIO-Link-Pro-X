@@ -1,7 +1,7 @@
 use super::*;
 use asio_link_core::oas::Document;
 use asio_link_host::{invite::Invite, media::net};
-use live::Live;
+use live::{Live, Network};
 pub fn finish(l: &mut Live, i: usize) -> Result<(), String> {
     let Some(mut job) = l.jobs[i].take() else {
         return Ok(());
@@ -374,7 +374,7 @@ unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
                 .replace(',', ".")
                 .parse::<f64>()
                 .ok()
-                .filter(|v| v.is_finite() && *v >= 0.)
+                .filter(|v| (-250. ..=250.).contains(v))
                 .ok_or(asio_link_host::tr!("Неверная задержка", "Invalid latency"))?;
         } else {
             let default = if rate == 0 {
@@ -433,13 +433,12 @@ unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
         return Ok(());
     }
     control(|l| {
-        let j = if input {
-            l.stream().listen(false, endpoint, delay, sync)
+        let config = if input {
+            Network::Input(endpoint, delay, sync)
         } else {
-            l.stream().transmit(false, endpoint, rate, bits)
+            Network::Output(endpoint, rate, bits)
         };
-        l.jobs[i] = Some(j.map_err(|e| e.to_string())?);
-        Ok(())
+        l.start_network(false, config).map_err(|e| e.to_string())
     })
 }
 fn module_status(a: &App) -> String {
@@ -479,11 +478,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
     let result = match act {
         Action::ResetNetwork => {
             let ms = app(|a| a.delay(4, 0));
-            control(|l| {
-                l.stream()
-                    .reset_network_input(false, ms)
-                    .map_err(|e| e.to_string())
-            })
+            control(|l| l.network_delay(ms).map_err(|e| e.to_string()))
         }
         Action::ResetAsio => control(|l| {
             let key = l
@@ -541,8 +536,8 @@ pub unsafe fn handle(win: HWND, act: Action) {
                             )
                         } else {
                             asio_link_host::tr!(
-                                "Восстановить ASIO при следующем сбросе…",
-                                "Recover ASIO on next reset…"
+                                "Восстановить ASIO при сбросе…",
+                                "Recover ASIO on reset…"
                             )
                         }
                         .into(),
@@ -611,8 +606,8 @@ pub unsafe fn handle(win: HWND, act: Action) {
                         || confirm(
                             win,
                             asio_link_host::tr!(
-                                "Перезапустить ASIO при следующем сбросе?",
-                                "Restart ASIO on the next reset?"
+                                "Перезапустить ASIO при сбросе?",
+                                "Restart ASIO on reset?"
                             ),
                         )
                     {
@@ -724,6 +719,7 @@ unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
         return control(|l| {
             l.stream().looper(None).map_err(|e| format!("{e:?}"))?;
             l.looping = false;
+            l.loop_profile = None;
             Ok(())
         });
     }
@@ -807,6 +803,7 @@ unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
         return control(|l| {
             l.stream().looper(Some(&p)).map_err(|e| format!("{e:?}"))?;
             l.looping = true;
+            l.loop_profile = Some(p);
             Ok(())
         });
     }
@@ -878,10 +875,10 @@ unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
             .map_err(|e| format!("{e:?}"))?;
         let result = (|| -> std::io::Result<()> {
             if let Some((ep, ms, sync)) = rx {
-                l.jobs[3] = Some(l.stream().listen(true, ep, ms, sync)?)
+                l.start_network(true, Network::Input(ep, ms, sync))?
             }
             if let Some((ep, hz, bits)) = tx {
-                l.jobs[4] = Some(l.stream().transmit(true, ep, hz, bits)?)
+                l.start_network(true, Network::Output(ep, hz, bits))?
             }
             Ok(())
         })();
@@ -889,6 +886,8 @@ unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
             let _ = l.stream().secondary(None);
             l.jobs[3] = None;
             l.jobs[4] = None;
+        } else {
+            l.secondary_profile = Some(p);
         }
         result.map_err(|e| e.to_string())
     })

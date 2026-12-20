@@ -48,6 +48,13 @@ pub struct Ticket {
     pub key: Key,
     pub name: String,
     _file: File,
+    client: Option<(PathBuf, Vec<u8>)>,
+}
+impl Ticket {
+    // Drop the delete-on-close file before publishing its replacement.
+    pub fn into_client(self) -> Option<(PathBuf, Vec<u8>)> {
+        self.client
+    }
 }
 impl Invite {
     pub fn publish(&self, exe: &Path) -> io::Result<Ticket> {
@@ -79,6 +86,11 @@ impl Invite {
         f.flush()?;
         Ok(Ticket {
             key: self.key,
+            client: pid.is_none().then(|| {
+                let mut data = self.profile.main.bytes().to_vec();
+                data.extend_from_slice(&self.profile.extra);
+                (exe.to_owned(), data)
+            }),
             name: exe
                 .file_name()
                 .unwrap_or_default()
