@@ -35,8 +35,13 @@ pub struct Document {
     pub extra: Vec<u8>,
 }
 impl Document {
+    /// Check the exact file length before reading any untrusted OAS bytes.
+    pub fn supports_length(len: usize) -> bool {
+        len.is_multiple_of(SIZE) && matches!(len / SIZE, 5 | 7 | 9)
+    }
+
     pub fn parse(mut bytes: Vec<u8>) -> Result<Self, &'static str> {
-        if !bytes.len().is_multiple_of(SIZE) || !matches!(bytes.len() / SIZE, 5 | 7 | 9) {
+        if !Self::supports_length(bytes.len()) {
             return Err("Invalid OAS length");
         }
         let extra = bytes.split_off(PROFILE_SIZE);

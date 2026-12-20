@@ -576,7 +576,7 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
         return POINTER;
     }
     *out = null_mut();
-    if key.is_null() || data.is_null() || !matches!(len, 165320 | 231448 | 297576) {
+    if key.is_null() || data.is_null() || !Document::supports_length(len) {
         return INVALID;
     }
     let Ok(profile) = Document::parse(std::slice::from_raw_parts(data, len).to_vec()) else {

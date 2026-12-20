@@ -227,10 +227,10 @@ impl App {
         self.live.as_mut().unwrap().switch_profile(profile)
     }
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
-        if !matches!(
-            path.metadata().map_err(|e| e.to_string())?.len(),
-            165320 | 165368 | 231448 | 297576
-        ) {
+        let len = path.metadata().map_err(|e| e.to_string())?.len();
+        if len != Preset::SIZE as u64
+            && !asio_link_core::oas::Document::supports_length(len as usize)
+        {
             return Err(asio_link_host::tr!(
                 "Нужен профиль OAS или сессия ALP.",
                 "Select an OAS profile or ALP session."
@@ -238,7 +238,7 @@ impl App {
             .into());
         }
         let b = std::fs::read(path).map_err(|e| e.to_string())?;
-        let alp = b.len() == 165368;
+        let alp = b.len() == Preset::SIZE;
         let p = if alp {
             let s = Preset::parse(&b).map_err(|_| {
                 asio_link_host::tr!(

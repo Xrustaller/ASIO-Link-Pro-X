@@ -1,7 +1,6 @@
 //! Explicit Rust multiclient API. The client's audio worker calls Process once
 //! per switch. A timeout is not a switch and must not advance the ASIO half.
 use super::*;
-use asio_link_core::oas::Profile;
 use asio_link_host::multi::{Key, Remote};
 
 /// # Safety
@@ -46,10 +45,10 @@ pub unsafe extern "system" fn AsioLinkOpenPeer(
         return POINTER;
     }
     *out = null_mut();
-    if key.is_null() || data.is_null() || len != 165320 {
+    if key.is_null() {
         return INVALID;
     }
-    let Ok(profile) = Profile::parse(std::slice::from_raw_parts(data, len).to_vec()) else {
+    let Some(profile) = session::read_profile(data, len) else {
         return INVALID;
     };
     mapped(

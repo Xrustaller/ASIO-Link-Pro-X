@@ -99,8 +99,10 @@ pub struct Preset {
     pub profile: Profile,
 }
 impl Preset {
+    pub const SIZE: usize = 48 + asio_link_core::oas::PROFILE_SIZE;
+
     pub fn parse(bytes: &[u8]) -> Result<Self, i32> {
-        if bytes.len() != 48 + asio_link_core::oas::PROFILE_SIZE || &bytes[..8] != b"ALPX64\x01\0" {
+        if bytes.len() != Self::SIZE || &bytes[..8] != b"ALPX64\x01\0" {
             return Err(INVALID);
         }
         let id = GUID::try_from(std::str::from_utf8(&bytes[8..44]).map_err(|_| INVALID)?)
