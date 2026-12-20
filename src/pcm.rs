@@ -75,6 +75,26 @@ impl Channel {
         meter: Option<&mut i64>,
     ) -> Result<(), &'static str> {
         self.check(bytes.len(), dst.len())?;
+        // Contiguous ASIO lanes, unity gain. Keep strided WDM, mixing and
+        // metered decoding on the general path.
+        if self.stride == 4 && level == 256 && !add && meter.is_none() {
+            let (words, _) = bytes.as_chunks::<4>();
+            match self.format {
+                Format::F32 => {
+                    for (x, &word) in dst.iter_mut().zip(words) {
+                        *x = f32::from_le_bytes(word) as f64;
+                    }
+                    return Ok(());
+                }
+                Format::I32 => {
+                    for (x, &word) in dst.iter_mut().zip(words) {
+                        *x = i32::from_le_bytes(word) as f64 / 2147483647.;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let mut peak = Peak::new(meter);
         for (chunk, out) in bytes.chunks(self.stride).zip(dst) {
             let value = self.format.sample(chunk) * (level as f64 / 256.);
@@ -89,6 +109,18 @@ impl Channel {
         self.check(bytes.len(), src.len())?;
         let integer = matches!(self.format, Format::I16 | Format::I24 | Format::I32);
         let mut overload = false;
+        if self.stride == 4 && self.format == Format::F32 {
+            let (words, _) = bytes.as_chunks_mut::<4>();
+            for (&x, word) in src.iter().zip(words) {
+                overload |= x.abs() > 1. || x.is_nan();
+                *word = if x.is_nan() {
+                    [0; 4]
+                } else {
+                    (x as f32).to_le_bytes()
+                };
+            }
+            return Ok(overload);
+        }
         for (&x, chunk) in src.iter().zip(bytes.chunks_mut(self.stride)) {
             overload |= x.abs() > 1. || x.is_nan();
             let sample = if x.is_nan() {
@@ -143,6 +175,51 @@ impl Drop for Peak<'_> {
             } else {
                 v as i64
             };
+        }
+    }
+}
+
+#[test]
+fn contiguous_pcm_matches_strided_reference() {
+    for format in [Format::F32, Format::I32] {
+        let packed = Channel { format, stride: 4 };
+        let spaced = Channel { format, stride: 8 };
+        for n in [0, 1, 7, 64, 255, 256, 511] {
+            let values = [
+                -0.,
+                0.,
+                -1.,
+                1.,
+                1.25,
+                -2.,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1e-40,
+                0.123456789,
+            ];
+            let src: Vec<_> = values.into_iter().cycle().take(n).collect();
+            let mut a = vec![0x5a; 4 * n + 3];
+            let mut b = vec![0x5a; 8 * n + 3];
+            assert_eq!(
+                packed.encode_device(&src, &mut a),
+                spaced.encode_device(&src, &mut b)
+            );
+            assert_eq!(&a[4 * n..], &[0x5a; 3]);
+            for i in 0..n {
+                assert_eq!(a[4 * i..4 * i + 4], b[8 * i..8 * i + 4]);
+                let bits = (i as u32).wrapping_mul(2654435761).to_le_bytes();
+                a[4 * i..4 * i + 4].copy_from_slice(&bits);
+                b[8 * i..8 * i + 4].copy_from_slice(&bits);
+            }
+            let mut left = vec![0.; n];
+            let mut right = vec![0.; n];
+            packed.decode(&a, &mut left, 256, false, None).unwrap();
+            spaced.decode(&b, &mut right, 256, false, None).unwrap();
+            assert!(left
+                .iter()
+                .zip(right)
+                .all(|(x, y)| x.to_bits() == y.to_bits()));
         }
     }
 }

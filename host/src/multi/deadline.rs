@@ -23,31 +23,41 @@ pub(super) enum ReturnWait {
     },
 }
 impl ReturnWait {
-    pub(super) fn wait(&self, pipe: &Pipe, seq: u64, started: Instant) -> bool {
+    pub(super) fn wait(&self, pipe: &Pipe, seq: u64, started: Instant, missed: bool) -> bool {
         match self {
             Self::Fixed(timeout) => wait(&pipe.done, started + *timeout),
             Self::Realtime { budget, timer } => {
-                wait_return(pipe, seq, timer.as_ref(), started + *budget)
+                wait_return(pipe, seq, timer.as_ref(), started + *budget, missed)
             }
         }
     }
 }
 
 // Reserve up to 300 us for Windows to dispatch the timer on short blocks.
-// Below 500 us advancing it would leave very little time for an event wait.
+// For very short waits, advance only after a missed return. Preserve at
+// least 30 us of event wait when available and never move the deadline.
 // Longer waits already have enough margin and need no active polling.
-pub(super) fn timer_delay(remaining: Duration) -> Duration {
-    if remaining > Duration::from_micros(500) && remaining < Duration::from_millis(3) {
-        remaining - Duration::from_micros(300)
-    } else {
-        remaining
+pub(super) fn timer_delay(remaining: Duration, missed: bool) -> Duration {
+    if remaining >= Duration::from_millis(3) || (!missed && remaining <= Duration::from_micros(500))
+    {
+        return remaining;
     }
+    let advance = remaining
+        .saturating_sub(Duration::from_micros(30))
+        .min(Duration::from_micros(300));
+    remaining - advance
 }
 
-fn wait_return(pipe: &Pipe, seq: u64, timer: Option<&OwnedHandle>, until: Instant) -> bool {
+fn wait_return(
+    pipe: &Pipe,
+    seq: u64,
+    timer: Option<&OwnedHandle>,
+    until: Instant,
+    missed: bool,
+) -> bool {
     let remaining = until.saturating_duration_since(Instant::now());
     let done = &pipe.done;
-    let delay = timer_delay(remaining);
+    let delay = timer_delay(remaining, missed);
     let ticks = (delay.as_nanos() / 100) as i64;
     if ticks == 0 {
         return false;

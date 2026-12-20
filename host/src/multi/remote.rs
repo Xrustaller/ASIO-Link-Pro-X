@@ -36,6 +36,7 @@ impl Remote {
             claimed: false,
             pipe,
             passthrough,
+            silent_capture_sent: false,
             inputs,
             speakers,
             capture,
@@ -262,7 +263,6 @@ impl Remote {
             return Err(Error::Init);
         }
         if self.passthrough {
-            // The zero-initialized WDM return still goes to the host on every block.
             for sample in &mut self.output {
                 *sample += 0.;
             }
@@ -285,7 +285,12 @@ impl Remote {
             p.send(p.loop_out(), &l.last);
         }
         p.send(p.output(), &self.output);
-        p.send(p.output() + p.n(), &self.wdm);
+        // This bank belongs to the current client. Replace any previous
+        // client's return once, then leave silence in place for direct routes.
+        if !self.silent_capture_sent || !self.passthrough {
+            p.send(p.output() + p.n(), &self.wdm);
+            self.silent_capture_sent = self.passthrough;
+        }
         p.put(CLIENT_FLAGS, self.capability_flags());
         p.put(FINISHED, seq);
         signal(&p.done);

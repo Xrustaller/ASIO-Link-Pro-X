@@ -157,6 +157,12 @@ impl Client {
                 *dst += sample;
             }
         }
+        // Input rows are final after the to_input peers. Measure them while
+        // the primary DAW works, before waiting for its output.
+        if let Some(rows) = &mut self.activity {
+            rows[1].record(source, f);
+            rows[6].record(&self.mix, f);
+        }
         if let Some(start) = clients_start {
             let mut capture = self
                 .endpoint
@@ -180,8 +186,6 @@ impl Client {
             ports.send(&self.mix, output, self.activity.as_mut().map(|a| &mut a[5]));
         }
         if let Some(rows) = &mut self.activity {
-            rows[1].record(source, f);
-            rows[6].record(&self.mix, f);
             rows[7].record(output, f);
         }
         if ready {

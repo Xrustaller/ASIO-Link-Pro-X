@@ -280,10 +280,52 @@ fn only_short_realtime_waits_get_a_bounded_wake_margin() {
         (5000, 5000),
     ] {
         assert_eq!(
-            timer_delay(Duration::from_micros(remaining)),
+            timer_delay(Duration::from_micros(remaining), false),
             Duration::from_micros(delay)
         );
     }
+}
+
+#[test]
+fn short_timer_advance_is_scoped_to_the_late_peer_and_resets_on_return() {
+    for (us, expected) in [
+        (0, 0),
+        (29, 29),
+        (30, 30),
+        (31, 30),
+        (330, 30),
+        (333, 33),
+        (500, 200),
+        (501, 201),
+        (3000, 3000),
+    ] {
+        assert_eq!(
+            timer_delay(Duration::from_micros(us), true),
+            Duration::from_micros(expected)
+        );
+    }
+    let mut peer = Peer::new(2, 64, 96000., None).unwrap();
+    let mut client = Remote::open(peer.key, 2, 64, 96000., &direct_profile(2)).unwrap();
+    let mut output = [0.; 128];
+    assert!(!peer.missed_last_return);
+    peer.publish(&[0.; 128], None, Callback::default(), None);
+    assert!(peer.collect(
+        Instant::now() - Duration::from_secs(1),
+        &mut output,
+        None,
+        None
+    ));
+    assert!(peer.missed_last_return);
+    assert!(client.process(|_, _, dst| dst.fill(1.)).unwrap());
+    peer.publish(&[0.; 128], None, Callback::default(), None);
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
+        windows::Win32::Foundation::WAIT_TIMEOUT
+    );
+    assert!(client.process(|_, _, dst| dst.fill(0.25)).unwrap());
+    assert!(!peer.collect(Instant::now(), &mut output, None, None));
+    assert!(!peer.missed_last_return);
+    assert_eq!(output, [0.25; 128]);
 }
 
 #[test]
@@ -312,6 +354,7 @@ fn realtime_peers_share_the_callback_budget() {
 #[ignore = "local timing with simulated microphone, DAW and WDM"]
 fn measure_daw_margin() {
     use crate::probe::Probe;
+    let paced = std::env::var_os("ASIO_BENCH_PACED").is_some();
     for (rate, frames) in [
         (96000, 64),
         (48000, 64),
@@ -384,7 +427,8 @@ fn measure_daw_margin() {
                     if let Some(client) = &mut late {
                         // Acknowledge only after the callback, so each block waits.
                         assert!(client.process(|_, _, _| {}).unwrap());
-                    } else {
+                    }
+                    if late.is_none() || paced {
                         std::thread::sleep(period.saturating_sub(start.elapsed()));
                     }
                 }

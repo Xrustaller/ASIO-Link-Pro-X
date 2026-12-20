@@ -291,6 +291,7 @@ pub(crate) struct Peer {
     last_completed: u64,
     pending: bool,
     skipped: bool,
+    missed_last_return: bool,
     speakers_silent: bool,
     return_wait: ReturnWait,
 }
@@ -312,6 +313,7 @@ impl Peer {
             last_completed: 0,
             pending: false,
             skipped: false,
+            missed_last_return: false,
             speakers_silent: false,
             return_wait: match timeout_ms {
                 Some(ms) => ReturnWait::Fixed(Duration::from_millis(ms as u64)),
@@ -472,6 +474,14 @@ impl Peer {
             self.skipped = true;
             return;
         }
+        // A late auto-reset event can still be signalled. Drain it before
+        // publishing the next request so it cannot rearm the next wait.
+        // FINISHED remains authoritative if SetEvent races this check.
+        if self.missed_last_return {
+            unsafe {
+                let _ = WaitForSingleObject(handle(&p.done), 0);
+            }
+        }
         let flags = p.get(CLIENT_FLAGS);
         if flags & CANCELLED == 0 {
             self.last_completed = self.seq;
@@ -511,18 +521,24 @@ impl Peer {
         looper: Option<&mut [f64]>,
     ) -> bool {
         if !self.pending {
-            return std::mem::take(&mut self.skipped);
+            self.missed_last_return = std::mem::take(&mut self.skipped);
+            return self.missed_last_return;
         }
         self.pending = false;
         let p = &self.pipe;
         while p.get(FINISHED) != self.seq {
-            if p.get(CLAIM) != 1 || !self.return_wait.wait(p, self.seq, started) {
+            if p.get(CLAIM) != 1
+                || !self
+                    .return_wait
+                    .wait(p, self.seq, started, self.missed_last_return)
+            {
                 break;
             }
         }
         // A late block is discarded. Its slot cannot be reused until the
         // client has finished, so an old signal never enters a newer block.
         if self.has_return() {
+            self.missed_last_return = false;
             p.receive(p.output(), output, true);
             if let Some(dst) = looper.filter(|_| p.get(LOOP_ACTIVE) == 1) {
                 p.receive(p.loop_out(), dst, true);
@@ -532,7 +548,8 @@ impl Peer {
             }
             false
         } else {
-            p.get(CLAIM) == 1
+            self.missed_last_return = p.get(CLAIM) == 1;
+            self.missed_last_return
         }
     }
 }
@@ -547,6 +564,7 @@ pub struct Remote {
     claimed: bool,
     pipe: Pipe,
     passthrough: bool,
+    silent_capture_sent: bool,
     inputs: [Matrix; 2],
     speakers: [Matrix; 2],
     capture: [Matrix; 2],
