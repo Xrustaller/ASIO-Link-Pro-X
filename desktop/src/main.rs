@@ -290,10 +290,26 @@ unsafe fn close_window(win: HWND) -> bool {
         live::stop(win)
     }
     tool::close();
+    if app(|a| {
+        if let Some(pending) = &mut a.finalizing {
+            pending.closing = true;
+            a.switching = true;
+            true
+        } else {
+            false
+        }
+    }) {
+        let _ = InvalidateRect(Some(win), None, false);
+        return true;
+    }
     let _ = DestroyWindow(win);
     true
 }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TIMER && wp.0 == devices::FLAC_TIMER {
+        devices::poll_record(win);
+        return LRESULT(0);
+    }
     if tool::sync(win, msg, wp) || tray::handle(win, msg, wp, lp) {
         return LRESULT(0);
     }

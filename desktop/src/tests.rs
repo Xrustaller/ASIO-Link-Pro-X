@@ -722,7 +722,10 @@ fn desktop_roundtrip() {
             live.recover = false;
             live.pulse(32);
             live.pulse(33);
-            devices::finish(live, 0).unwrap();
+        });
+        action(win, Action::Record);
+        wait_flac(win);
+        app(|a| {
             assert_eq!(recording(a), Recording::Idle);
             let live = a.live.as_mut().unwrap();
             let bytes = std::fs::read(&tmp).unwrap();
@@ -1042,6 +1045,7 @@ fn desktop_roundtrip() {
             assert!(a.note.contains("частота"));
         });
         auxiliary_undo(win);
+        slow_recording(win);
         recording_stall(win);
         network_stall(win);
         first_block_timeout(win);
@@ -1051,7 +1055,7 @@ fn desktop_roundtrip() {
             hardware_reset(win, std::path::Path::new(&exe), "switch");
             recovery_edges(win);
         }
-        DestroyWindow(win).unwrap();
+        close_during_sync(win);
     }
 }
 
@@ -1107,6 +1111,159 @@ unsafe fn auxiliary_undo(win: HWND) {
     }
 }
 
+unsafe fn wait_flac(win: HWND) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while app(|a| a.finalizing.is_some()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "FLAC timer did not finish"
+        );
+        let mut msg = MSG::default();
+        if PeekMessageW(&mut msg, Some(win), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+            if msg.wParam.0 == devices::FLAC_TIMER {
+                DispatchMessageW(&msg);
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+#[inline(never)]
+unsafe fn close_during_sync(win: HWND) {
+    use std::{sync::mpsc::sync_channel, time::Duration};
+    let path = std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
+    let (release, gate) = sync_channel(1);
+    app(|a| {
+        *a = App::new();
+        let mut l = live::Live::simulated(empty_profile());
+        l.jobs[0] = Some(
+            l.mock()
+                .record_with(&path, move |step| {
+                    if step == asio_link_host::probe::RecordingIo::Sync {
+                        gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap(),
+        );
+        l.pulse(64);
+        a.live = Some(l);
+    });
+    let start = std::time::Instant::now();
+    proc(win, WM_CLOSE, WPARAM(0), LPARAM(0));
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert!(IsWindow(Some(win)).as_bool());
+    assert!(app(|a| a.finalizing.as_ref().unwrap().closing));
+    release.send(()).unwrap();
+    wait_flac(win);
+    assert!(!IsWindow(Some(win)).as_bool());
+    std::fs::remove_file(path).unwrap();
+}
+#[inline(never)]
+unsafe fn slow_recording(win: HWND) {
+    use asio_link_host::probe::RecordingIo::{Sync, Write};
+    use std::{
+        sync::mpsc::sync_channel,
+        time::{Duration, Instant},
+    };
+    let dir = std::env::var_os("ASIO_ONSET_DIR");
+    let path = dir
+        .as_ref()
+        .map(|d| PathBuf::from(d).join("slow.flac"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()))
+        });
+    let (reached, wait) = sync_channel(2);
+    let (release, gate) = sync_channel(2);
+    app(|a| {
+        a.probe = None;
+        let mut l = live::Live::simulated(empty_profile());
+        let mut first = true;
+        l.jobs[0] = Some(
+            l.mock()
+                .record_with(&path, move |step| {
+                    if first || step == Sync {
+                        first = false;
+                        reached.send(step).unwrap();
+                        let _ = gate.recv_timeout(Duration::from_millis(800));
+                    }
+                    Ok(())
+                })
+                .unwrap(),
+        );
+        for source in [64, 65, 66] {
+            l.pulse(source);
+        }
+        a.live = Some(l);
+    });
+    assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), Write);
+    let start = Instant::now();
+    action(win, Action::Record);
+    eprintln!("Stop recording during write: {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_millis(250));
+    let responsive = || {
+        assert_eq!(app(|a| recording(a)), Recording::Saving);
+        let flow = app(|a| a.flow);
+        action(win, Action::Flow);
+        assert_ne!(flow, app(|a| a.flow));
+        action(win, Action::Record);
+        app(|a| {
+            assert!(a.live.as_ref().unwrap().jobs[0].is_none());
+            assert!(a.finalizing.is_some());
+            a.live.as_mut().unwrap().pulse(67);
+        });
+    };
+    responsive();
+    release.send(()).unwrap();
+    assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), Sync);
+    responsive();
+    release.send(()).unwrap();
+    wait_flac(win);
+    assert_eq!(app(|a| recording(a)), Recording::Idle);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff,
+        3 * 256
+    );
+    if dir.is_none() {
+        std::fs::remove_file(path).unwrap();
+    }
+    for failure in [Write, Sync] {
+        let path =
+            std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            l.jobs[0] = Some(
+                l.mock()
+                    .record_with(&path, move |stage| {
+                        if stage == failure {
+                            return Err(std::io::Error::other(format!("failure {stage:?}")));
+                        }
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+            l.pulse(64);
+        });
+        if failure == Write {
+            let until = Instant::now() + Duration::from_secs(2);
+            while app(|a| recording(a)) != Recording::Error {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            live::tick(win, 71);
+        } else {
+            action(win, Action::Record);
+        }
+        wait_flac(win);
+        app(|a| {
+            assert_eq!(a.note, format!("FLAC · failure {failure:?}"));
+            a.note.clear();
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+    app(|a| a.live = None);
+}
 #[inline(never)]
 unsafe fn recording_stall(win: HWND) {
     let dir = std::env::var_os("ASIO_ONSET_DIR");
@@ -1135,6 +1292,7 @@ unsafe fn recording_stall(win: HWND) {
     });
     std::thread::sleep(std::time::Duration::from_secs(3));
     live::tick(win, 71);
+    wait_flac(win);
     app(|a| {
         assert_eq!(recording(a), Recording::Idle);
         assert!(

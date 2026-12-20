@@ -85,11 +85,12 @@ impl File {
         self.number += 1;
         Ok(())
     }
-    pub fn finish(mut self) -> io::Result<()> {
+    pub fn finish(mut self, before_sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         self.out.seek(SeekFrom::Start(18))?;
         self.out
             .write_all(&(self.format | (self.number as u64 * self.f as u64)).to_be_bytes())?;
         self.out.flush()?;
+        before_sync()?;
         self.out.get_ref().sync_all()
     }
 }
@@ -109,7 +110,7 @@ mod tests {
         for _ in 0..131 {
             file.write(&samples).unwrap()
         }
-        file.finish().unwrap();
+        file.finish(|| Ok(())).unwrap();
         let data = std::fs::read(&tmp).unwrap();
         assert_eq!(&data[..4], b"fLaC");
         assert_eq!(

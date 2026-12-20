@@ -78,6 +78,10 @@ if __name__=="__main__":
                 expected[channel*256,channel]=1.
             np.testing.assert_allclose(data,expected,rtol=0,atol=2**-23)
             print("PASS: stalled ASIO, all three FLAC blocks decoded in order")
+            slow,rate=sf.read(root/'slow.flac',always_2d=True)
+            assert rate==48000
+            np.testing.assert_allclose(slow,expected,rtol=0,atol=2**-23)
+            print("PASS: delayed FLAC write and sync, exactly three blocks in order")
             for muted in [0,24]:
                 data,rate=sf.read(root/f'capture-{muted}.flac',always_2d=True)
                 count,marks=detect(data[:,0],rate)

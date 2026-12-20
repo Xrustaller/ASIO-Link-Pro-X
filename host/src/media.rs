@@ -153,6 +153,11 @@ impl Job {
     pub fn request_stop(&self) {
         self.stop.request()
     }
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
     pub fn finish(&mut self) -> io::Result<()> {
         self.stop.request();
         if let Some(w) = self.worker.take() {
@@ -380,6 +385,13 @@ impl Standalone {
         )
     }
     pub fn record(&self, path: &std::path::Path) -> io::Result<Job> {
+        self.record_with(path, |_| Ok(()))
+    }
+    pub(crate) fn record_with(
+        &self,
+        path: &std::path::Path,
+        mut before: impl FnMut(probe::RecordingIo) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Job> {
         let f = self.frames() as usize;
         let n = self.width().min(8);
         let rate = self.rate() as u32;
@@ -394,24 +406,25 @@ impl Standalone {
         let job = Job::spawn(tx.lost.clone(), move |stop, state| {
             state.store(1, Ordering::Release);
             loop {
-                match rx.ready.recv_timeout(Duration::from_millis(20)) {
-                    Ok(b) => {
-                        file.write(&b)?;
-                        let _ = rx.free.try_send(b);
+                // Detach the producer before requesting stop. Drain queued
+                // frames through the same write path as normal recording.
+                let b = if stop.requested() {
+                    match rx.ready.try_recv() {
+                        Ok(b) => b,
+                        Err(_) => break,
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !stop.requested() => {
-                        continue
+                } else {
+                    match rx.ready.recv_timeout(Duration::from_millis(20)) {
+                        Ok(b) => b,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => break,
                     }
-                    Err(_) => break,
-                }
-                if stop.requested() {
-                    while let Ok(b) = rx.ready.try_recv() {
-                        file.write(&b)?;
-                    }
-                    break;
-                }
+                };
+                before(probe::RecordingIo::Write)?;
+                file.write(&b)?;
+                let _ = rx.free.try_send(b);
             }
-            file.finish()
+            file.finish(|| before(probe::RecordingIo::Sync))
         })?;
         drop(self.port(|p| p.record.replace(tx)));
         Ok(job)

@@ -607,7 +607,8 @@ pub unsafe fn stop(win: HWND) {
     });
     let mut issue = None;
     if let Some(mut live) = live {
-        for i in 0..5 {
+        issue = devices::stop_record(win, &mut live).err();
+        for i in 1..5 {
             if live.jobs[i].is_some() {
                 if let Err(msg) = crate::devices::finish(&mut live, i) {
                     issue = Some(msg)
@@ -727,6 +728,16 @@ fn stopped_message(why: &str, recording: bool) -> String {
 pub unsafe fn tick(win: HWND, id: usize) {
     if id != TIMER {
         return;
+    }
+    if app(|a| {
+        a.live
+            .as_ref()
+            .and_then(|l| l.jobs[0].as_ref())
+            .is_some_and(|job| job.status() == 3)
+    }) {
+        if let Err(e) = devices::control(|l| devices::stop_record(win, l)) {
+            app(|a| a.note = format!("FLAC · {e}"));
+        }
     }
     if let Some(result) = app(|a| a.live.as_mut()?.poll_driver()) {
         match result {
@@ -1054,7 +1065,10 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             _ => *spec = None,
         }
     }
-    for (i, retry) in interrupted.into_iter().enumerate() {
+    if let Err(e) = devices::stop_record(win, &mut old) {
+        warnings.push(e);
+    }
+    for (i, retry) in interrupted.into_iter().enumerate().skip(1) {
         if let Err(e) = devices::finish(&mut old, i) {
             if !retry {
                 warnings.push(e);

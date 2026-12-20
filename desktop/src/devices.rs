@@ -2,23 +2,75 @@ use super::*;
 use asio_link_core::oas::Document;
 use asio_link_host::{invite::Invite, media::net};
 use live::{Live, Network};
+pub const FLAC_TIMER: usize = 78;
+pub struct Finalizing {
+    job: asio_link_host::media::Job,
+    pub closing: bool,
+}
+
+// The worker owns the file and queued blocks. Keep it outside Live so a
+// device restart can proceed while the old file is still being flushed.
+pub unsafe fn stop_record(win: HWND, l: &mut Live) -> Result<(), String> {
+    let Some(mut job) = l.jobs[0].take() else {
+        return Ok(());
+    };
+    l.stream().stop_record();
+    job.request_stop();
+    if SetTimer(Some(win), FLAC_TIMER, 40, None) == 0 {
+        // Never abandon a recording if Windows cannot allocate a timer.
+        return complete(&mut job);
+    }
+    app(|a| {
+        a.finalizing = Some(Finalizing {
+            job,
+            closing: false,
+        })
+    });
+    let _ = InvalidateRect(Some(win), None, false);
+    Ok(())
+}
+
+pub unsafe fn poll_record(win: HWND) {
+    let done = app(|a| {
+        if a.finalizing.as_ref()?.job.is_finished() {
+            a.finalizing.take()
+        } else {
+            None
+        }
+    });
+    let Some(mut done) = done else { return };
+    let _ = KillTimer(Some(win), FLAC_TIMER);
+    if let Err(e) = complete(&mut done.job) {
+        let message = format!("FLAC · {e}");
+        app(|a| a.note = message.clone());
+        if done.closing {
+            alert(win, &message);
+        }
+    }
+    if done.closing {
+        let _ = DestroyWindow(win);
+    } else {
+        let _ = InvalidateRect(Some(win), None, false);
+    }
+}
+
 pub fn finish(l: &mut Live, i: usize) -> Result<(), String> {
+    debug_assert_ne!(i, 0);
     let Some(mut job) = l.jobs[i].take() else {
         return Ok(());
     };
-    if i != 0 {
-        job.request_stop()
-    }
+    job.request_stop();
     if i >= 3 {
         for other in l.jobs[3..].iter().flatten() {
             other.request_stop()
         }
         l.stream().secondary(None).map_err(|e| format!("{e:?}"))?
-    } else if i == 0 {
-        l.stream().stop_record()
     } else {
         l.stream().stop_net(i == 1)
     }
+    complete(&mut job)
+}
+fn complete(job: &mut asio_link_host::media::Job) -> Result<(), String> {
     job.finish().map_err(|e| e.to_string())?;
     if job.lost() > 0 {
         return Err(asio_link_host::local_format!(
@@ -253,8 +305,11 @@ unsafe fn clients(win: HWND) -> Result<(), String> {
     Ok(())
 }
 unsafe fn record(win: HWND) -> Result<(), String> {
+    if app(|a| a.finalizing.is_some()) {
+        return Ok(());
+    }
     if app(|a| a.live.as_ref().is_some_and(|s| s.jobs[0].is_some())) {
-        return control(|l| finish(l, 0));
+        return control(|l| stop_record(win, l));
     }
     let Some(path) = choose(
         win,

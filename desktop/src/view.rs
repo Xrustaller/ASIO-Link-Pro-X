@@ -216,7 +216,12 @@ impl Layout {
                 asio_link_host::tr!("Устройства ▾", "Devices ▾").into(),
                 !a.switching,
             ),
-            ((134, 59, 171, 88), Record, String::new(), a.live.is_some()),
+            (
+                (134, 59, 171, 88),
+                Record,
+                String::new(),
+                a.live.is_some() && a.finalizing.is_none(),
+            ),
             (
                 (w - 170, 9, w - 16, 44),
                 Audio,
@@ -488,11 +493,15 @@ fn tab_color(id: u8) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Recording {
     Idle,
+    Saving,
     Active,
     Error,
     Drops,
 }
 pub(crate) fn recording(a: &App) -> Recording {
+    if a.finalizing.is_some() {
+        return Recording::Saving;
+    }
     match a.live.as_ref().and_then(|l| l.jobs[0].as_ref()) {
         Some(j) if j.status() == 3 => Recording::Error,
         Some(j) if j.lost() != 0 => Recording::Drops,
@@ -524,6 +533,7 @@ fn hint(act: Action, a: &App) -> String {
                 "Записать в FLAC · до 8 каналов DRIVER OUT MIX",
                 "Record up to 8 DRIVER OUT MIX channels to FLAC"
             ),
+            Recording::Saving => tr!("Сохранение FLAC…", "Saving FLAC…"),
             Recording::Active => tr!("Остановить запись FLAC", "Stop FLAC recording"),
             Recording::Error => tr!(
                 "Ошибка записи FLAC · закрыть файл",
@@ -913,6 +923,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             Map(..) => (0x1d2a39, 0x324154, 0xc0d1e4, 4),
             Update => (0x173833, 0x34615a, MINT, 1),
             Flow if a.flow => (0x173833, 0x34615a, MINT, 1),
+            Record if recorder == Recording::Saving => (0x1a2533, 0x303f51, 0xffc460, 1),
             Record if recorder != Recording::Idle => (0xe12337, 0xff4352, 0xffffff, 1),
             Record => (0x1a2533, 0x303f51, 0xff3848, 1),
             Audio if crate::live::daw_running(a) => (0x111923, 0x111923, MINT, 1),
@@ -930,6 +941,11 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
             let x = (area.0 + area.2) / 2;
             let y = (area.1 + area.3) / 2;
             match recorder {
+                Recording::Saving => {
+                    for dx in [-7, 0, 7] {
+                        d.rect((x + dx - 2, y - 2, x + dx + 2, y + 2), fg, fg, 4);
+                    }
+                }
                 Recording::Idle => d.rect((x - 6, y - 6, x + 7, y + 7), fg, fg, 13),
                 Recording::Active | Recording::Drops | Recording::Error => {
                     d.rect((x - 6, y - 6, x + 6, y + 6), fg, fg, 2);
@@ -1056,7 +1072,9 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
                 .join("   ·   ")
         })
         .unwrap_or_default();
-    let status = if let Some(live) = a.live.as_ref().filter(|s| s.rejected) {
+    let status = if recorder == Recording::Saving {
+        hint(Action::Record, a)
+    } else if let Some(live) = a.live.as_ref().filter(|s| s.rejected) {
         live.status()
     } else if let Some(drag) = a.drag {
         format!("{} {:02}", name(drag.origin.0, a.rack), drag.origin.1 + 1)

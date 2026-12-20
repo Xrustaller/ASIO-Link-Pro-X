@@ -6,6 +6,11 @@ use std::{
     cell::{Cell, UnsafeCell},
     rc::Rc,
 };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingIo {
+    Write,
+    Sync,
+}
 const F: usize = 256;
 const N: usize = 32;
 #[repr(C)]
@@ -167,6 +172,14 @@ impl Probe {
                 half: 0,
             })
         }
+    }
+    /// Inject delays and I/O errors on the recorder thread of an isolated probe.
+    pub fn record_with(
+        &self,
+        path: &std::path::Path,
+        before: impl FnMut(RecordingIo) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<media::Job> {
+        self.stream.record_with(path, before)
     }
     pub fn stream(&self) -> &Standalone {
         &self.stream
