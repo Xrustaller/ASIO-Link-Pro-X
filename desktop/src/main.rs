@@ -41,22 +41,77 @@ unsafe fn layout(win: HWND) -> (Layout, i32, i32) {
         r.bottom.max(1),
     )
 }
-unsafe fn paint(win: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let screen = BeginPaint(win, &mut ps);
-    let (l, w, h) = layout(win);
-    let dc = CreateCompatibleDC(Some(screen));
-    let bmp = CreateCompatibleBitmap(screen, w, h);
-    let old = SelectObject(dc, bmp.into());
+// The main window is owned by the UI thread. Cache only the drawing surface,
+// never the frame contents: meters and routes are rendered on every WM_PAINT.
+thread_local! {
+    static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
+}
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+    size: (i32, i32),
+}
+impl Surface {
+    unsafe fn new(screen: HDC, w: i32, h: i32) -> Option<Self> {
+        let dc = CreateCompatibleDC(Some(screen));
+        if dc.0.is_null() {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        if bitmap.0.is_null() {
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let original = SelectObject(dc, bitmap.into());
+        if original.0.is_null() {
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        Some(Self {
+            dc,
+            bitmap,
+            original,
+            size: (w, h),
+        })
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.original);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+unsafe fn draw_scaled(dc: HDC, l: Layout, w: i32, h: i32) {
     let _ = SetMapMode(dc, MM_ANISOTROPIC);
     let _ = SetWindowExtEx(dc, l.w, l.h, None);
     let _ = SetViewportExtEx(dc, w, h, None);
     app(|a| draw(dc, l, a));
     let _ = SetMapMode(dc, MM_TEXT);
-    let _ = BitBlt(screen, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
-    let _ = SelectObject(dc, old);
-    let _ = DeleteObject(bmp.into());
-    let _ = DeleteDC(dc);
+}
+unsafe fn paint(win: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let screen = BeginPaint(win, &mut ps);
+    let (l, w, h) = layout(win);
+    SURFACE.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|s| s.size != (w, h)) {
+            *slot = Surface::new(screen, w, h);
+        }
+        if let Some(surface) = slot {
+            draw_scaled(surface.dc, l, w, h);
+            if BitBlt(screen, 0, 0, w, h, Some(surface.dc), 0, 0, SRCCOPY).is_ok() {
+                return;
+            }
+            *slot = None;
+        }
+        // Allocation or copy failed. Paint directly and retry buffering next frame.
+        draw_scaled(screen, l, w, h);
+    });
     let _ = EndPaint(win, &ps);
 }
 unsafe fn alert(win: HWND, msg: &str) {
@@ -305,6 +360,8 @@ unsafe fn close_window(win: HWND) -> bool {
     let _ = DestroyWindow(win);
     true
 }
+#[cfg(test)]
+thread_local! { static REDRAW_REQUESTED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wp.0 == devices::FLAC_TIMER {
         devices::poll_record(win);
@@ -319,6 +376,8 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
     }
     let redraw = || {
+        #[cfg(test)]
+        REDRAW_REQUESTED.set(true);
         let _ = InvalidateRect(Some(win), None, false);
     };
     let mouse = || {
@@ -361,7 +420,13 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_PAINT => paint(win),
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => redraw(),
+        WM_DISPLAYCHANGE => {
+            SURFACE.take();
+            redraw();
+        }
         WM_DPICHANGED => {
+            SURFACE.take();
+            redraw();
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(
                 win,
@@ -484,11 +549,9 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             let (l, xy) = mouse();
             if app(|a| {
                 if a.knob.is_some() {
-                    a.turn(xy.1);
-                    true
+                    a.turn(xy.1)
                 } else if let Some(d) = &mut a.drag {
-                    d.xy = xy;
-                    true
+                    std::mem::replace(&mut d.xy, xy) != xy
                 } else {
                     let control = l.controls(a).into_iter().find(|c| inside(xy, c.0));
                     let hand = control.as_ref().is_some_and(|c| c.1.is_reset() && c.3);
@@ -595,6 +658,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         asio_link_host::invite::RESUME_DAW => daw::resume(win, wp.0),
         WM_DESTROY => {
+            SURFACE.take();
             tray::remove(win);
             PostQuitMessage(0)
         }

@@ -717,8 +717,8 @@ impl App {
         self.write_knob(k, if group == 2 { 0. } else { 25. });
         self.finish_turn(false);
     }
-    pub fn turn(&mut self, y: i32) {
-        let Some(k) = self.knob else { return };
+    pub fn turn(&mut self, y: i32) -> bool {
+        let Some(k) = self.knob else { return false };
         let steps = (y - k.y) / 3;
         let value = if steps == 0 {
             k.initial
@@ -731,9 +731,11 @@ impl App {
                 .clamp(0., 256.)
                 .trunc()
         };
-        if self.knob_value(k).to_bits() != value.to_bits() {
-            self.write_knob(k, value);
+        if self.knob_value(k).to_bits() == value.to_bits() {
+            return false;
         }
+        self.write_knob(k, value);
+        true
     }
     fn knob_value(&self, k: Knob) -> f64 {
         match k.pair {

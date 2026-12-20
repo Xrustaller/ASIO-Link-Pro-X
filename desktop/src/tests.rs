@@ -235,6 +235,168 @@ unsafe fn channel_indicators(win: HWND) {
     }
 }
 #[test]
+#[ignore = "local GDI timing, run in isolation"]
+fn measure_gdi() {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let cpu = || {
+            let mut k = FILETIME::default();
+            let mut u = FILETIME::default();
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut k,
+                &mut u,
+            )
+            .unwrap();
+            let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+            (ticks(k) + ticks(u)) / 10
+        };
+        let handles = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        STATE.with(|s| *s.borrow_mut() = Some(App::example()));
+        let win = create_window().unwrap();
+        assert!(!IsWindowVisible(win).as_bool());
+        for case in ["idle", "64ch", "drag", "duplicate"] {
+            app(|a| {
+                a.channels = if case == "idle" { 32 } else { 64 };
+                a.drag = None;
+                if matches!(case, "drag" | "duplicate") {
+                    a.begin(Pin(2, 0), None, (30, 180));
+                }
+            });
+            for _ in 0..5 {
+                let _ = InvalidateRect(Some(win), None, false);
+                paint(win);
+            }
+            let _ = GdiFlush();
+            let before = handles();
+            let mut times = [0; 5];
+            let mut paints = 0;
+            for t in &mut times {
+                let start = cpu();
+                for i in 0..80 {
+                    REDRAW_REQUESTED.set(false);
+                    if matches!(case, "drag" | "duplicate") {
+                        let x = if case == "drag" { 40 + i * 6 } else { 200 };
+                        proc(win, WM_MOUSEMOVE, WPARAM(1), LPARAM(x | (300 << 16)));
+                    } else if case == "64ch" {
+                        let _ = InvalidateRect(Some(win), None, false);
+                    }
+                    if case == "64ch" || REDRAW_REQUESTED.get() {
+                        paint(win);
+                        paints += 1;
+                    }
+                }
+                let _ = GdiFlush();
+                *t = cpu() - start;
+            }
+            assert_eq!(
+                paints,
+                match case {
+                    "idle" => 0,
+                    "duplicate" => 1,
+                    _ => 400,
+                }
+            );
+            assert_eq!(handles(), before);
+            times.sort_unstable();
+            println!(
+                "GDI {case} paints {paints} cpu_us/80 {times:?} handles {before} -> {} peak {}",
+                handles(),
+                GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS_PEAK)
+            );
+        }
+        let cached = handles();
+        SURFACE.take();
+        let _ = GdiFlush();
+        assert_eq!(handles() + 2, cached);
+        let mut baseline = None;
+        for i in 0..24 {
+            SetWindowPos(
+                win,
+                None,
+                0,
+                0,
+                1100 + i * 5,
+                720 + i,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+            if i == 0 {
+                let _ = GdiFlush();
+                println!("GDI after SetWindowPos, before paint {}", handles());
+            }
+            paint(win);
+            let (_, w, h) = layout(win);
+            SURFACE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().size, (w, h)));
+            let _ = GdiFlush();
+            assert_eq!(handles(), *baseline.get_or_insert(handles()));
+        }
+        DestroyWindow(win).unwrap();
+        let _ = GdiFlush();
+        assert_eq!(handles() + 2, baseline.unwrap());
+        println!("GDI destroyed {}", handles());
+    }
+}
+
+unsafe fn check_surface(win: HWND) {
+    let render = || {
+        let _ = InvalidateRect(Some(win), None, false);
+        paint(win);
+        SURFACE.with_borrow(|slot| {
+            let surface = slot.as_ref().unwrap();
+            (surface.dc, surface.bitmap)
+        })
+    };
+    let original = render();
+    app(|a| a.begin(Pin(2, 0), None, (310, 250)));
+    assert_eq!(render(), original);
+    for (x, expected) in [(450, true), (450, false), (480, true)] {
+        REDRAW_REQUESTED.set(false);
+        proc(win, WM_MOUSEMOVE, WPARAM(1), LPARAM(x | (300 << 16)));
+        assert_eq!(REDRAW_REQUESTED.get(), expected);
+    }
+    app(|a| {
+        a.drag = None;
+        a.selected = None;
+        a.knob = Some(Knob {
+            group: 2,
+            pair: Some(0),
+            initial: a.delay(2, 0),
+            y: 0,
+        });
+        assert!(!a.turn(1));
+        assert!(a.turn(-6));
+        assert!(!a.turn(-7));
+        a.finish_turn(true);
+    });
+    assert_eq!(render(), original);
+    // Compare the repainted surface with a fresh one after removing the cable.
+    let (l, w, h) = layout(win);
+    with_canvas(win, Layout { w, h }, |dc| {
+        draw_scaled(dc, l, w, h);
+        for y in (0..h).step_by(13) {
+            for x in (0..w).step_by(17) {
+                assert_eq!(GetPixel(dc, x, y), GetPixel(original.0, x, y));
+            }
+        }
+    });
+    let mut rect = RECT::default();
+    GetWindowRect(win, &mut rect).unwrap();
+    proc(
+        win,
+        WM_DPICHANGED,
+        WPARAM(144 | (144 << 16)),
+        LPARAM((&rect as *const RECT) as isize),
+    );
+    SURFACE.with_borrow(|s| assert!(s.is_none()));
+    render();
+    proc(win, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+    SURFACE.with_borrow(|s| assert!(s.is_none()));
+}
+
+#[test]
 fn desktop_roundtrip() {
     unsafe {
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
@@ -258,6 +420,7 @@ fn desktop_roundtrip() {
             String::from_utf16_lossy(&title[..n as usize]),
             concat!("ASIO Link Pro X ", env!("CARGO_PKG_VERSION"))
         );
+        check_surface(win);
         theme::test_menu(win);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             preview(win, PathBuf::from(path).with_file_name("empty.bmp"));
