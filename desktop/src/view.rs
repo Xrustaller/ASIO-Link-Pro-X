@@ -1072,6 +1072,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
                 .join("   ·   ")
         })
         .unwrap_or_default();
+    let mut status_ink = DIM;
     let status = if recorder == Recording::Saving {
         hint(Action::Record, a)
     } else if let Some(live) = a.live.as_ref().filter(|s| s.rejected) {
@@ -1084,6 +1085,9 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         a.note.clone()
     } else if let Some(act) = a.hover.filter(|_| a.knob.is_none()) {
         hint(act, a)
+    } else if let Some(warning) = a.live.as_ref().and_then(|l| l.policy_warnings.first()) {
+        status_ink = 0xffc460;
+        warning.clone()
     } else if let Some(r) = a.selected {
         route_text(r, a.rack)
     } else if let Some(s) = &a.live {
@@ -1114,7 +1118,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         Some(_) => (asio_link_host::tr!("ASIO готов", "ASIO ready"), DIM),
         None => (asio_link_host::tr!("ASIO остановлен", "ASIO stopped"), DIM),
     };
-    d.label((17, h - 44, right - 153, h), &status, DIM, 0, false);
+    d.label((17, h - 44, right - 153, h), &status, status_ink, 0, false);
     d.label((right - 145, h - 44, right, h), state, ink, 1, true);
     // Keep routes and the drag preview above all labels and controls.
     if a.flow {

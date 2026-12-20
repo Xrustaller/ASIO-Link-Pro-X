@@ -201,6 +201,7 @@ pub struct Live {
     pub primary: Option<asio_link_host::invite::Ticket>,
     pub clients: Vec<asio_link_host::invite::Ticket>,
     owner: Owner,
+    pub policy_warnings: Vec<String>,
     policy: Option<asio_link_host::warm::PolicySession>,
     pub wdm: bool,
     pub initial_flags: [bool; 12],
@@ -223,6 +224,7 @@ impl Live {
             tone: false,
             through: false,
             wave: None,
+            policy_warnings: Vec::new(),
             policy: None,
             warm: Vec::new(),
             recover: true,
@@ -992,15 +994,17 @@ unsafe fn open(
             "Could not initialize {name} ({e:?})."
         )
     })?;
+    let mut policy_warnings = Vec::new();
     let mut policy = if wdm {
         asio_link_host::warm::PolicySession::apply(
             stream.rate() as u32,
             stream.pcm_bits,
             settings.format,
             settings.default_audio,
+            &mut policy_warnings,
         )
         .unwrap_or_else(|e| {
-            eprintln!("ASIOVADPRO policy: {e}");
+            policy_warnings.push(format!("Windows Audio · {e}"));
             None
         })
     } else {
@@ -1028,6 +1032,7 @@ unsafe fn open(
     let mut l = Live::new(Owner::Device(Box::new(stream)), wdm);
     l.started = start;
     l.initial_flags = settings.flags();
+    l.policy_warnings = policy_warnings;
     l.policy = policy;
     Ok(l)
 }

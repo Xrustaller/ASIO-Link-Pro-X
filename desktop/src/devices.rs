@@ -493,6 +493,36 @@ unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
         l.start_network(false, config).map_err(|e| e.to_string())
     })
 }
+fn wdm_report(warnings: &[String], stats: Option<String>) -> String {
+    let stats = stats.unwrap_or_else(|| {
+        asio_link_host::tr!(
+            "Ожидание первого блока WDM",
+            "Waiting for the first WDM block"
+        )
+        .into()
+    });
+    if warnings.is_empty() {
+        return stats;
+    }
+    format!("{}\n\n{stats}", warnings.join("\n"))
+}
+
+#[test]
+fn wdm_report_shows_failures_before_and_after_first_block() {
+    let warnings = [
+        "SOUND++ 15 · WDM · 0x80070005".into(),
+        "Mix 01 · WDM · 0x80004005".into(),
+    ];
+    for stats in [None, Some("stats".into())] {
+        let report = wdm_report(&warnings, stats.clone());
+        assert!(report.starts_with(&warnings.join("\n")));
+        if let Some(stats) = stats {
+            assert!(report.ends_with(&stats));
+        }
+    }
+    assert_eq!(wdm_report(&[], Some("stats".into())), "stats");
+}
+
 fn module_status(a: &App) -> String {
     use asio_link_host::tr;
     let Some(l) = &a.live else {
@@ -741,13 +771,14 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     parameter::notice(
                         win,
                         asio_link_host::tr!("Диагностика WDM", "WDM diagnostics"),
-                        &report.unwrap_or(
-                            asio_link_host::tr!(
-                                "Ожидание первого блока WDM",
-                                "Waiting for the first WDM block"
+                        &app(|a| {
+                            wdm_report(
+                                a.live
+                                    .as_ref()
+                                    .map_or(&[], |l| l.policy_warnings.as_slice()),
+                                report,
                             )
-                            .into(),
-                        ),
+                        }),
                         false,
                     );
                     Ok(())

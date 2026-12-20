@@ -18,10 +18,8 @@ extern "system" {
 }
 fn check(hr: i32) -> Result<(), String> {
     if hr < 0 {
-        Err(crate::local_format!(
-            "Политика звука Windows · 0x{hr:08X}",
-            "Windows audio policy · 0x{hr:08X}"
-        ))
+        let error = windows::core::Error::from_hresult(windows::core::HRESULT(hr));
+        Err(format!("0x{hr:08X} · {}", error.message()))
     } else {
         Ok(())
     }
@@ -78,6 +76,22 @@ fn update(b: &mut [u8], rate: u32, bits: u16) -> Result<(), String> {
     }
     Ok(())
 }
+fn apply_formats<'a>(
+    devices: impl Iterator<Item = &'a Endpoint>,
+    warnings: &mut Vec<String>,
+    mut apply: impl FnMut(&Endpoint) -> Result<(), String>,
+) {
+    for device in devices {
+        if let Err(e) = apply(device) {
+            let name = &device.name;
+            warnings.push(crate::local_format!(
+                "{name} · формат WDM · {e}",
+                "{name} · WDM format · {e}"
+            ));
+        }
+    }
+}
+
 pub struct PolicySession {
     policy: IUnknown,
     previous: Vec<(EDataFlow, HSTRING, HSTRING)>,
@@ -110,12 +124,19 @@ impl PolicySession {
         bits: u16,
         format: bool,
         default: bool,
+        warnings: &mut Vec<String>,
     ) -> Result<Option<Self>, String> {
         if !format && !default {
             return Ok(None);
         }
-        let render = enumerate(eRender).unwrap_or_default();
-        let capture = enumerate(eCapture).unwrap_or_default();
+        let mut endpoints = |flow, label: &str| {
+            enumerate(flow).unwrap_or_else(|e| {
+                warnings.push(format!("ASIOVADPRO {label} · {e}"));
+                Vec::new()
+            })
+        };
+        let render = endpoints(eRender, "Speakers");
+        let capture = endpoints(eCapture, "Mix");
         let defaults = default_pair(&render, &capture).filter(|_| default);
         if defaults.is_none() && (!format || (render.is_empty() && capture.is_empty())) {
             return Ok(None);
@@ -137,36 +158,37 @@ impl PolicySession {
             changed: vec![],
         };
         if format {
-            for device in render.iter().chain(&capture) {
-                let mut apply_format = || -> Result<(), String> {
-                    let id = HSTRING::from(&device.id);
-                    let mut ptr: *mut u8 = null_mut();
-                    check(
-                        call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
-                    )?;
-                    if ptr.is_null() {
-                        return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
-                    }
-                    let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
-                    let original = std::slice::from_raw_parts(ptr, n).to_vec();
-                    CoTaskMemFree(Some(ptr.cast()));
-                    let mut next = original.clone();
-                    update(&mut next, rate, bits)?;
-                    if next != original {
-                        s.format(&id, &next)?;
-                        s.changed.push((id, original))
-                    }
-                    Ok(())
-                };
-                if let Err(e) = apply_format() {
-                    eprintln!("ASIOVADPRO {}: {e}", device.name);
+            apply_formats(render.iter().chain(&capture), warnings, |device| {
+                let id = HSTRING::from(&device.id);
+                let mut ptr: *mut u8 = null_mut();
+                check(
+                    call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
+                )?;
+                if ptr.is_null() {
+                    return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
                 }
-            }
+                let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
+                let original = std::slice::from_raw_parts(ptr, n).to_vec();
+                CoTaskMemFree(Some(ptr.cast()));
+                let mut next = original.clone();
+                update(&mut next, rate, bits)?;
+                if next != original {
+                    s.format(&id, &next)?;
+                    s.changed.push((id, original))
+                }
+                Ok(())
+            });
         }
         if let Some(ids) = defaults {
+            let mut target = "ASIOVADPRO";
             let mut apply_pair = || -> Result<(), String> {
                 let previous = [default_id(eRender)?, default_id(eCapture)?];
                 for ((flow, id), old) in [eRender, eCapture].into_iter().zip(ids).zip(previous) {
+                    target = if flow == eRender {
+                        "Speakers 01"
+                    } else {
+                        "Mix 01"
+                    };
                     let id = HSTRING::from(id);
 
                     if old != id {
@@ -177,7 +199,10 @@ impl PolicySession {
                 Ok(())
             };
             if let Err(e) = apply_pair() {
-                eprintln!("ASIOVADPRO defaults: {e}");
+                warnings.push(crate::local_format!(
+                    "{target} · устройство по умолчанию · {e}",
+                    "{target} · default device · {e}"
+                ));
                 s.restore_defaults();
             }
         }
@@ -333,6 +358,28 @@ mod tests {
             default_pair(&render, &[endpoint("", "unknown", "Mix 01")]),
             None
         );
+    }
+    #[test]
+    fn partial_format_failure_keeps_other_endpoints() {
+        let devices = ["Speakers 01", "SOUND++ 15", "Mix 02"].map(|name| Endpoint {
+            id: name.into(),
+            name: name.into(),
+            slot: None,
+        });
+        let mut warnings = Vec::new();
+        let mut changed = Vec::new();
+        apply_formats(devices.iter(), &mut warnings, |d| {
+            if d.id == "SOUND++ 15" {
+                return check(0x80070005u32 as i32);
+            }
+            changed.push(d.id.clone());
+            Ok(())
+        });
+        assert_eq!(changed, ["Speakers 01", "Mix 02"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("SOUND++ 15"));
+        assert!(warnings[0].contains("0x80070005"));
+        assert!(warnings[0].contains("WDM"));
     }
     #[test]
     fn format_and_wave() {

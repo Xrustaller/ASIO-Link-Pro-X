@@ -141,6 +141,29 @@ unsafe fn channel_indicators(win: HWND) {
     let layout = Layout { w: 1180, h: 704 };
     with_canvas(win, layout, |dc| {
         app(|a| {
+            let hover = a.hover.take();
+            let note = std::mem::take(&mut a.note);
+            let yellow = || {
+                (layout.h - 40..layout.h - 4).any(|y| {
+                    (17..320).any(|x| {
+                        // GDI may blend every glyph pixel with the background.
+                        let [r, g, b, _] = GetPixel(dc, x, y).0.to_le_bytes();
+                        r > 170 && g > 120 && g < 215 && b < 120
+                    })
+                })
+            };
+            a.live
+                .as_mut()
+                .unwrap()
+                .policy_warnings
+                .push("SOUND++ 15 · WDM · 0x80070005".into());
+            draw(dc, layout, a);
+            assert!(yellow(), "missing Windows Audio warning");
+            a.live.as_mut().unwrap().policy_warnings.clear();
+            draw(dc, layout, a);
+            assert!(!yellow(), "stale Windows Audio warning");
+            a.note = note;
+            a.hover = hover;
             a.live.as_mut().unwrap().simulate_indicators();
             draw(dc, layout, a);
             let contains = |a: &App, pin, ink| {
