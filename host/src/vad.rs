@@ -18,10 +18,17 @@ use windows::{
     core::{w, GUID, PCWSTR},
     Win32::{
         Devices::DeviceAndDriverInstallation::*,
-        Foundation::{ERROR_IO_PENDING, HANDLE},
+        Foundation::{
+            FreeLibrary, ERROR_IO_PENDING, ERROR_TIMEOUT, HANDLE, HMODULE, WAIT_OBJECT_0,
+        },
         System::{
+            LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS},
             Registry::*,
-            Threading::{CreateEventW, ResetEvent},
+            Threading::{
+                CloseThreadpoolWait, CreateEventW, CreateThreadpoolWait,
+                FreeLibraryWhenCallbackReturns, ResetEvent, SetThreadpoolWait, WaitForSingleObject,
+                PTP_CALLBACK_INSTANCE, PTP_WAIT,
+            },
             IO::*,
         },
     },
@@ -121,26 +128,139 @@ pub fn discover() -> Result<Discovery> {
     }
 }
 pub(crate) trait Port: Send {
+    fn prepare(&mut self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
     fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize>;
 }
-struct WindowsPort {
+// Only one request per port. Keep both kernel-visible addresses stable even
+// when cancellation outlives the session that submitted the packet.
+struct Request {
     file: File,
     event: OwnedHandle,
+    op: Box<std::cell::UnsafeCell<OVERLAPPED>>,
+    packet: Vec<u8>,
 }
-impl Port for WindowsPort {
-    fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
-        let size = u32::try_from(data.len()).map_err(|_| Fault::Packet)?;
-        let ptr = data.as_mut_ptr().cast();
-        let handle = HANDLE(self.file.as_raw_handle());
-        let mut op = OVERLAPPED {
-            hEvent: HANDLE(self.event.as_raw_handle()),
+// SAFETY: the Link mutex serializes access. The only other owner is the
+// completion callback, which takes exclusive ownership after a timeout.
+unsafe impl Send for Request {}
+struct WindowsPort(Option<Request>);
+impl Request {
+    fn new(file: File) -> Result<Self> {
+        let event = unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, PCWSTR::null())?.0)
+        };
+        let op = OVERLAPPED {
+            hEvent: HANDLE(event.as_raw_handle()),
             ..Default::default()
         };
+        Ok(Self {
+            file,
+            event,
+            op: Box::new(std::cell::UnsafeCell::new(op)),
+            packet: vec![0; 12],
+        })
+    }
+    fn cancel(&self) {
+        unsafe {
+            let _ = CancelIoEx(self.handle(), Some(self.op.get()));
+        }
+    }
+    fn event(&self) -> HANDLE {
+        HANDLE(self.event.as_raw_handle())
+    }
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.file.as_raw_handle())
+    }
+
+    // A cancelled IRP can still be writing to the packet. Release it only
+    // after Windows signals completion, without blocking a thread or DAW unload.
+    fn retire(self) {
+        type Pending = (Request, HMODULE);
+        unsafe extern "system" fn complete(
+            instance: PTP_CALLBACK_INSTANCE,
+            ctx: *mut std::ffi::c_void,
+            wait: PTP_WAIT,
+            _: u32,
+        ) {
+            let pending = Box::from_raw(ctx.cast::<Pending>());
+            FreeLibraryWhenCallbackReturns(instance, pending.1);
+            CloseThreadpoolWait(wait);
+            drop(pending);
+        }
+        unsafe {
+            let event = self.event();
+            let mut module = HMODULE::default();
+            // The host can be linked into a dynamically unloaded ASIO DLL.
+            // If cleanup cannot be scheduled, retaining the request is safer
+            // than freeing memory still owned by the kernel.
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                PCWSTR(complete as *const () as *const u16),
+                &mut module,
+            )
+            .is_err()
+            {
+                std::mem::forget(self);
+                return;
+            }
+            let ctx = Box::into_raw(Box::new((self, module))).cast();
+            match CreateThreadpoolWait(Some(complete), Some(ctx), None) {
+                Ok(wait) => SetThreadpoolWait(wait, Some(event), None),
+                Err(_) => {
+                    let _ = FreeLibrary(module);
+                }
+            }
+        }
+    }
+}
+fn timeout_ms(code: u32) -> u32 {
+    if code == TRANSFER {
+        20
+    } else {
+        250
+    }
+}
+impl WindowsPort {
+    fn wait_pending(&mut self, ms: u32, cancel: impl FnOnce(&Request)) -> Result<()> {
+        let req = self.0.as_ref().ok_or(Fault::Busy)?;
+        unsafe {
+            if WaitForSingleObject(req.event(), ms) == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            // ERROR_NOT_FOUND can race normal completion. Only the event
+            // permits reuse, regardless of the cancellation result.
+            cancel(req);
+            if WaitForSingleObject(req.event(), 2) != WAIT_OBJECT_0 {
+                self.0.take().unwrap().retire();
+            }
+        }
+        Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
+    }
+}
+impl Port for WindowsPort {
+    fn prepare(&mut self, bytes: usize) -> Result<()> {
+        let req = self.0.as_mut().ok_or(Fault::Busy)?;
+        req.packet.resize(bytes.max(12), 0);
+        Ok(())
+    }
+    fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
+        let size = u32::try_from(data.len()).map_err(|_| Fault::Packet)?;
+        let req = self.0.as_mut().ok_or(Fault::Busy)?;
+        req.packet
+            .get_mut(..data.len())
+            .ok_or(Fault::Packet)?
+            .copy_from_slice(data);
+        let ptr = req.packet.as_mut_ptr().cast();
+        let handle = req.handle();
+        let op = req.op.get();
         let mut done = 0;
         unsafe {
-            ResetEvent(op.hEvent)?;
-            // Keep the packet and OVERLAPPED alive until completion even if
-            // the request did not complete inline on this Windows version.
+            ResetEvent(req.event())?;
+            *op = OVERLAPPED {
+                hEvent: req.event(),
+                ..Default::default()
+            };
             if let Err(e) = DeviceIoControl(
                 handle,
                 code,
@@ -149,15 +269,20 @@ impl Port for WindowsPort {
                 output.then_some(ptr),
                 if output { size } else { 0 },
                 Some(&mut done),
-                Some(&mut op),
+                Some(op),
             ) {
                 if e.code() != ERROR_IO_PENDING.to_hresult() {
                     return Err(e.into());
                 }
+                self.wait_pending(timeout_ms(code), Request::cancel)?;
             }
-            GetOverlappedResult(handle, &op, &mut done, true)?;
+            GetOverlappedResult(handle, op, &mut done, false)?;
         }
-        Ok(done as usize)
+        let n = done as usize;
+        if output && n <= data.len() {
+            data[..n].copy_from_slice(&self.0.as_ref().unwrap().packet[..n]);
+        }
+        Ok(n)
     }
 }
 fn command(port: &mut dyn Port, code: u32) -> Result<()> {
@@ -197,13 +322,17 @@ impl Link {
                     .0,
                 )
             })?;
-        let event = unsafe {
-            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, PCWSTR::null())?.0)
-        };
         Ok((
             d.layout,
-            Self::attach(Box::new(WindowsPort { file, event }))?,
+            Self::attach(Box::new(WindowsPort(Some(Request::new(file)?))))?,
         ))
+    }
+    pub(crate) fn prepare(&self, frames: usize) -> Result<()> {
+        let bytes = frames
+            .checked_mul(128)
+            .and_then(|n| n.checked_add(HEADER))
+            .ok_or(Fault::Packet)?;
+        self.0.lock().map_err(|_| Fault::Busy)?.port.prepare(bytes)
     }
     pub(crate) fn attach(mut port: Box<dyn Port>) -> Result<Self> {
         command(&mut *port, ATTACH)?;
@@ -268,6 +397,114 @@ impl Drop for Link {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    // A real overlapped pipe read exercises the same Windows completion and
+    // cancellation machinery without touching the installed audio driver.
+    fn pending_read() -> (WindowsPort, File) {
+        use windows::Win32::{Storage::FileSystem::*, System::Pipes::*};
+        let name = format!(r"\\.\pipe\asio-test-{:?}", GUID::new().unwrap());
+        unsafe {
+            let server = CreateNamedPipeW(
+                &windows::core::HSTRING::from(&name),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            assert!(!server.is_invalid());
+            let file = File::from_raw_handle(server.0);
+            let writer = OpenOptions::new().write(true).open(name).unwrap();
+            let mut r = Request::new(file).unwrap();
+            let result = ReadFile(server, Some(&mut r.packet), None, Some(r.op.get()));
+            assert_eq!(result.unwrap_err().code(), ERROR_IO_PENDING.to_hresult());
+            (WindowsPort(Some(r)), writer)
+        }
+    }
+
+    #[test]
+    fn stalled_read_is_cancelled() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::ERROR_OPERATION_ABORTED;
+        let (mut port, _writer) = pending_read();
+        let start = Instant::now();
+        let result = port.wait_pending(timeout_ms(TRANSFER), Request::cancel);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(result, Err(Fault::System(ERROR_TIMEOUT.to_hresult().0)));
+        if let Some(req) = port.0 {
+            let mut done = 0;
+            let err = unsafe { GetOverlappedResult(req.handle(), req.op.get(), &mut done, false) }
+                .unwrap_err();
+            assert_eq!(err.code(), ERROR_OPERATION_ABORTED.to_hresult());
+        }
+    }
+
+    #[test]
+    fn delayed_completion_survives_port_shutdown() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let (port, mut writer) = pending_read();
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Simulate a STOP that ignores cancellation and completes only after
+        // the control window has resumed processing messages.
+        struct Stalled(WindowsPort);
+        impl Port for Stalled {
+            fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
+                if self.0 .0.is_some() {
+                    assert_eq!(code, STOP);
+                    self.0.wait_pending(timeout_ms(code), |_| {})?;
+                    unreachable!();
+                }
+                self.0.invoke(code, data, output)
+            }
+        }
+        let link = Link(Mutex::new(Connection {
+            port: Box::new(Stalled(port)),
+            running: true,
+        }));
+        unsafe {
+            let win = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let start = Instant::now();
+            PostMessageW(Some(win), WM_APP, Default::default(), Default::default()).unwrap();
+            assert_eq!(
+                link.stop(),
+                Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
+            );
+            assert_eq!(link.stop(), Err(Fault::Busy));
+            drop(link);
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, Some(win), WM_APP, WM_APP, PM_REMOVE).as_bool());
+            DispatchMessageW(&msg);
+            DestroyWindow(win).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        writer.write_all(&[1; 12]).unwrap();
+        // Completion must eventually close the server handle.
+        let until = Instant::now() + Duration::from_secs(3);
+        while writer.write_all(&[2]).is_ok() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     struct Fake {
         log: Arc<Mutex<Vec<u32>>>,
         fault: u32,

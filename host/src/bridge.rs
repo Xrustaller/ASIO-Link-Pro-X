@@ -588,6 +588,7 @@ impl Bridge {
                 )
                 .map_err(|_| Error::InvalidConfig)?;
                 if let Transport::Native(link) = &send {
+                    link.prepare(f).map_err(|_| Error::Init)?;
                     bus.use_native_packets();
                     session.vad = Some(link.clone());
                 }
