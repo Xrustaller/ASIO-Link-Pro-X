@@ -765,6 +765,11 @@ unsafe extern "system" fn standalone_message(
 /// The DAW can then re-create its driver immediately from the reset callback.
 pub struct DawReset(Vec<multi::Peer>, Option<(u32, u32)>);
 impl DawReset {
+    /// The primary has already acknowledged the reset. Wake its control
+    /// thread only after the new invitation is readable, without a second reset.
+    pub fn release_primary(&mut self) {
+        self.0.retain(|p| !p.primary);
+    }
     pub fn replacement(&mut self, hz: u32, frames: u32) {
         self.1 = Some((hz, frames));
         for p in &self.0 {
@@ -943,6 +948,29 @@ impl Standalone {
             }
             Ok(p.to_input)
         })
+    }
+    pub fn ask_driver(&self, key: multi::Key) -> Result<()> {
+        self.with_peer(key, |p| p.ask_driver())
+    }
+    pub fn driver_reply(
+        &self,
+        key: multi::Key,
+        expired: bool,
+    ) -> Result<(multi::DriverReply, Option<DawReset>)> {
+        let mut graph = GRAPH.try_lock().map_err(|_| Error::Busy)?;
+        let client = graph
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .ok_or(Error::Init)?;
+        let peer = client
+            .peers
+            .iter()
+            .find(|p| p.primary && p.key == key)
+            .ok_or(Error::Init)?;
+        let reply = peer.driver_reply(expired);
+        let held = (reply == multi::DriverReply::Released)
+            .then(|| DawReset(std::mem::take(&mut client.peers), None));
+        Ok((reply, held))
     }
     pub fn request_daw_reset(&self, key: multi::Key) -> Result<()> {
         self.with_peer(key, |p| {

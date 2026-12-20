@@ -185,6 +185,10 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(asio_link_host::tr!("Без профиля", "No profile").into())
     }
+    pub fn profile_matches_driver(&self) -> bool {
+        self.saved_session
+            .is_none_or(|(id, _)| self.driver == Some(id))
+    }
     pub fn host_snapshot(&self) -> Result<Vec<u8>, String> {
         // An on-disk profile must be compared to its last saved revision on restart.
         if self.path.is_some() {

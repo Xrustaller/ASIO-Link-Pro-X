@@ -46,7 +46,15 @@ fn clip_hold_is_local_to_rack_and_channel() {
     assert!(!peaks.hot(11, 2, now + PEAK_HOLD));
 }
 
+type DriverId = windows::core::GUID;
+struct DriverChoice {
+    id: DriverId,
+    requested: Instant,
+    sent: bool,
+}
 pub struct Live {
+    driver_choice: Option<DriverChoice>,
+    pub driver_error: Option<String>,
     clips: Box<Peaks>,
     pub jobs: [Option<asio_link_host::media::Job>; 5],
     pub looping: bool,
@@ -80,6 +88,8 @@ pub struct Live {
 impl Live {
     fn new(owner: Owner, wdm: bool) -> Self {
         Self {
+            driver_choice: None,
+            driver_error: None,
             clips: Box::new(Peaks([[None; 64]; 12])),
             jobs: [None, None, None, None, None],
             looping: false,
@@ -110,6 +120,60 @@ impl Live {
             pending: false,
             rejected: false,
         }
+    }
+    pub fn requested_driver(&self) -> Option<DriverId> {
+        self.driver_choice.as_ref().map(|c| c.id)
+    }
+    pub fn select_driver(&mut self, id: DriverId) -> Result<(), String> {
+        if self.primary.is_none() || !self.started || self.driver_choice.is_some() {
+            return Err(asio_link_host::tr!("DAW недоступна", "DAW unavailable").into());
+        }
+        self.driver_error = None;
+        self.driver_choice = Some(DriverChoice {
+            id,
+            requested: Instant::now(),
+            sent: false,
+        });
+        Ok(())
+    }
+    fn poll_driver(&mut self) -> Option<Result<DriverId, &'static str>> {
+        use asio_link_host::multi::DriverReply;
+        let choice = self.driver_choice.as_ref()?;
+        let key = self.primary.as_ref()?.key;
+        let expired = choice.requested.elapsed() >= Duration::from_secs(5);
+        let id = choice.id;
+        let reply = if !choice.sent {
+            if !expired {
+                if self.stream().ask_driver(key).is_ok() {
+                    self.driver_choice.as_mut()?.sent = true;
+                }
+                return None;
+            }
+            DriverReply::Timeout
+        } else {
+            match self.stream().driver_reply(key, expired) {
+                Ok((reply, held)) => {
+                    self.deferred = held;
+                    reply
+                }
+                Err(Error::Busy) => return None,
+                Err(_) => DriverReply::Refused,
+            }
+        };
+        let outcome = match reply {
+            DriverReply::Waiting => return None,
+            DriverReply::Released => Ok(id),
+            DriverReply::Refused => Err(asio_link_host::tr!(
+                "DAW отклонила смену драйвера",
+                "DAW declined the driver change"
+            )),
+            DriverReply::Timeout => Err(asio_link_host::tr!(
+                "DAW не перезапустила ASIO",
+                "DAW did not restart ASIO"
+            )),
+        };
+        self.driver_choice = None;
+        Some(outcome)
     }
     pub fn start_network(&mut self, second: bool, config: Network) -> std::io::Result<()> {
         let (output, job) = match config {
@@ -502,6 +566,24 @@ pub unsafe fn tick(win: HWND, id: usize) {
     if id != TIMER {
         return;
     }
+    if let Some(result) = app(|a| a.live.as_mut()?.poll_driver()) {
+        match result {
+            Ok(id) => reopen(
+                win,
+                asio_link_host::tr!("смена драйвера", "driver change"),
+                Some(id),
+            ),
+            Err(msg) => app(|a| {
+                a.note = msg.into();
+                if let Some(l) = a.live.as_mut() {
+                    l.driver_error = Some(msg.into());
+                }
+            }),
+        }
+        tool::driver_finished();
+        let _ = InvalidateRect(Some(win), None, false);
+        return;
+    }
     if negotiate(win) {
         return;
     }
@@ -534,7 +616,15 @@ pub unsafe fn tick(win: HWND, id: usize) {
             None => asio_link_host::tr!("ошибка опроса ASIO", "ASIO polling failed"),
         };
         if retry {
-            reopen(win, why);
+            let interrupted = app(|a| {
+                a.live
+                    .as_ref()
+                    .is_some_and(|l| l.requested_driver().is_some())
+            });
+            reopen(win, why, None);
+            if interrupted {
+                tool::driver_finished();
+            }
         } else {
             let failed = app(|a| a.live.as_ref().map(|l| l.wdm));
             stop(win);
@@ -756,7 +846,7 @@ unsafe fn open(
 // until the next invitation is published, even when hardware callbacks stop.
 // Keep WASAPI streams alive. Only resume already enabled network endpoints,
 // using the approved address rather than re-reading potentially edited profiles.
-unsafe fn reopen(win: HWND, why: &str) {
+unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     let _ = KillTimer(Some(win), TIMER);
     let (mut old, profile, id, channels) = app(|a| {
         a.switching = true;
@@ -800,40 +890,70 @@ unsafe fn reopen(win: HWND, why: &str) {
     } = old;
     let daw_restart = primary.is_some();
     drop(primary); // release the per-process invitation path before republishing
-    let result = match owner {
+    let prior = match &owner {
+        Owner::Device(device) => Some((device.rate() as u32, device.frames())),
+        #[cfg(test)]
+        Owner::Mock(_) => None,
+    };
+    let mut owner: Option<Owner> = match owner {
         Owner::Device(device) => {
             drop(device);
-            drop(policy);
-            id.ok_or_else(|| {
-                asio_link_host::tr!("Не выбран драйвер", "No driver selected").to_string()
-            })
-            .and_then(|id| {
+            None
+        }
+        #[cfg(test)]
+        mock @ Owner::Mock(_) => Some(mock),
+    };
+    drop(policy);
+    let mut build = |driver: Option<DriverId>, rollback: bool| -> Result<Live, String> {
+        let copy = Profile::parse(profile.bytes().to_vec()).unwrap();
+        let mut next = match owner.take() {
+            #[cfg(test)]
+            Some(Owner::Mock(probe)) => {
+                if target.is_some() && driver == Some(DriverId::zeroed()) {
+                    owner = Some(Owner::Mock(probe));
+                    return Err("Mock driver unavailable".into());
+                }
+                Live::new(
+                    Owner::Mock(Box::new(probe.reopen(copy).map_err(|e| format!("{e:?}"))?)),
+                    wdm,
+                )
+            }
+            device => {
+                drop(device);
+                let driver = driver.ok_or_else(|| {
+                    asio_link_host::tr!("Не выбран драйвер", "No driver selected").to_owned()
+                })?;
+                let (name, mut prefs) = app(|a| {
+                    (
+                        a.drivers
+                            .iter()
+                            .find(|d| d.id == driver)
+                            .map_or_else(|| "ASIO".into(), |d| d.name.clone()),
+                        a.prefs.clone(),
+                    )
+                });
+                if let Some((hz, frames)) = prior.filter(|_| rollback) {
+                    prefs.hz = hz;
+                    prefs.frames = frames;
+                }
                 open(
                     win,
                     Preset {
-                        id,
+                        id: driver,
                         channels,
-                        profile,
+                        profile: copy,
                     },
-                    "ASIO",
+                    &name,
                     wdm,
                     true,
-                    app(|a| a.prefs.clone()),
-                )
-            })
-        }
-        #[cfg(test)]
-        Owner::Mock(probe) => probe
-            .reopen(profile)
-            .map(|p| Live::new(Owner::Mock(Box::new(p)), wdm))
-            .map_err(|e| format!("{e:?}")),
-    };
-    let result = result.and_then(|mut next| {
-        if let Some(p) = loop_profile {
+                    prefs,
+                )?
+            }
+        };
+        if let Some(p) = loop_profile.as_ref() {
             next.stream()
-                .looper(Some(&p))
+                .looper(Some(p))
                 .map_err(|e| format!("{e:?}"))?;
-            next.loop_profile = Some(p);
             next.looping = true;
         }
         if tone || through {
@@ -843,10 +963,29 @@ unsafe fn reopen(win: HWND, why: &str) {
             next.tone = tone;
             next.through = through;
         }
-        next.wave = wave;
         if daw_restart {
             app(|a| daw::publish(a, &mut next, false))?;
         }
+        Ok(next)
+    };
+    let mut switched = false;
+    let result = match (target, id) {
+        (Some(requested), Some(previous)) => match build(Some(requested), false) {
+            Ok(next) => {
+                switched = true;
+                Ok(next)
+            }
+            Err(e) => {
+                warnings.push(e.clone());
+                build(Some(previous), true).map_err(|err| format!("{e} · {err}"))
+            }
+        },
+        (None, previous) => build(previous, false),
+        _ => Err(asio_link_host::tr!("Не выбран драйвер", "No driver selected").into()),
+    };
+    let result = result.map(|mut next| {
+        next.loop_profile = loop_profile;
+        next.wave = wave;
         if let Some(p) = secondary_profile.filter(|_| network[2..].iter().any(Option::is_some)) {
             match next.stream().secondary(Some(&p)) {
                 Ok(()) => next.secondary_profile = Some(p),
@@ -871,7 +1010,7 @@ unsafe fn reopen(win: HWND, why: &str) {
                 }
             }
         }
-        Ok(next)
+        next
     });
     match result {
         Ok(mut next) => {
@@ -881,12 +1020,24 @@ unsafe fn reopen(win: HWND, why: &str) {
                 Some((at, n)) if at.elapsed() < Duration::from_secs(15) => (at, n + 1),
                 _ => (now, 1),
             });
+            if target.is_some() && !switched {
+                next.driver_error = Some(
+                    asio_link_host::tr!(
+                        "Не удалось сменить драйвер. Восстановлен предыдущий.",
+                        "Driver change failed. Previous driver restored."
+                    )
+                    .into(),
+                );
+            }
             next.warm = warm;
             next.recovered = !daw_restart;
             if let Some(old) = deferred.as_mut() {
+                if target.is_some() {
+                    old.release_primary();
+                }
                 old.replacement(next.stream().rate() as u32, next.stream().frames() as u32);
             }
-            if daw_restart {
+            if daw_restart && target.is_none() {
                 next.previous = deferred.take();
             }
             app(|a| {
@@ -894,6 +1045,10 @@ unsafe fn reopen(win: HWND, why: &str) {
                 a.live = Some(next);
                 a.switching = false;
                 a.note = warnings.join(" · ");
+                if switched {
+                    a.driver = target;
+                    daw::saved(a);
+                }
             });
         }
         Err(e) => {

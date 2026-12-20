@@ -255,7 +255,7 @@ unsafe extern "system" fn release(p: This) -> u32 {
     if n == 0 {
         if !(*p).is_factory && (*p).hosted.is_none() {
             if let Some(d) = &(*p).peer {
-                d.halt();
+                d.release_buffers();
             } else {
                 stop(p);
             }

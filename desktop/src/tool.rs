@@ -651,13 +651,26 @@ unsafe fn combo(w: HWND, id: i32, list: Vec<String>, pick: usize) {
     }
     send(w, id, CB_SETCURSEL, pick, 0);
 }
+pub unsafe fn driver_finished() {
+    let w = window();
+    if !w.0.is_null() {
+        driver_list(w, None);
+        refresh(w);
+    }
+}
 unsafe fn driver_list(w: HWND, preserve: Option<usize>) {
     let (mut names, pick) = app(|a| {
         (
             a.drivers.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
             a.drivers
                 .iter()
-                .position(|d| Some(d.id) == a.driver)
+                .position(|d| {
+                    Some(d.id)
+                        == a.live
+                            .as_ref()
+                            .and_then(|l| l.requested_driver())
+                            .or(a.driver)
+                })
                 .map_or(0, |i| i + 1),
         )
     });
@@ -728,39 +741,70 @@ unsafe fn status(w: HWND, label: String) {
             [6, 8].map(|rack| a.live.is_some() && !a.has_pair(rack)),
         )
     });
-    let text =
-        if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, 20 + i as i32) != flags[i])) {
-            Some(if daw {
-                asio_link_host::tr!(
-                    "Изменения вступят в силу после перезапуска ASIO в DAW.",
-                    "Restart ASIO in your DAW to apply changes."
-                )
-            } else {
-                asio_link_host::tr!(
-                    "Изменения вступят в силу после перезапуска ASIO.",
-                    "Restart ASIO to apply changes."
-                )
-            })
-        } else if unavailable
-            .into_iter()
-            .enumerate()
-            .any(|(i, missing)| missing && !saved[5 + i] && checked(w, 25 + i as i32))
-        {
-            Some(asio_link_host::tr!(
-                "Новую вкладку можно добавить после остановки ASIO.",
-                "Stop ASIO before adding a new tab."
-            ))
-        } else if [1, 3, 4]
-            .into_iter()
-            .any(|i| checked(w, 20 + i as i32) != saved[i])
-        {
-            Some(asio_link_host::tr!(
-                "Изменения вступят в силу при следующем запуске.",
-                "Changes take effect on the next launch."
-            ))
+    let pick = selected(w, 10);
+    let (pending, changing, missing) = app(|a| {
+        let id = pick
+            .checked_sub(1)
+            .and_then(|i| a.drivers.get(i))
+            .map(|d| d.id);
+        (
+            a.live
+                .as_ref()
+                .is_some_and(|l| l.requested_driver().is_some()),
+            live::daw_running(a) && id.is_some() && id != a.driver,
+            a.live.is_none() && id.is_none(),
+        )
+    });
+    let error = app(|a| a.live.as_ref().and_then(|l| l.driver_error.clone()));
+    let text = if pending {
+        Some(asio_link_host::tr!(
+            "Ожидание перезапуска ASIO в DAW…",
+            "Waiting for DAW to restart ASIO…"
+        ))
+    } else if changing {
+        Some(asio_link_host::tr!(
+            "Драйвер изменится после перезапуска ASIO в DAW.",
+            "The driver will change after the DAW restarts ASIO."
+        ))
+    } else if error.is_some() {
+        error.as_deref()
+    } else if missing {
+        Some(asio_link_host::tr!(
+            "Выберите ASIO-драйвер.",
+            "Select an ASIO driver."
+        ))
+    } else if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, 20 + i as i32) != flags[i])) {
+        Some(if daw {
+            asio_link_host::tr!(
+                "Изменения вступят в силу после перезапуска ASIO в DAW.",
+                "Restart ASIO in your DAW to apply changes."
+            )
         } else {
-            None
-        };
+            asio_link_host::tr!(
+                "Изменения вступят в силу после перезапуска ASIO.",
+                "Restart ASIO to apply changes."
+            )
+        })
+    } else if unavailable
+        .into_iter()
+        .enumerate()
+        .any(|(i, missing)| missing && !saved[5 + i] && checked(w, 25 + i as i32))
+    {
+        Some(asio_link_host::tr!(
+            "Новую вкладку можно добавить после остановки ASIO.",
+            "Stop ASIO before adding a new tab."
+        ))
+    } else if [1, 3, 4]
+        .into_iter()
+        .any(|i| checked(w, 20 + i as i32) != saved[i])
+    {
+        Some(asio_link_host::tr!(
+            "Изменения вступят в силу при следующем запуске.",
+            "Changes take effect on the next launch."
+        ))
+    } else {
+        None
+    };
     WARNING.set(text.is_some());
     let _ = SetDlgItemTextW(w, 70, &HSTRING::from(text.unwrap_or(&label)));
 }
@@ -784,6 +828,11 @@ unsafe fn refresh(w: HWND) {
         ),
     });
     let managed = app(|a| live::daw_running(a));
+    let pending = app(|a| {
+        a.live
+            .as_ref()
+            .is_some_and(|l| l.requested_driver().is_some())
+    });
     let init = if managed {
         asio_link_host::tr!("Управляется DAW", "Controlled by DAW")
     } else if active && !running {
@@ -802,7 +851,9 @@ unsafe fn refresh(w: HWND) {
         .chain([1])
     {
         let enable = match id {
-            1 | 22..=30 => true,
+            10 => !active || (managed && !pending),
+            1 => !pending,
+            22..=30 => true,
             21 => !active && app(|a| a.daw.is_none()),
             40..=42 => running && !managed,
             50 => !running,
@@ -869,6 +920,15 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
     let disk = stored(&path).map_err(|e| e.to_string())?;
     let previous = disk.as_ref().map(|(_, b)| b.as_slice());
     let standalone = !active && !hosted;
+    let change = app(|a| {
+        live::daw_running(a)
+            && id != a.driver
+            && (id.is_some() || a.drivers.iter().any(|d| Some(d.id) == a.driver))
+    });
+    if change && id.is_none() {
+        return Err(asio_link_host::tr!("Выберите ASIO-драйвер.", "Select an ASIO driver.").into());
+    }
+
     if let Some((latest, _)) = &disk {
         let baseline = old.flags();
         let mut flags = p.flags();
@@ -965,6 +1025,14 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
             return Err(e.to_string());
         }
         notify();
+    }
+    if let Some(target) = id.filter(|_| change) {
+        app(|a| {
+            a.live
+                .as_mut()
+                .ok_or_else(|| "ASIO".to_owned())?
+                .select_driver(target)
+        })?;
     }
     app(|a| {
         if active {
@@ -1121,6 +1189,15 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
         WM_COMMAND => {
             let main = HWND(GetWindowLongPtrW(w, GWLP_USERDATA) as _);
             let id = (wp.0 & 65535) as i32;
+            if id == 10 && (wp.0 >> 16) as u32 == CBN_SELCHANGE {
+                app(|a| {
+                    if let Some(l) = a.live.as_mut() {
+                        l.driver_error = None;
+                    }
+                });
+                refresh(w);
+                return 1;
+            }
             if id == 15 && (wp.0 >> 16) as u32 == CBN_SELCHANGE {
                 if let Err(e) = change_language(w, main, selected(w, 15) == 1) {
                     send(w, 15, CB_SETCURSEL, asio_link_host::english() as usize, 0);
@@ -1224,7 +1301,7 @@ pub unsafe fn startup(main: HWND, auto: bool) {
             SW_SHOWNOACTIVATE
         },
     );
-    if auto {
+    if auto && app(|a| a.drivers.iter().any(|d| Some(d.id) == a.driver)) {
         if !tray::available(main) {
             if let Ok(w) = create(main) {
                 let _ = ShowWindow(w, SW_SHOWMINNOACTIVE);
@@ -1242,10 +1319,25 @@ pub unsafe fn startup(main: HWND, auto: bool) {
     }
 }
 #[cfg(test)]
+pub unsafe fn choose_test_driver(main: HWND, index: usize) {
+    let w = create(main).unwrap();
+    assert!(IsWindowEnabled(GetDlgItem(Some(w), 10).unwrap()).as_bool());
+    send(w, 10, CB_SETCURSEL, index + 1, 0);
+    refresh(w);
+    assert!(WARNING.get());
+    command(w, main, 1).unwrap();
+    refresh(w);
+    for id in [1, 10, 50] {
+        assert!(!IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool());
+    }
+    close();
+}
+#[cfg(test)]
 pub unsafe fn managed_dialog_test(main: HWND) {
     let w = create(main).unwrap();
     let enabled = |id| IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool();
-    for id in [10, 11, 12, 13, 14, 20, 21, 40, 41, 42, 50, 55] {
+    assert!(enabled(10));
+    for id in [11, 12, 13, 14, 20, 21, 40, 41, 42, 50, 55] {
         assert!(!enabled(id), "control {id}");
     }
     for id in [
@@ -1304,6 +1396,7 @@ pub fn dialog_roundtrip() {
             String::from_utf16_lossy(&s[..n])
         };
         assert_eq!(shown(10), "Выберите ASIO x64");
+        assert_eq!(shown(70), "Выберите ASIO-драйвер.");
         assert_eq!(shown(57), "Проверить обновления");
         assert_eq!(shown(72), concat!("v", env!("CARGO_PKG_VERSION")));
         assert_eq!(shown(11), "По выбору драйвера");

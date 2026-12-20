@@ -44,6 +44,23 @@ const LIMITS: usize = 18;
 const OPTIONS: usize = 19;
 const CHANGE: usize = 20;
 const BASE: usize = 21;
+// Driver selection and DAW format negotiation share one mutually exclusive
+// control slot. Format requests use the high bits. A generation prevents
+// a late callback from accepting a newer driver selection.
+pub const DRIVER_NOTICE: u32 = 1 << 12;
+const ASK: u64 = 1;
+const ACCEPTED: u64 = 2;
+const RELEASED: u64 = 3;
+const REFUSED: u64 = 4;
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DriverReply {
+    Waiting,
+    Refused,
+    Timeout,
+    Released,
+}
+
 const PENDING: u64 = 1 << 63;
 const BUSY: u64 = 1 << 62;
 const DECLINED: u64 = 1 << 61;
@@ -293,6 +310,41 @@ impl Peer {
             .put(LIMITS, (c.min as u64) << 32 | c.max as u32 as u64);
         self.pipe
             .put(OPTIONS, (c.rates as u64) << 32 | c.step as u32 as u64);
+    }
+    pub fn ask_driver(&self) -> Result<()> {
+        if !self.primary || !matches!(self.state(), 1 | 3) {
+            return Err(Error::Init);
+        }
+        let generation = (SERIAL.fetch_add(1, Relaxed) & 0xffff_ffff) << 3;
+        self.pipe
+            .word(CHANGE)
+            .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |v| {
+                matches!(v, 0 | DECLINED).then_some(generation | ASK)
+            })
+            .map_err(|_| Error::Busy)?;
+        self.notify(DRIVER_NOTICE);
+        Ok(())
+    }
+    pub fn driver_reply(&self, expired: bool) -> DriverReply {
+        let slot = self.pipe.word(CHANGE);
+        loop {
+            let v = slot.load(Acquire);
+            if v >= DECLINED {
+                return DriverReply::Timeout;
+            }
+            let result = match v & 7 {
+                RELEASED => return DriverReply::Released,
+                REFUSED => DriverReply::Refused,
+                ASK | ACCEPTED if !expired => return DriverReply::Waiting,
+                _ => DriverReply::Timeout,
+            };
+            if slot
+                .compare_exchange(v, 0, std::sync::atomic::Ordering::AcqRel, Acquire)
+                .is_ok()
+            {
+                return result;
+            }
+        }
     }
     pub fn change(&self, allowed: bool) -> Option<(u32, i32)> {
         let word = self.pipe.word(CHANGE);
@@ -549,6 +601,41 @@ impl Remote {
             return [self.pipe.channels as i32; 2];
         }
         counts.map(|n| n as i32)
+    }
+    pub fn answer_driver(&self, reset: impl FnOnce() -> bool) {
+        let slot = self.pipe.word(CHANGE);
+        let v = slot.load(Acquire);
+        if v >= DECLINED || v & 7 != ASK {
+            return;
+        }
+        let reply = if reset() { ACCEPTED } else { REFUSED };
+        let _ = slot.compare_exchange(
+            v,
+            (v & !7) | reply,
+            std::sync::atomic::Ordering::AcqRel,
+            Acquire,
+        );
+    }
+    // Only on the IASIO control thread after halting and releasing the buffers.
+    // A DAW may query the new format immediately when disposeBuffers returns.
+    pub fn release_driver(&self) {
+        let slot = self.pipe.word(CHANGE);
+        let v = slot.load(Acquire);
+        if v >= DECLINED || v & 7 != ACCEPTED {
+            return;
+        }
+        let released = (v & !7) | RELEASED;
+        if slot
+            .compare_exchange(v, released, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.pipe.get(CLOSED) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = slot.compare_exchange(released, 0, std::sync::atomic::Ordering::AcqRel, Acquire);
     }
     pub fn take_notices(&self) -> u32 {
         self.take_events().0

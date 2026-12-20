@@ -76,6 +76,13 @@ pub(super) struct Device {
     active: Mutex<Vec<(bool, usize)>>,
 }
 impl Device {
+    pub(super) fn release_buffers(&self) {
+        self.halt();
+        self.active.lock().unwrap().clear();
+        let mut w = self.work.lock().unwrap();
+        w.buffers = None;
+        w.remote.release_driver();
+    }
     pub(super) fn halt(&self) {
         let mut thread = self.thread.lock().unwrap();
         self.clock.run.store(false, SeqCst);
@@ -412,6 +419,12 @@ unsafe extern "system" fn start(p: This) -> i32 {
             }
             while clock.run.load(SeqCst) {
                 let (flags, rate, frames) = remote.take_events();
+                if flags & asio_link_host::multi::DRIVER_NOTICE != 0 {
+                    remote.answer_driver(|| {
+                        b.message
+                            .is_some_and(|cb| cb(3, 0, null_mut(), null_mut()) == 1)
+                    });
+                }
                 if rate != 0 {
                     if let Some(changed) = b.rate {
                         changed(rate as f64);
@@ -467,9 +480,7 @@ unsafe extern "system" fn stop(p: This) -> i32 {
 }
 unsafe extern "system" fn dispose(p: This) -> i32 {
     let d = device(p);
-    d.halt();
-    d.work.lock().unwrap().buffers = None;
-    d.active.lock().unwrap().clear();
+    d.release_buffers();
     if (*p).desktop {
         let _ = refresh(p);
     }

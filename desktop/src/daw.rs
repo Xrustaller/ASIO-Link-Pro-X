@@ -45,11 +45,6 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         .join("AsioLinkRust")
         .join("Hosts")
         .join(key);
-    let first = matches!(dir.join("driver").try_exists(), Ok(false));
-    let selected = fs::read(dir.join("driver"))
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .map(|b| GUID::from_u128(u128::from_le_bytes(b)));
     a.daw = Some(Session {
         pid,
         owner,
@@ -58,21 +53,20 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         released: None,
     });
     tool::load(a, false);
-    let configured = a.driver;
     profiles::startup(a, None, false);
-    Ok(match selected {
-        Some(id) => restore(a, id),
-        None => first && can_start_first_session(a, configured),
-    })
+    Ok(restore_selected(a, saved_driver(a)))
 }
-// A DAW requesting ASIO init has already asked for audio. Reuse an explicitly
-// selected backend, but don't implicitly change Windows audio policy or start
-// a different device from an ALP file.
-fn can_start_first_session(a: &App, configured: Option<GUID>) -> bool {
-    a.note.is_empty()
-        && configured == a.driver
-        && a.drivers.iter().any(|entry| Some(entry.id) == configured)
-        && !(a.prefs.wdm && (a.prefs.default_audio || a.prefs.format))
+pub fn saved_driver(a: &App) -> Option<GUID> {
+    let bytes = fs::read(a.daw.as_ref()?.dir.join("driver")).ok()?;
+    Some(GUID::from_u128(u128::from_le_bytes(bytes.try_into().ok()?)))
+}
+// Never silently adopt a standalone backend or one embedded in a recent ALP.
+fn restore_selected(a: &mut App, selected: Option<GUID>) -> bool {
+    if let Some(id) = selected.filter(|id| a.drivers.iter().any(|d| d.id == *id)) {
+        return restore(a, id);
+    }
+    a.driver = None;
+    false
 }
 pub unsafe fn needs_setup(win: HWND) {
     // The DLL must never wait for the user to dismiss a dialog.
@@ -134,7 +128,8 @@ fn save(a: &App, wdm: bool) -> io::Result<()> {
         &d.snapshot(id),
         &cfg.bytes(Some(id), &a.host_snapshot().map_err(io::Error::other)?),
     )?;
-    if let Some(path) = &a.path {
+    // An ALP can name a different hardware driver. Keep that file untouched.
+    if let Some(path) = a.path.as_ref().filter(|_| a.profile_matches_driver()) {
         profiles::save_client(&d.path(id), path)?
     } else if d.path(id).exists() {
         fs::remove_file(d.path(id))?
@@ -301,18 +296,20 @@ fn restores_profile_by_driver() {
             name: format!("Test {i}"),
         });
         a.driver = Some(id);
-        assert!(can_start_first_session(&a, Some(id)));
-        assert!(!can_start_first_session(&a, None));
-        a.prefs.wdm = true;
-        a.prefs.default_audio = true;
-        assert!(!can_start_first_session(&a, Some(id)));
-        a.prefs.default_audio = false;
+        assert!(!restore_selected(&mut a, None));
+        assert_eq!(a.driver, None);
+        assert!(!restore_selected(&mut a, Some(GUID::new().unwrap())));
+        assert_eq!(a.driver, None);
+        a.driver = Some(id);
         a.create_profile(&dir.join(format!("{i}.oas"))).unwrap();
         if i == 0 {
             a.map(2, 0, false);
             a.save_current().unwrap();
         }
         save(&a, i == 0).unwrap();
+        let selected = saved_driver(&a);
+        assert!(restore_selected(&mut a, selected));
+        assert_eq!(a.driver, Some(id));
     }
     for (i, id) in ids.into_iter().enumerate() {
         assert!(restore(&mut a, id));

@@ -18,7 +18,7 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate','hardware'):
+if sys.argv[1] in ('daw','negotiate','hardware','switch'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
@@ -51,11 +51,34 @@ if sys.argv[1] in ('daw','negotiate','hardware'):
             a,b=I(),I()
             updates.append((call(device,10,P,P)(c.byref(a),c.byref(b)),a.value,b.value))
         messages.append(selector)
+        if sys.argv[1]=='switch' and len(messages)==1:
+            return 0
         if selector==4:
             sizes_seen.append(value)
             return int(value==512)  # Reject 128 to exercise the reset fallback.
         return 1
     callbacks=(P*4)(c.cast(process,P),c.cast(rate_changed,P),c.cast(message,P),None)
+    if sys.argv[1]=='switch':
+        def wait_for(check):
+            deadline=time.monotonic()+8
+            while not check() and time.monotonic()<deadline:
+                time.sleep(.002)
+            assert check(), (messages,received)
+        for i in range(3):
+            assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)==0
+            assert call(device,7)()==0
+            if i<2:
+                # Reject the first request. Accept both subsequent resets.
+                wait_for(lambda:len(messages)==i+2)
+            else:
+                wait_for(lambda:len(received)>=3)
+            assert call(device,8)()==0
+            assert call(device,20)()==0
+        assert messages==[3,3,3],messages
+        assert received==[1.]*3,received
+        assert call(device,2)()==0
+        assert call(factory,2)()==0
+        sys.exit(0)
     if sys.argv[1]=='hardware':
         import faulthandler
         faulthandler.enable()

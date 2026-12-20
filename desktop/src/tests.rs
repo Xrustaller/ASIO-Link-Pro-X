@@ -951,7 +951,8 @@ fn desktop_roundtrip() {
             assert!(a.note.contains("частота"));
         });
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
-            hardware_reset(win, std::path::Path::new(&exe));
+            hardware_reset(win, std::path::Path::new(&exe), false);
+            hardware_reset(win, std::path::Path::new(&exe), true);
             recovery_edges(win);
         }
         DestroyWindow(win).unwrap();
@@ -959,12 +960,16 @@ fn desktop_roundtrip() {
 }
 
 #[inline(never)]
-unsafe fn hardware_reset(win: HWND, exe: &std::path::Path) {
+unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, switch: bool) {
     use std::time::{Duration, Instant};
     let marker =
         std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
     let mut child = std::process::Command::new(exe)
-        .args(["-B", "tests/client_com.py", "hardware"])
+        .args([
+            "-B",
+            "tests/client_com.py",
+            if switch { "switch" } else { "hardware" },
+        ])
         .arg(&marker)
         .current_dir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1008,6 +1013,10 @@ unsafe fn hardware_reset(win: HWND, exe: &std::path::Path) {
         a.live = Some(l);
     });
     std::fs::remove_file(marker).unwrap();
+    if switch {
+        check_driver_switch(win, &mut child, deadline);
+        return;
+    }
     for i in 0..5 {
         while !app(|a| {
             let l = a.live.as_ref().unwrap();
@@ -1182,6 +1191,25 @@ unsafe fn recovery_edges(win: HWND) {
     let old = client();
     app(|a| {
         let l = a.live.as_mut().unwrap();
+        use asio_link_host::multi::{DriverReply, DRIVER_NOTICE};
+        let key = l.primary.as_ref().unwrap().key;
+        let s = l.stream();
+        s.ask_driver(key).unwrap();
+        assert_eq!(old.take_notices(), DRIVER_NOTICE);
+        // An answer arriving after cancellation must not accept a later request.
+        old.answer_driver(|| {
+            assert_eq!(s.driver_reply(key, true).unwrap().0, DriverReply::Timeout);
+            s.ask_driver(key).unwrap();
+            true
+        });
+        assert_eq!(old.take_notices(), DRIVER_NOTICE);
+        assert_eq!(s.driver_reply(key, false).unwrap().0, DriverReply::Waiting);
+        old.answer_driver(|| true);
+        // A positive callback alone does not release the DAW's buffers.
+        assert_eq!(s.driver_reply(key, false).unwrap().0, DriverReply::Waiting);
+        assert_eq!(s.driver_reply(key, true).unwrap().0, DriverReply::Timeout);
+        old.release_driver();
+        assert_eq!(s.peer_status(key), Some(1));
         l.stream()
             .request_daw_reset(l.primary.as_ref().unwrap().key)
             .unwrap();
@@ -1248,4 +1276,74 @@ unsafe fn recovery_edges(win: HWND) {
         a.live = None;
     });
     eprintln!("Control-only reset, repeated reset, client invitations and network recovery passed");
+}
+
+#[inline(never)]
+unsafe fn check_driver_switch(
+    win: HWND,
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) {
+    use windows::core::GUID;
+    let original = app(|a| {
+        a.path = None;
+        daw::saved(a);
+        a.driver.unwrap()
+    });
+    let replacement = GUID::new().unwrap();
+    app(|a| {
+        a.drivers = [original, GUID::zeroed(), replacement]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| asio_link_host::catalog::Entry {
+                id,
+                name: format!("Mock {i}"),
+            })
+            .collect();
+    });
+    let wait = || {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    for (i, pick) in [2, 1, 2].into_iter().enumerate() {
+        while !app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        }) {
+            wait();
+        }
+        tool::choose_test_driver(win, pick);
+        while app(|a| a.live.as_ref().unwrap().requested_driver().is_some()) {
+            live::tick(win, 71);
+            wait();
+        }
+        while !app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        }) {
+            wait();
+        }
+        app(|a| {
+            assert_eq!(
+                a.driver,
+                Some(if i == 2 { replacement } else { original }),
+                "{}",
+                a.note
+            );
+            if i != 2 {
+                assert!(!a.note.is_empty());
+            }
+            assert_eq!(daw::saved_driver(a), a.driver);
+            let l = a.live.as_mut().unwrap();
+            let block = l.pulse(2);
+            assert_eq!(block[32 + 7], 0.5);
+            assert!((block[64 + 2] - 0.5).abs() <= 1. / 32767.);
+        });
+    }
+    assert!(child.wait().unwrap().success());
+    app(|a| {
+        a.live = None;
+        a.daw = None;
+    });
+    eprintln!("DAW refusal, failed driver rollback, successful switch and MIX return passed");
 }
