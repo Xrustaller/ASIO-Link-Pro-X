@@ -1,8 +1,15 @@
-mod session;
-use super::*;
 mod render;
+mod session;
 use render::*;
 pub(crate) use render::{capture, preview};
+mod recording_tests;
+use recording_tests::*;
+mod network;
+use network::network_stall;
+mod recovery;
+use recovery::*;
+
+use super::*;
 #[test]
 fn desktop_roundtrip() {
     unsafe {
@@ -605,8 +612,6 @@ unsafe fn auxiliary_undo(win: HWND) {
     }
 }
 
-mod recording_tests;
-use recording_tests::*;
 unsafe fn click_reset(win: HWND, action: Action, enabled: bool) {
     let (layout, w, h) = layout(win);
     let (area, _, label, ready) = app(|a| {
@@ -644,8 +649,3 @@ unsafe fn click_reset(win: HWND, action: Action, enabled: bool) {
     proc(win, WM_LBUTTONUP, WPARAM(0), point);
     assert_eq!(app(|a| a.pressed_reset), None);
 }
-
-mod network;
-use network::network_stall;
-mod recovery;
-use recovery::*;

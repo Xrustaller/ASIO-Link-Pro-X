@@ -1,3 +1,7 @@
+mod layout;
+mod render;
+pub use render::draw;
+
 use crate::model::*;
 pub(crate) mod about;
 use asio_link_core::oas::Route;
@@ -92,7 +96,6 @@ pub fn src_label(s: Option<usize>) -> String {
     })
     .unwrap_or(asio_link_host::tr!("Выкл.", "Off").into())
 }
-mod layout;
 pub(crate) const BG: u32 = 0x0d121a;
 pub(crate) const TEXT: u32 = 0xe6edf7;
 pub(crate) const DIM: u32 = 0x9badc1;
@@ -338,5 +341,3 @@ fn hint(act: Action, a: &App) -> String {
     }
     .into()
 }
-mod render;
-pub use render::draw;

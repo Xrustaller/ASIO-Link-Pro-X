@@ -1,4 +1,16 @@
 //! Native ASIO Link Pro X. Configuration belongs only to the Rust host.
+mod preferences;
+use preferences::{common_bytes, flag_id};
+pub use preferences::{Prefs, Snapshot};
+mod layout;
+use layout::layout;
+mod status;
+use status::refresh;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub use tests::{choose_test_driver, dialog_roundtrip, managed_dialog_test};
+
 use super::*;
 use asio_link_host::ToolConfig;
 use std::cell::Cell;
@@ -15,9 +27,6 @@ fn sizes() -> Vec<i32> {
         .chain((32..=2048).step_by(16))
         .collect()
 }
-mod preferences;
-use preferences::{common_bytes, flag_id};
-pub use preferences::{Prefs, Snapshot};
 pub(super) fn file() -> io::Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::Error::other("LOCALAPPDATA"))?)
@@ -239,8 +248,6 @@ unsafe fn change_language(w: HWND, main: HWND, en: bool) -> io::Result<()> {
     let _ = InvalidateRect(Some(main), None, false);
     Ok(())
 }
-mod layout;
-use layout::layout;
 unsafe fn send(w: HWND, id: i32, msg: u32, x: usize, y: isize) -> isize {
     SendDlgItemMessageW(w, id, msg, WPARAM(x), LPARAM(y)).0
 }
@@ -344,8 +351,6 @@ unsafe fn read(w: HWND) -> Result<Prefs, String> {
     )
 }
 thread_local! { static WARNING: Cell<bool> = const {Cell::new(false)}; }
-mod status;
-use status::refresh;
 
 unsafe fn apply(w: HWND) -> Result<(), String> {
     let mut p = read(w)?;
@@ -752,7 +757,3 @@ pub unsafe fn startup(main: HWND, auto: bool) {
         show(main)
     }
 }
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-pub use tests::{choose_test_driver, dialog_roundtrip, managed_dialog_test};

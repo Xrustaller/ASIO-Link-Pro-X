@@ -308,7 +308,7 @@ fn measure_gdi() {
             );
         }
         let cached = handles();
-        SURFACE.take();
+        surface::invalidate();
         let _ = GdiFlush();
         assert_eq!(handles() + 2, cached);
         let mut baseline = None;
@@ -329,7 +329,7 @@ fn measure_gdi() {
             }
             paint(win);
             let (_, w, h) = layout(win);
-            SURFACE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().size, (w, h)));
+            assert_eq!(surface::cached().unwrap().2, (w, h));
             let _ = GdiFlush();
             assert_eq!(handles(), *baseline.get_or_insert(handles()));
         }
@@ -344,10 +344,8 @@ pub(super) unsafe fn check_surface(win: HWND) {
     let render = || {
         let _ = InvalidateRect(Some(win), None, false);
         paint(win);
-        SURFACE.with_borrow(|slot| {
-            let surface = slot.as_ref().unwrap();
-            (surface.dc, surface.bitmap)
-        })
+        let (dc, bitmap, _) = surface::cached().unwrap();
+        (dc, bitmap)
     };
     let original = render();
     app(|a| a.begin(Pin(2, 0), None, (310, 250)));
@@ -375,7 +373,7 @@ pub(super) unsafe fn check_surface(win: HWND) {
     // Compare the repainted surface with a fresh one after removing the cable.
     let (l, w, h) = layout(win);
     with_canvas(win, Layout { w, h }, |dc| {
-        draw_scaled(dc, l, w, h);
+        surface::draw_scaled(dc, l, w, h);
         for y in (0..h).step_by(13) {
             for x in (0..w).step_by(17) {
                 assert_eq!(GetPixel(dc, x, y), GetPixel(original.0, x, y));
@@ -390,8 +388,8 @@ pub(super) unsafe fn check_surface(win: HWND) {
         WPARAM(144 | (144 << 16)),
         LPARAM((&rect as *const RECT) as isize),
     );
-    SURFACE.with_borrow(|s| assert!(s.is_none()));
+    assert!(surface::cached().is_none());
     render();
     proc(win, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
-    SURFACE.with_borrow(|s| assert!(s.is_none()));
+    assert!(surface::cached().is_none());
 }

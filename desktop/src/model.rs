@@ -1,3 +1,6 @@
+mod document;
+mod edit;
+
 use asio_link_core::oas::{Profile, Route};
 use asio_link_host::{
     catalog::{drivers, Entry, Preset},
@@ -297,5 +300,3 @@ impl App {
         self.measure()
     }
 }
-mod document;
-mod edit;

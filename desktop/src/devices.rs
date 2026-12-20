@@ -1,7 +1,15 @@
+mod clients;
+use clients::clients;
+mod network;
+use network::network;
+mod auxiliary;
+use auxiliary::{extra, read_profile};
+
 use super::*;
 use asio_link_core::oas::Document;
 use asio_link_host::{invite::Invite, media::net};
 use live::{Live, Network};
+use theme::popup as menu;
 pub const FLAC_TIMER: usize = 78;
 pub struct Finalizing {
     job: asio_link_host::media::Job,
@@ -141,8 +149,6 @@ pub(crate) fn control(op: impl FnOnce(&mut Live) -> Result<(), String>) -> Resul
     });
     result
 }
-mod clients;
-use clients::clients;
 unsafe fn record(win: HWND) -> Result<(), String> {
     if app(|a| a.finalizing.is_some()) {
         return Ok(());
@@ -180,8 +186,6 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     profiles::remember_recording(&path);
     Ok(())
 }
-mod network;
-use network::network;
 fn wdm_report(warnings: &[String], stats: Option<String>) -> String {
     let stats = stats.unwrap_or_else(|| {
         asio_link_host::tr!(
@@ -482,8 +486,6 @@ pub unsafe fn handle(win: HWND, act: Action) {
     }
 }
 
-mod auxiliary;
-use auxiliary::{extra, read_profile};
 unsafe fn keep_open(win: HWND) -> Result<(), String> {
     use asio_link_host::warm;
     let mut items = app(|a| {

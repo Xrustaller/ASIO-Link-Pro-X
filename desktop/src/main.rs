@@ -1,4 +1,8 @@
 #![windows_subsystem = "windows"]
+mod commands;
+mod surface;
+use commands::{action, close_window, discard, file};
+use surface::{paint, Surface};
 mod daw;
 mod devices;
 mod dialog_template;
@@ -43,325 +47,14 @@ unsafe fn layout(win: HWND) -> (Layout, i32, i32) {
         r.bottom.max(1),
     )
 }
-// The main window is owned by the UI thread. Cache only the drawing surface,
-// never the frame contents: meters and routes are rendered on every WM_PAINT.
-thread_local! {
-    static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
-}
-struct Surface {
-    dc: HDC,
-    bitmap: HBITMAP,
-    original: HGDIOBJ,
-    size: (i32, i32),
-}
-impl Surface {
-    unsafe fn new(screen: HDC, w: i32, h: i32) -> Option<Self> {
-        let dc = CreateCompatibleDC(Some(screen));
-        if dc.0.is_null() {
-            return None;
-        }
-        let bitmap = CreateCompatibleBitmap(screen, w, h);
-        if bitmap.0.is_null() {
-            let _ = DeleteDC(dc);
-            return None;
-        }
-        let original = SelectObject(dc, bitmap.into());
-        if original.0.is_null() {
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(dc);
-            return None;
-        }
-        Some(Self {
-            dc,
-            bitmap,
-            original,
-            size: (w, h),
-        })
-    }
-}
-impl Drop for Surface {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SelectObject(self.dc, self.original);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
 
-unsafe fn draw_scaled(dc: HDC, l: Layout, w: i32, h: i32) {
-    let _ = SetMapMode(dc, MM_ANISOTROPIC);
-    let _ = SetWindowExtEx(dc, l.w, l.h, None);
-    let _ = SetViewportExtEx(dc, w, h, None);
-    app(|a| draw(dc, l, a));
-    let _ = SetMapMode(dc, MM_TEXT);
-}
-unsafe fn paint(win: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let screen = BeginPaint(win, &mut ps);
-    let (l, w, h) = layout(win);
-    SURFACE.with_borrow_mut(|slot| {
-        if slot.as_ref().is_none_or(|s| s.size != (w, h)) {
-            *slot = Surface::new(screen, w, h);
-        }
-        if let Some(surface) = slot {
-            draw_scaled(surface.dc, l, w, h);
-            if BitBlt(screen, 0, 0, w, h, Some(surface.dc), 0, 0, SRCCOPY).is_ok() {
-                return;
-            }
-            *slot = None;
-        }
-        // Allocation or copy failed. Paint directly and retry buffering next frame.
-        draw_scaled(screen, l, w, h);
-    });
-    let _ = EndPaint(win, &ps);
-}
 unsafe fn alert(win: HWND, msg: &str) {
     parameter::notice(win, "ASIO Link Pro X", msg, false);
 }
 unsafe fn confirm(win: HWND, msg: &str) -> bool {
     parameter::notice(win, "ASIO Link Pro X", msg, true)
 }
-unsafe fn discard(win: HWND) -> bool {
-    !app(|a| a.dirty())
-        || confirm(
-            win,
-            asio_link_host::tr!(
-                "Продолжить без сохранения изменений?",
-                "Continue without saving changes?"
-            ),
-        )
-}
-unsafe fn file(win: HWND, mode: Action) {
-    let save = mode != Action::Open;
-    if mode != Action::SaveAs && !discard(win) {
-        return;
-    }
-    let mut buf = vec![0u16; 32768];
-    let filter: Vec<_> = if mode == Action::Create {
-        asio_link_host::tr!("Профиль OAS\0*.oas\0\0", "OAS profile\0*.oas\0\0")
-    } else if save {
-        asio_link_host::tr!(
-            "Профиль OAS\0*.oas\0Сессия ALP\0*.alp\0\0",
-            "OAS profile\0*.oas\0ALP session\0*.alp\0\0"
-        )
-    } else {
-        asio_link_host::tr!(
-            "Профиль или сессия\0*.oas;*.alp\0\0",
-            "Profile or session\0*.oas;*.alp\0\0"
-        )
-    }
-    .encode_utf16()
-    .collect();
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: win,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        Flags: OFN_EXPLORER
-            | OFN_NOCHANGEDIR
-            | OFN_PATHMUSTEXIST
-            | OFN_HIDEREADONLY
-            | if save {
-                OFN_NOTESTFILECREATE
-            } else {
-                OFN_FILEMUSTEXIST
-            },
-        lpstrTitle: if mode == Action::Create {
-            if asio_link_host::english() {
-                w!("Create profile")
-            } else {
-                w!("Создать профиль")
-            }
-        } else if save {
-            if asio_link_host::english() {
-                w!("Save a new copy")
-            } else {
-                w!("Сохранить новую копию")
-            }
-        } else {
-            if asio_link_host::english() {
-                w!("Open profile or session")
-            } else {
-                w!("Открыть профиль или сессию")
-            }
-        },
-        ..Default::default()
-    };
-    let ok = if save {
-        GetSaveFileNameW(&mut dialog)
-    } else {
-        GetOpenFileNameW(&mut dialog)
-    };
-    if !ok.as_bool() {
-        return;
-    }
-    let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
-    let mut path = PathBuf::from(OsString::from_wide(&buf[..n]));
-    if save && path.extension().is_none() {
-        path.set_extension(if dialog.nFilterIndex == 2 {
-            "ALP"
-        } else {
-            "OAS"
-        });
-    }
-    if let Err(e) = app(|a| {
-        match mode {
-            Action::Create => a.create_profile(&path),
-            Action::SaveAs => a.save_copy(&path),
-            _ => a.load(&path),
-        }
-        .map(|_| {
-            profiles::remember(a);
-            daw::saved(a);
-        })
-    }) {
-        alert(win, &e)
-    }
-}
-use theme::popup as menu;
-unsafe fn action(win: HWND, act: Action) {
-    use Action::*;
-    if app(|a| a.switching || (a.live.is_some() && matches!(act, Create | Source))) {
-        return;
-    }
-    match act {
-        ResetNetwork | ResetAsio | Devices | Record | Net(_) => devices::handle(win, act),
-        Flow => app(|a| {
-            a.flow = !a.flow;
-            a.hover_bus = None;
-        }),
-        Audio => live::toggle(win),
-        Tool => tool::show(win),
-        Update => updates::open(win),
-        Rack(id) => {
-            if let Err(e) = app(|a| a.show_pair(id)) {
-                alert(win, &e)
-            }
-        }
-        Profiles => profiles::choose(win),
-        Open | Create | SaveAs => file(win, act),
-        Save => {
-            if app(|a| a.path.is_none()) {
-                file(win, SaveAs)
-            } else if app(|a| a.dirty())
-                && confirm(
-                    win,
-                    &app(|a| {
-                        asio_link_host::local_format!(
-                            "Сохранить изменения в «{}»?",
-                            "Save changes to “{}”?",
-                            a.label()
-                        )
-                    }),
-                )
-            {
-                if let Err(e) = app(|a| a.save_current().map(|_| daw::saved(a))) {
-                    alert(win, &e)
-                }
-            }
-        }
-        Undo => app(|a| a.undo()),
-        Delete => app(|a| a.edit(-1)),
-        List => {
-            let names = app(|a| {
-                a.routes
-                    .iter()
-                    .copied()
-                    .map(|r| route_text(r, a.rack))
-                    .collect::<Vec<_>>()
-            });
-            if let Some(i) = menu(win, names) {
-                app(|a| {
-                    let r = a.routes[i];
-                    a.selected = Some(r);
-                })
-            }
-        }
-        Source => {
-            if let Some(i) = menu(
-                win,
-                [
-                    "ASIO IN",
-                    "WDM IN",
-                    "DAW OUT",
-                    asio_link_host::tr!("Выключить тест", "Disable test"),
-                ]
-                .map(String::from)
-                .to_vec(),
-            ) {
-                let n = if i == 3 {
-                    None
-                } else if let Some(j) =
-                    menu(win, (0..32).map(|n| src_label(Some(i * 32 + n))).collect())
-                {
-                    Some(i * 32 + j)
-                } else {
-                    return;
-                };
-                app(|a| {
-                    a.note.clear();
-                    a.source = n;
-                    a.measure()
-                })
-            }
-        }
-        Delay(4, _) => (),
-        Master(_) | Gain | Delay(..) => parameter::ask(win, act),
-        Map(g, k) => {
-            if let Some(i) = menu(
-                win,
-                vec![
-                    asio_link_host::tr!("Добавить связи 1–1", "Add 1–1 connections").into(),
-                    asio_link_host::tr!("Очистить банк…", "Clear bank…").into(),
-                ],
-            ) {
-                if i == 0
-                    || confirm(
-                        win,
-                        asio_link_host::tr!(
-                            "Очистить все связи этого банка?",
-                            "Clear all routes in this bank?"
-                        ),
-                    )
-                {
-                    app(|a| a.map(g, k, i == 1))
-                }
-            }
-        }
-    }
-    let _ = InvalidateRect(Some(win), None, false);
-}
-unsafe fn close_window(win: HWND) -> bool {
-    if app(|a| a.dirty())
-        && !confirm(
-            win,
-            asio_link_host::tr!("Выйти без сохранения?", "Exit without saving?"),
-        )
-    {
-        return false;
-    }
-    if app(|a| a.live.is_some()) {
-        live::stop(win)
-    }
-    tool::close();
-    if app(|a| {
-        if let Some(pending) = &mut a.finalizing {
-            pending.closing = true;
-            a.switching = true;
-            true
-        } else {
-            false
-        }
-    }) {
-        let _ = InvalidateRect(Some(win), None, false);
-        return true;
-    }
-    let _ = DestroyWindow(win);
-    true
-}
+
 #[cfg(test)]
 thread_local! { static REDRAW_REQUESTED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -422,11 +115,11 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => redraw(),
         WM_DISPLAYCHANGE => {
-            SURFACE.take();
+            surface::invalidate();
             redraw();
         }
         WM_DPICHANGED => {
-            SURFACE.take();
+            surface::invalidate();
             redraw();
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(
@@ -659,7 +352,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         asio_link_host::invite::RESUME_DAW => daw::resume(win, wp.0),
         WM_DESTROY => {
-            SURFACE.take();
+            surface::invalidate();
             tray::remove(win);
             PostQuitMessage(0)
         }
