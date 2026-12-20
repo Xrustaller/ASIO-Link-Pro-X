@@ -49,6 +49,53 @@ pub(super) struct ClientChannel {
     // u64 storage guarantees alignment for every ASIO sample type.
     data: [Vec<u64>; 2],
 }
+// ASIOTimeInfo flags are independent. Never read an unspecified field.
+const SYSTEM_TIME_VALID: u32 = 1;
+const SAMPLE_POSITION_VALID: u32 = 2;
+unsafe fn asio_counter(words: *const u32, index: usize) -> u64 {
+    // ASIOTimeStamp and ASIOSamples are high DWORD first on Windows.
+    (u64::from(words.add(index).read_unaligned()) << 32)
+        | u64::from(words.add(index + 1).read_unaligned())
+}
+
+enum CallbackClock {
+    Windows(u64),
+    Driver { stamp: u64, at: Instant },
+}
+impl CallbackClock {
+    fn update(
+        &mut self,
+        driver: Option<u64>,
+        now: Instant,
+        millis: impl FnOnce() -> u32,
+    ) -> (u64, bool) {
+        if let Some(stamp) = driver {
+            // Compare only genuine hardware timestamps, even across a gap
+            // of plain callbacks. A forward counter wrap is not a rollback.
+            let reset = match self {
+                Self::Driver {
+                    stamp: previous, ..
+                } => previous.wrapping_sub(stamp) as i64 > 1_000_000_000,
+                Self::Windows(_) => false,
+            };
+            *self = Self::Driver { stamp, at: now };
+            return (stamp, reset);
+        }
+        let stamp = match self {
+            Self::Windows(ms) => {
+                // Extend timeGetTime across its 32-bit rollover.
+                *ms += u64::from(millis().wrapping_sub(*ms as u32));
+                ms.wrapping_mul(1_000_000)
+            }
+            Self::Driver { stamp, at } => {
+                // Preserve the driver's epoch when timeInfo is temporarily absent.
+                stamp.wrapping_add(now.saturating_duration_since(*at).as_nanos() as u64)
+            }
+        };
+        (stamp, false)
+    }
+}
+
 pub(super) struct Client {
     pub channels: Vec<ClientChannel>,
     input: Matrix,
@@ -59,7 +106,7 @@ pub(super) struct Client {
     endpoint: Option<Endpoint>,
     peers: Vec<multi::Peer>,
     sample_position: u64,
-    last_stamp: Option<u64>,
+    clock: CallbackClock,
     pub(crate) ports: Option<media::Ports>,
     pub(crate) timing: Timing,
     pub(super) period: Option<Duration>,
@@ -80,33 +127,31 @@ impl Client {
         if self.input.render(f, source, &mut self.mix).is_err() {
             return;
         }
-        let stamp = if !t.is_null()
-            && (!self.peers.is_empty()
+        let peers = !self.peers.is_empty();
+        let words = t.cast::<u32>();
+        let flags = if !t.is_null()
+            && (peers
                 || self
                     .endpoint
                     .as_ref()
                     .is_some_and(|e| matches!(e.send, Transport::Native(_))))
         {
-            // ASIOTime.timeInfo.systemTime stores the high DWORD first.
-            let words = t.cast::<u32>();
-            (u64::from(words.add(6).read_unaligned()) << 32)
-                | u64::from(words.add(7).read_unaligned())
-        } else if self.endpoint.is_some() || !self.peers.is_empty() {
-            timeGetTime() as u64 * 1_000_000
+            words.add(12).read_unaligned()
         } else {
             0
         };
-        if self
-            .last_stamp
-            .replace(stamp)
-            .is_some_and(|prev| prev.saturating_sub(stamp) > 1_000_000_000)
-        {
-            let _ = RESET.compare_exchange(0, CLOCK_RESET, Ordering::AcqRel, Ordering::Acquire);
-        }
-        let position = if !self.peers.is_empty() && !t.is_null() {
-            let words = t.cast::<u32>();
-            (u64::from(words.add(8).read_unaligned()) << 32)
-                | u64::from(words.add(9).read_unaligned())
+        let stamp = if peers || self.endpoint.is_some() {
+            let driver = (flags & SYSTEM_TIME_VALID != 0).then(|| asio_counter(words, 6));
+            let (stamp, reset) = self.clock.update(driver, callback_start, || timeGetTime());
+            if reset {
+                let _ = RESET.compare_exchange(0, CLOCK_RESET, Ordering::AcqRel, Ordering::Acquire);
+            }
+            stamp
+        } else {
+            0
+        };
+        let position = if peers && flags & SAMPLE_POSITION_VALID != 0 {
+            asio_counter(words, 8)
         } else {
             self.sample_position
         };
@@ -559,7 +604,7 @@ impl Bridge {
             endpoint: None,
             peers: Vec::new(),
             sample_position: 0,
-            last_stamp: None,
+            clock: CallbackClock::Windows(0),
             ports: None,
             timing: Timing::default(),
             period: None,
@@ -1309,4 +1354,35 @@ mod tool_tests {
         t.add(256, 256, &input, &mut block);
         assert_eq!(block[..256], out[48256..48512]);
     }
+}
+
+#[test]
+fn callback_clock_rollovers_and_source_changes() {
+    let now = Instant::now();
+    let mut clock = CallbackClock::Windows(0);
+    let stamp = clock.update(None, now, || u32::MAX - 1);
+    assert_eq!(clock.update(None, now, || 1), (stamp.0 + 3_000_000, false));
+    // The device epoch can be much smaller than the Windows uptime.
+    assert_eq!(
+        clock.update(Some(2_000_000_000), now, || unreachable!()),
+        (2_000_000_000, false)
+    );
+    assert_eq!(
+        clock.update(None, now + Duration::from_secs(3), || unreachable!()),
+        (5_000_000_000, false)
+    );
+    assert_eq!(
+        clock.update(
+            Some(1_000_000_000),
+            now + Duration::from_secs(4),
+            || unreachable!()
+        ),
+        (1_000_000_000, false)
+    );
+    let mut clock = CallbackClock::Driver {
+        stamp: u64::MAX - 100,
+        at: now,
+    };
+    assert_eq!(clock.update(Some(25), now, || unreachable!()), (25, false));
+    assert_eq!(clock.update(Some(0), now, || unreachable!()), (0, false));
 }

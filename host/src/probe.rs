@@ -77,6 +77,8 @@ unsafe extern "system" fn sizes(
 }
 thread_local! {
     #[cfg(test)]
+    static WDM_STAMP: Cell<Option<u64>> = const { Cell::new(None) };
+    #[cfg(test)]
     static FAILED_TRANSFER: Cell<Option<u8>> = const { Cell::new(None) };
     static INPUT:Cell<Option<[i16;F]>>=const{Cell::new(None)};
     static PAUSED:Cell<bool>=const{Cell::new(false)};
@@ -98,6 +100,8 @@ impl vad::Port for MemoryPort {
             vad::TRANSFER if b.len() == HEADER + N * self.1 * 4 => (),
             _ => return Err(vad::Fault::Packet),
         }
+        #[cfg(test)]
+        WDM_STAMP.set(Some(u64::from_le_bytes(b[20..28].try_into().unwrap())));
         #[cfg(test)]
         if FAILED_TRANSFER.get() == Some(b[16]) {
             b[0x1c8..0x1cc].copy_from_slice(&1u32.to_le_bytes());
@@ -406,6 +410,7 @@ pub(crate) fn check_tool() {
             level: 256,
         })
         .unwrap();
+    check_callback_clock(&profile);
     let mut probe = Probe::new(Profile::parse(profile.bytes().to_vec()).unwrap()).unwrap();
     let key = probe.stream().add_realtime_peer().unwrap();
     let remote = super::multi::Remote::open(key, N, F, 48000., &profile).unwrap();
@@ -457,4 +462,64 @@ pub(crate) fn check_tool() {
         assert!(probe.measure(64).unwrap()[64] > 0.99);
         assert!(!probe.stream().poll().unwrap().reset);
     }
+}
+
+#[cfg(test)]
+fn check_callback_clock(profile: &Profile) {
+    let probe = Probe::new(Profile::parse(profile.bytes().to_vec()).unwrap()).unwrap();
+    let key = probe.stream().add_peer(0).unwrap();
+    let mut remote = super::multi::Remote::open(key, N, F, 48000., profile).unwrap();
+    let cb = unsafe { (*probe.device.get()).callback };
+    let mut block = |info: Option<(u32, u64, u64)>| {
+        WDM_STAMP.set(None);
+        unsafe {
+            if let Some((flags, ns, pos)) = info {
+                let mut time = [0u64; 20];
+                time[3] = ns.rotate_left(32);
+                time[4] = pos.rotate_left(32);
+                time[6] = flags as u64;
+                let ptr = time.as_mut_ptr().cast();
+                assert_eq!(((*cb).time)(ptr, 0, 1), ptr);
+            } else {
+                ((*cb).switch)(1, 1);
+            }
+        }
+        let mut received = None;
+        assert!(remote
+            .process(|b, _, _| received = Some((b.timestamp, b.position)))
+            .unwrap());
+        let (ns, pos) = received.unwrap();
+        assert_eq!(WDM_STAMP.take(), Some(ns));
+        (ns, pos, probe.stream().poll().unwrap().reset_reason)
+    };
+    let initial = block(Some((0, u64::MAX, u64::MAX)));
+    assert_eq!((initial.1, initial.2), (0, None));
+    assert_ne!(initial.0, u64::MAX);
+    let start = 12_000_000_000;
+    let pos = (1u64 << 32) + 123;
+    assert_eq!(block(Some((3, start, pos))), (start, pos, None));
+    let invalid = block(Some((4, 0, u64::MAX)));
+    assert_eq!(invalid.2, None);
+    assert_eq!(invalid.1, pos + 256);
+    assert!(invalid.0 >= start);
+    let plain = block(None);
+    assert_eq!((plain.1, plain.2), (pos + 512, None));
+    assert!(plain.0 >= invalid.0);
+    let position_only = block(Some((2, u64::MAX, u64::MAX - 127)));
+    assert_eq!((position_only.1, position_only.2), (u64::MAX - 127, None));
+    assert_eq!(
+        block(Some((1, start + 100_000_000, 42))),
+        (start + 100_000_000, 128, None)
+    );
+    assert_eq!(block(None).2, None);
+    assert_eq!(
+        block(Some((1, start - 2_000_000_000, 0))).2,
+        Some(ResetReason::Clock)
+    );
+    drop(remote);
+    let mut restarted = probe
+        .reopen(Profile::parse(profile.bytes().to_vec()).unwrap())
+        .unwrap();
+    assert!(restarted.measure(64).unwrap()[64] > 0.99);
+    assert!(!restarted.stream().poll().unwrap().reset);
 }

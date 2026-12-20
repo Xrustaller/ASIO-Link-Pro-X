@@ -76,6 +76,7 @@ def on_rate(hz):
 backend=None
 time_info=(U*40)()
 time_info[6:10]=[3,456,2,4]
+time_info[12]=3  # kSystemTimeValid | kSamplePositionValid
 time_ptr=c.addressof(time_info)
 fail=False
 @slot(19,c.POINTER(Buffer),I,I,c.POINTER(P))
