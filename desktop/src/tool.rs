@@ -578,7 +578,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
             asio_link_host::tr!("Включить NETWORK 2", "Enable NETWORK 2"),
         ),
     ] {
-        item(0x80, id, x, 192, 112, 13, cb, label);
+        item(0x80, id, x, 192, 104, 13, cb, label);
     }
     for (id, x, y, s) in [
         (
@@ -1506,6 +1506,15 @@ pub fn dialog_roundtrip() {
         }
         assert_eq!(read(w).unwrap(), Prefs::default());
         check_idle_refresh(w);
+        let tabs = [32, 25, 26].map(|id| {
+            let mut rect = RECT::default();
+            GetWindowRect(GetDlgItem(Some(w), id).unwrap(), &mut rect).unwrap();
+            rect
+        });
+        assert!(
+            tabs.windows(2).all(|pair| pair[0].right < pair[1].left),
+            "overlapping NETWORK / LOOPER / NETWORK 2 controls"
+        );
         let shown = |id| {
             let mut s = [0u16; 128];
             let n = GetDlgItemTextW(w, id, &mut s) as usize;
