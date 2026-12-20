@@ -1,0 +1,586 @@
+use super::*;
+#[inline(never)]
+pub(super) unsafe fn first_block_timeout(win: HWND) {
+    app(|a| {
+        let mut l = live::Live::simulated(a.profile.clone());
+        l.started = false;
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        a.live = Some(l);
+    });
+    live::start_ready(win);
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_ref().unwrap();
+        assert!(l.started && l.waiting().is_none());
+    });
+    std::thread::sleep(std::time::Duration::from_millis(3050));
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert!(
+            l.started && l.waiting().is_none(),
+            "no restart after missing first block"
+        );
+        assert_eq!(l.activity.blocks, 0);
+        // A first callback racing the poll cancels the pending timeout.
+        l.simulate_missing_blocks();
+        assert_eq!(l.pulse(32)[32], 1.);
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.blocks, 1);
+        assert!(l.waiting().is_none());
+        a.live = None;
+        a.live = Some(live::Live::simulated(daw::direct(32).main));
+    });
+    for i in 0..6 {
+        app(|a| a.live.as_mut().unwrap().simulate_missing_blocks());
+        live::tick(win, 71);
+        assert_eq!(app(|a| a.live.is_some()), i < 5);
+    }
+    app(|a| {
+        assert!(a.note.contains("нет блоков ASIO"), "{}", a.note);
+        a.probe = None;
+    });
+}
+
+#[inline(never)]
+pub(super) unsafe fn unstable_restarts(win: HWND) {
+    app(|a| a.live = Some(live::Live::simulated(daw::direct(32).main)));
+    for _ in 0..5 {
+        app(|a| assert!(a.live.as_mut().unwrap().mock().request_reset()));
+        live::tick(win, 71);
+    }
+    assert!(!app(|a| a.live.as_ref().unwrap().can_recover()));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    app(|a| {
+        a.live.as_mut().unwrap().pulse(0);
+    });
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.activity.blocks, 1);
+        assert!(!l.can_recover(), "one late block cleared the restart limit");
+        assert!(l.mock().request_reset());
+    });
+    live::tick(win, 71);
+    app(|a| {
+        assert!(a.live.is_none());
+        a.probe = None;
+    });
+}
+
+#[test]
+fn resume_after_cancel() {
+    let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") else {
+        return;
+    };
+    if std::env::var_os("ASIO_TEST_RESUME_EXE").is_none() {
+        // Run both the mock DAW and the modal desktop UI on a private desktop.
+        let status = std::process::Command::new(exe)
+            .current_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap(),
+            )
+            .args(["-B", "tests/daw_window.py"])
+            .env("ASIO_TEST_RESUME_EXE", std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    STATE.with(|s| *s.borrow_mut() = Some(App::new()));
+    unsafe {
+        hardware_reset(HWND::default(), std::path::Path::new(&exe), "resume");
+    }
+}
+
+#[inline(never)]
+pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str) {
+    use std::time::{Duration, Instant};
+    let marker =
+        std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
+    let mut child = std::process::Command::new(exe)
+        .args(["-B", "tests/client_com.py", mode])
+        .arg(&marker)
+        .current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(16);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app(|a| {
+        *a = App::new();
+        let _ = daw::load(a, child.id()).unwrap();
+        a.driver = Some(windows::core::GUID::new().unwrap());
+        a.profile = daw::direct(32).main;
+        a.profile
+            .set(asio_link_core::oas::Route {
+                group: 2,
+                bank: 0,
+                row: 2,
+                column: 2,
+                level: 256,
+            })
+            .unwrap();
+        a.profile
+            .set(asio_link_core::oas::Route {
+                group: 3,
+                bank: 1,
+                row: 2,
+                column: 7,
+                level: 256,
+            })
+            .unwrap();
+        let mut l = live::Live::simulated(a.profile.clone());
+        daw::publish(a, &mut l, false).unwrap();
+        a.live = Some(l);
+    });
+    if mode == "resume" {
+        let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("resume.oas");
+        let (original, expected) = app(|a| {
+            a.drivers = vec![asio_link_host::catalog::Entry {
+                id: a.driver.unwrap(),
+                name: "ASIO resume probe".into(),
+            }];
+            a.save_copy(&path).unwrap();
+            let original = a.encode(false).unwrap();
+            a.selected = a
+                .profile
+                .routes()
+                .find(|r| r.group == 3 && r.bank == 1 && r.row == 2 && r.column == 7);
+            a.edit(128);
+            assert!(a.dirty());
+            (original, a.encode(false).unwrap())
+        });
+        let win = create_window().unwrap();
+        assert_ne!(SetTimer(Some(win), daw::TIMER, 250, None), 0);
+        std::fs::remove_file(marker).unwrap();
+        let mut keys = Vec::new();
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                assert_ne!(msg.message, WM_QUIT);
+                DispatchMessageW(&msg);
+            }
+            app(|a| {
+                let Some(l) = a.live.as_mut() else { return };
+                let key = l.primary.as_ref().unwrap().key;
+                if l.stream().peer_status(key) == Some(1) && !keys.contains(&key) {
+                    let result = l.pulse(2);
+                    assert_eq!(result[32 + 7], 0.5);
+                    assert!((result[64 + 2] - 0.25).abs() < 0.0001);
+                    keys.push(key);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(keys.len(), 2);
+        app(|a| {
+            assert_eq!(a.encode(false).unwrap(), expected);
+            assert!(a.dirty() && !a.undo.is_empty());
+            assert_eq!(a.daw.as_ref().unwrap().pid, child.id());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            a.undo();
+            assert_eq!(a.encode(false).unwrap(), original);
+            assert!(!a.dirty());
+            a.live = None;
+        });
+        DestroyWindow(win).unwrap();
+        return;
+    }
+    std::fs::remove_file(marker).unwrap();
+    if mode == "switch" {
+        check_driver_switch(win, &mut child, deadline);
+        return;
+    }
+    for i in 0..5 {
+        while !app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        }) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("DAW exited before step {i}: {status:?}")
+            }
+            assert!(Instant::now() < deadline, "DAW timeout at step {i}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        app(|a| {
+            if i == 0 {
+                a.parameter(2, Some(16), 25.);
+            }
+            assert_eq!(a.delay(2, 1), 25.);
+            assert_eq!(a.profile.group_level(2), Some(256));
+            let l = a.live.as_mut().unwrap();
+            let input = if i % 2 == 0 { 2 } else { 34 };
+            let result = l.pulse(input);
+            assert_eq!(result[2], 1.);
+            assert_eq!(result[32 + 7], 0.5, "DAW output at {i}");
+            assert!((result[64 + 2] - 0.5).abs() < 0.0001, "MIX 02 at {i}");
+        });
+        live::tick(win, 71);
+        if i == 4 {
+            break;
+        }
+        app(|a| {
+            let p = a.live.as_mut().unwrap().mock();
+            match i {
+                0 => assert!(p.request_buffer_change()),
+                1 => p.request_rate(44100),
+                2 => assert!(p.request_reset()),
+                _ => {
+                    p.request_rate(48000);
+                    assert!(p.request_buffer_size(128));
+                    assert!(p.request_reset());
+                }
+            }
+        });
+        live::tick(win, 71);
+        app(|a| assert!(a.live.is_some() && live::daw_running(a), "{}", a.note));
+    }
+    assert!(child.wait().unwrap().success());
+    app(|a| {
+        a.live = None;
+        a.daw = None;
+    });
+    eprintln!("DAW hardware buffer, rate and reset recovery passed");
+}
+
+#[test]
+fn asymmetric_channel_layout() {
+    let mut a = App::new();
+    let l = Layout { w: 1000, h: 628 };
+    assert_eq!(a.count(1), 2);
+    for (inputs, outputs) in [(0, 64), (64, 0), (2, 8), (63, 4), (1, 1)] {
+        a.prefs.inputs = inputs;
+        a.prefs.outputs = outputs;
+        a.channels = inputs.max(outputs);
+        assert_eq!((a.count(6), a.count(7)), (inputs as u8, outputs as u8));
+        for g in ROWS {
+            for i in 0..a.count(g) {
+                let p = Pin(g, i);
+                let (x, y, r, b) = l.cell(p, &a);
+                assert!(x >= 0 && r <= l.w && b > y && r > x);
+                assert_eq!(l.pin(((x + r) / 2, (y + b) / 2), &a), Some(p));
+            }
+        }
+        a.map(2, 0, false);
+        assert_eq!(a.routes.len(), inputs.min(32));
+        a.map(2, 0, true);
+    }
+}
+
+#[inline(never)]
+pub(super) fn negotiation(exe: &std::path::Path) {
+    use asio_link_host::{invite::Invite, probe::Probe};
+    use std::time::{Duration, Instant};
+    let marker =
+        std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
+    let mut child = std::process::Command::new(exe)
+        .args(["-B", "tests/client_com.py", "negotiate"])
+        .arg(&marker)
+        .current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut probe = Probe::new(daw::direct(32).main).unwrap();
+    for expected in [Some((44100, 256)), Some((44100, 512)), None] {
+        let s = probe.stream();
+        let key = s.add_daw_configured(500, true, true).unwrap();
+        let ticket = Invite {
+            key,
+            rate: s.rate(),
+            frames: s.frames() as u32,
+            channels: 32,
+            profile: daw::direct(32),
+        }
+        .publish_daw(exe, child.id())
+        .unwrap();
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap()
+        }
+        if let Some(want) = expected {
+            loop {
+                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+                if let Some(req) = s.change_request(key, true) {
+                    assert_eq!(req, want);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            drop(ticket);
+            if want.1 == 512 {
+                assert!(probe.request_buffer_change())
+            } else {
+                probe.request_rate(want.0)
+            }
+            probe = probe.reopen(daw::direct(32).main).unwrap();
+        } else {
+            assert!(child.wait().unwrap().success());
+        }
+    }
+}
+
+#[inline(never)]
+pub(super) unsafe fn recovery_edges(win: HWND) {
+    use asio_link_host::{invite::Invite, multi::Remote};
+    let client = || {
+        let i = Invite::daw().unwrap();
+        Remote::open(
+            i.key,
+            i.channels as usize,
+            i.frames as usize,
+            i.rate,
+            &i.profile.main,
+        )
+        .unwrap()
+    };
+    app(|a| {
+        *a = App::new();
+        let _ = daw::load(a, std::process::id()).unwrap();
+        a.driver = Some(windows::core::GUID::new().unwrap());
+        a.profile = daw::direct(32).main;
+        let mut l = live::Live::simulated(daw::direct(32).main);
+        daw::publish(a, &mut l, false).unwrap();
+        let key = l.stream().add_peer(50).unwrap();
+        l.stream().peer_input(key, Some(true)).unwrap();
+        l.clients.push(
+            Invite {
+                key,
+                rate: 48000.,
+                frames: 256,
+                channels: 32,
+                profile: daw::direct(32),
+            }
+            .publish(&std::env::current_exe().unwrap())
+            .unwrap(),
+        );
+        a.live = Some(l);
+    });
+    // No reset while the DAW is unclaimed, paused, or just resuming.
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.daw_progress, Some((0, 0)));
+    });
+    click_reset(win, Action::ResetAsio, false);
+    let mut old = client();
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.daw_progress, Some((1, 0)));
+        old.pause();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.daw_progress, Some((3, 0)));
+        old.enable().unwrap();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert!(l.tick(&a.profile));
+        assert_eq!(old.take_notices(), 0);
+        use asio_link_host::multi::{DriverReply, DRIVER_NOTICE};
+        let key = l.primary.as_ref().unwrap().key;
+        let s = l.stream();
+        s.ask_driver(key).unwrap();
+        assert_eq!(old.take_notices(), DRIVER_NOTICE);
+        // An answer arriving after cancellation must not accept a later request.
+        old.answer_driver(|| {
+            assert_eq!(s.driver_reply(key, true).unwrap().0, DriverReply::Timeout);
+            s.ask_driver(key).unwrap();
+            true
+        });
+        assert_eq!(old.take_notices(), DRIVER_NOTICE);
+        assert_eq!(s.driver_reply(key, false).unwrap().0, DriverReply::Waiting);
+        old.answer_driver(|| true);
+        // A positive callback alone does not release the DAW's buffers.
+        assert_eq!(s.driver_reply(key, false).unwrap().0, DriverReply::Waiting);
+        assert_eq!(s.driver_reply(key, true).unwrap().0, DriverReply::Timeout);
+        old.release_driver();
+        assert_eq!(s.peer_status(key), Some(1));
+    });
+    click_reset(win, Action::ResetAsio, true);
+    assert_eq!(old.take_notices(), 8); // No audio callback was needed.
+    app(|a| {
+        assert!(a.live.as_mut().unwrap().mock().request_buffer_change());
+    });
+    live::tick(win, 71);
+    assert_eq!(old.take_events(), (8, 0, 512));
+    assert_eq!(Invite::current().unwrap().frames, 512);
+    let next = client();
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.clients.len(), 1);
+        assert!(l.stream().peer_input(l.clients[0].key, None).unwrap());
+        assert!(l.mock().request_reset()); // second reset before the first block
+    });
+    live::tick(win, 71);
+    assert_eq!(next.take_notices(), 8);
+    let starved = client();
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.activity.daw_progress, Some((1, 0)));
+        l.simulate_missing_blocks();
+        assert!(l.lost_row(1, std::time::Instant::now()));
+    });
+    live::tick(win, 71);
+    assert_eq!(starved.take_notices(), 8);
+    app(|a| {
+        assert!(a.live.as_ref().unwrap().waiting().is_some());
+        a.live = None;
+        a.daw = None;
+    });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    drop(listener);
+    app(|a| {
+        let mut l = live::Live::simulated(daw::direct(32).main);
+        let mut aux = empty_profile();
+        for (group, column) in [(5, 0), (4, 9)] {
+            aux.set(asio_link_core::oas::Route {
+                group,
+                bank: 0,
+                row: 0,
+                column,
+                level: 256,
+            })
+            .unwrap();
+        }
+        l.stream().secondary(Some(&aux)).unwrap();
+        l.secondary_profile = Some(aux);
+        l.start_network(true, live::Network::Input(addr, 0., false))
+            .unwrap();
+        l.start_network(true, live::Network::Output(addr, 48000, 24))
+            .unwrap();
+        assert!(l.mock().request_buffer_change());
+        a.live = Some(l);
+    });
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.stream().frames(), 512);
+        assert!(l.jobs[3].is_some() && l.jobs[4].is_some(), "{}", a.note);
+        l.pulse(0);
+        let received = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            l.mock().silence().unwrap()[9] > 0.99
+        });
+        assert!(received, "NETWORK 2 after buffer change: {}", a.note);
+        devices::finish(l, 3).unwrap();
+        devices::finish(l, 4).unwrap();
+        a.live = None;
+    });
+    eprintln!("Control-only reset, repeated reset, client invitations and network recovery passed");
+}
+
+#[inline(never)]
+pub(super) unsafe fn check_driver_switch(
+    win: HWND,
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) {
+    use windows::core::GUID;
+    let original = app(|a| {
+        a.path = None;
+        daw::saved(a);
+        a.driver.unwrap()
+    });
+    let replacement = GUID::new().unwrap();
+    app(|a| {
+        a.drivers = [original, GUID::zeroed(), replacement]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| asio_link_host::catalog::Entry {
+                id,
+                name: format!("Mock {i}"),
+            })
+            .collect();
+    });
+    let wait = || {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    for (i, pick) in [2, 1, 2, 0].into_iter().enumerate() {
+        while !app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        }) {
+            wait();
+        }
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            if i == 2 {
+                l.mock_open = Some(|probe| {
+                    std::thread::sleep(std::time::Duration::from_millis(3350));
+                    probe.request_rate(44100);
+                    probe.request_buffer_change()
+                });
+            } else if i == 3 {
+                l.mock_open = Some(|_| false);
+            }
+        });
+        tool::choose_test_driver(win, pick);
+        while app(|a| a.live.as_ref().and_then(|l| l.requested_driver()).is_some()) {
+            live::tick(win, 71);
+            wait();
+        }
+        if i == 3 {
+            app(|a| {
+                assert!(a.live.is_none() && !a.switching && a.failed_stream.is_some());
+                assert_eq!(daw::saved_driver(a), Some(replacement));
+            });
+            break;
+        }
+        while !app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        }) {
+            wait();
+        }
+        app(|a| {
+            assert_eq!(
+                a.driver,
+                Some(if i == 2 { replacement } else { original }),
+                "{}",
+                a.note
+            );
+            if i != 2 {
+                assert!(!a.note.is_empty());
+            }
+            daw::saved(a);
+            assert_eq!(daw::saved_driver(a), Some(original));
+            let l = a.live.as_mut().unwrap();
+            let block = l.pulse(2);
+            assert_eq!(block[32 + 7], 0.5);
+            assert!((block[64 + 2] - 0.5).abs() <= 1. / 32767.);
+        });
+        live::tick(win, 71);
+        app(|a| assert_eq!(daw::saved_driver(a), a.driver));
+    }
+    assert!(child.wait().unwrap().success());
+    app(|a| {
+        a.live = None;
+        a.daw = None;
+    });
+    eprintln!("DAW refusal, rollback, slow format change, MIX return and dual failure passed");
+}

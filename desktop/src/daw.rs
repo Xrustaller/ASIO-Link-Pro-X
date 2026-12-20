@@ -84,7 +84,12 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
     let Ok(data) = fs::read(session.snapshot(id)) else {
         return false;
     };
-    let Some((mut cfg, Some(saved))) = tool::Prefs::decode(&data) else {
+    let Some(tool::Snapshot {
+        prefs: mut cfg,
+        driver: Some(saved),
+        profile,
+    }) = tool::Prefs::decode(&data)
+    else {
         return false;
     };
     if !cfg.auto || saved != id {
@@ -105,7 +110,7 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
             a.note = format!("{} · {e}", path.display());
             return false;
         }
-        if a.driver != Some(id) || a.encode(false).as_deref().ok() != Some(&data[45..]) {
+        if a.driver != Some(id) || a.encode(false).as_deref().ok() != Some(profile) {
             a.note = asio_link_host::tr!(
                 "Профиль изменён · нажмите «Старт»",
                 "Profile changed · click Start"
@@ -114,7 +119,7 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
             return false;
         }
     } else {
-        a.restore_tool(&data[45..]);
+        a.restore_tool(profile);
     }
     a.drivers.iter().any(|entry| entry.id == id)
 }

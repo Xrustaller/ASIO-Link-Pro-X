@@ -1,0 +1,201 @@
+use super::*;
+#[inline(never)]
+unsafe fn negotiate(win: HWND) -> bool {
+    let request = app(|a| {
+        if a.switching || a.daw.is_none() {
+            return None;
+        }
+        let l = a.live.as_ref()?;
+        let key = l.primary.as_ref()?.key;
+        let allowed = l.started
+            && !l.looping
+            && l.jobs.iter().all(Option::is_none)
+            && !l.tone
+            && !l.through
+            && l.wave.is_none()
+            && l.clients.is_empty()
+            && !l.rejected
+            && !l.pending
+            && a.driver.is_some();
+        let change = l.stream().change_request(key, allowed)?;
+        let prior = (l.stream().rate() as u32, l.stream().frames());
+        let wdm = l.wdm;
+        let id = a.driver?;
+        a.switching = true;
+        Some((
+            Box::new(a.live.take().unwrap()),
+            change,
+            prior,
+            wdm,
+            id,
+            a.channels,
+            a.prefs.clone(),
+        ))
+    });
+    let Some((mut old, wanted, prior, wdm, id, channels, prefs)) = request else {
+        return false;
+    };
+    let awaiting_return = old.awaiting_return;
+    let warm = std::mem::take(&mut old.warm);
+    let initial = old.initial_flags;
+    drop(old);
+    let build = |(hz, frames)| -> Result<Box<Live>, String> {
+        let mut settings = prefs.clone();
+        settings.hz = hz;
+        settings.frames = frames;
+        let profile = app(|a| a.profile.clone());
+        let mut l = open(
+            win,
+            Preset {
+                id,
+                channels,
+                profile,
+            },
+            "ASIO",
+            wdm,
+            true,
+            settings,
+        )?;
+        if l.stream().rate() != hz as f64 || l.stream().frames() != frames {
+            return Err(
+                asio_link_host::tr!("Формат ASIO недоступен", "ASIO format unavailable").into(),
+            );
+        }
+        l.initial_flags = initial;
+        l.awaiting_return = awaiting_return;
+        app(|a| daw::attach(a, &mut l))?;
+        Ok(Box::new(l))
+    };
+    let next = build(wanted).or_else(|_| build(prior));
+    let running = next.is_ok();
+    app(|a| {
+        a.switching = false;
+        match next {
+            Ok(mut l) => {
+                l.warm = warm;
+                a.live = Some(*l);
+            }
+            Err(e) => a.note = e,
+        }
+    });
+    if !running {
+        let _ = KillTimer(Some(win), TIMER);
+        daw::needs_setup(win);
+        tray::set_running(win, false);
+    }
+    true
+}
+pub(super) fn stopped_message(why: &str, recording: bool) -> String {
+    if recording {
+        asio_link_host::local_format!(
+            "ASIO и запись остановлены · {why}",
+            "ASIO and recording stopped · {why}"
+        )
+    } else {
+        asio_link_host::local_format!("ASIO остановлен · {why}", "ASIO stopped · {why}")
+    }
+}
+
+pub unsafe fn tick(win: HWND, id: usize) {
+    if id != TIMER {
+        return;
+    }
+    if app(|a| {
+        a.live
+            .as_ref()
+            .and_then(|l| l.jobs[0].as_ref())
+            .is_some_and(|job| job.status() == 3)
+    }) {
+        if let Err(e) = devices::control(|l| devices::stop_record(win, l)) {
+            app(|a| a.note = format!("FLAC · {e}"));
+        }
+    }
+    if let Some(result) = app(|a| a.live.as_mut()?.poll_driver()) {
+        match result {
+            Ok(id) => reopen(
+                win,
+                asio_link_host::tr!("смена драйвера", "driver change"),
+                Some(id),
+            ),
+            Err(msg) => app(|a| {
+                a.note = msg.into();
+                if let Some(l) = a.live.as_mut() {
+                    l.driver_error = Some(msg.into());
+                }
+            }),
+        }
+        tool::driver_finished();
+        let _ = InvalidateRect(Some(win), None, false);
+        return;
+    }
+    if negotiate(win) {
+        return;
+    }
+    let event = app(|a| {
+        let live = a.live.as_mut()?;
+        if live.tick(&a.profile) {
+            // Opening hardware and publishing an invitation do not prove
+            // that the DAW accepted the new format and returned audio.
+            if live.awaiting_return && live.activity.daw_progress.is_some_and(|(_, done)| done > 0)
+            {
+                live.awaiting_return = false;
+                daw::saved(a);
+            }
+            return None;
+        }
+        let reason = live.activity.reset_reason;
+        Some((
+            reason,
+            reason.is_some() && live.can_recover(),
+            live.wdm,
+            live.jobs[0].is_some(),
+        ))
+    });
+    if let Some((reason, retry, wdm, recording)) = event {
+        let why = match reason {
+            Some(ResetReason::Stalled) => asio_link_host::tr!("нет блоков ASIO", "no ASIO blocks"),
+            Some(ResetReason::Wdm) => {
+                asio_link_host::tr!("потеряна связь с ASIOVADPRO", "ASIOVADPRO disconnected")
+            }
+            Some(ResetReason::Clock) => {
+                asio_link_host::tr!("сбой синхронизации", "clock discontinuity")
+            }
+            Some(ResetReason::Rate) => {
+                asio_link_host::tr!("изменилась частота", "sample rate changed")
+            }
+            Some(ResetReason::Buffer) => {
+                asio_link_host::tr!("изменился размер буфера", "buffer size changed")
+            }
+            Some(ResetReason::Driver) => {
+                asio_link_host::tr!("драйвер запросил сброс", "driver requested a reset")
+            }
+            None => asio_link_host::tr!("ошибка опроса ASIO", "ASIO polling failed"),
+        };
+        if retry {
+            let interrupted = app(|a| {
+                a.live
+                    .as_ref()
+                    .is_some_and(|l| l.requested_driver().is_some())
+            });
+            reopen(win, why, None);
+            if interrupted {
+                tool::driver_finished();
+            }
+        } else {
+            stop(win);
+            app(|a| {
+                a.failed_stream = Some(wdm);
+                a.note = stopped_message(why, recording);
+            });
+        }
+    }
+    tray::set_running(
+        win,
+        app(|a| {
+            a.live
+                .as_ref()
+                .is_some_and(|l| l.started && l.waiting().is_none())
+        }),
+    );
+    let _ = InvalidateRect(Some(win), None, false);
+}

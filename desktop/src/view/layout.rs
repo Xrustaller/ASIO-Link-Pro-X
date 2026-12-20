@@ -1,0 +1,284 @@
+use super::*;
+impl Layout {
+    pub fn route_menu(self, xy: Pt, a: &App) -> bool {
+        a.preview.is_none()
+            && !a.routes.is_empty()
+            && inside(xy, (14, self.top(0, a), self.w - 14, self.top(7, a)))
+            && self.pin(xy, a).is_none()
+            && self.wire(xy, a).is_none()
+            && !self.controls(a).iter().any(|c| inside(xy, c.0))
+    }
+    pub(super) fn top(self, i: i32, a: &App) -> i32 {
+        let expanded = a.tab_visible(a.tab());
+        let rows = if expanded { 7 } else { 5 };
+        let bar = if a.prefs.tabs().next().is_some() {
+            40
+        } else {
+            0
+        };
+        let i = i.min(rows);
+        99 + (self.h - 169 - bar) * i / rows
+            + 13 * (i32::from(i > 0) + i32::from(i > 4))
+            + bar * i32::from(i >= 5)
+    }
+    pub(super) fn row(self, g: u32, a: &App) -> (i32, i32) {
+        let i = ROWS.iter().position(|&x| x == g).unwrap() as i32;
+        let strip = i == 4 && a.prefs.tabs().next().is_some();
+        (self.top(i, a), self.top(i + 1, a) - 40 * i32::from(strip))
+    }
+    pub(super) fn rows(a: &App) -> impl Iterator<Item = u32> {
+        ROWS.into_iter()
+            .take(if a.tab_visible(a.tab()) { 7 } else { 5 })
+    }
+    pub(super) fn x(self, i: i32) -> i32 {
+        16 + (self.w - 32) * i / 32
+    }
+    pub(crate) fn cell(self, p: Pin, a: &App) -> Area {
+        let i = p.1 as i32;
+        let n = match p.0 {
+            2 | 3 => 32,
+            4 | 5 if a.tab() != 6 => 32,
+            1 => a.count(1).max(a.channels as u8).max(16),
+            _ => a.count(p.0).max(8),
+        };
+        let x = |k| 16 + (self.w - 32) * k / i32::from(n);
+        let (y, z) = self.row(p.0, a);
+        (
+            x(i) + 1,
+            y + 25,
+            x(i + 1) - 1,
+            z - if matches!(p.0, 2 | 3) { 32 } else { 6 },
+        )
+    }
+    pub(super) fn dot(self, p: Pin, a: &App) -> Pt {
+        let (l, t, r, b) = self.cell(p, a);
+        (
+            (l + r) / 2,
+            if matches!(p.0, 3 | 5 | 6) {
+                t + 5
+            } else {
+                b - 6
+            },
+        )
+    }
+    pub fn pin(self, xy: Pt, a: &App) -> Option<Pin> {
+        for g in Layout::rows(a) {
+            if a.preview.is_some() && matches!(g, 4 | 5) {
+                continue;
+            }
+            for i in 0..a.count(g) {
+                let p = Pin(g, i);
+                if inside(xy, self.cell(p, a)) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    pub(super) fn shown(self, r: Route, a: &App) -> bool {
+        a.flow
+            && !((a.preview.is_some() || !a.tab_visible(a.tab())) && matches!(r.group, 4 | 5))
+            && ends(r).iter().all(|p| p.1 < a.count(p.0))
+    }
+    pub fn wire(self, xy: Pt, a: &App) -> Option<(Route, Pin)> {
+        let mut best = None;
+        let mut distance = 5.0;
+        for &r in &a.routes {
+            if !self.shown(r, a) {
+                continue;
+            }
+            let [p, q] = ends(r);
+            let (x, y) = self.dot(p, a);
+            let (u, v) = self.dot(q, a);
+            let (dx, dy) = ((u - x) as f64, (v - y) as f64);
+            let (mx, my) = ((xy.0 - x) as f64, (xy.1 - y) as f64);
+            let t = ((mx * dx + my * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+            let d = (mx - t * dx).hypot(my - t * dy);
+            if d < distance || (Some(r) == a.selected && d < 5.) {
+                best = Some((r, if t < 0.5 { p } else { q }));
+                distance = d;
+                if Some(r) == a.selected {
+                    break;
+                }
+            }
+        }
+        best
+    }
+    pub fn controls(self, a: &App) -> Vec<(Area, Action, String, bool)> {
+        use Action::*;
+        let w = self.w;
+        let h = self.h;
+        let idle = a.live.is_none() && !a.switching;
+        let primary = a.live.as_ref().filter(|l| l.primary.is_some());
+        let mut c = vec![
+            (
+                (58, 10, 180, 43),
+                Tool,
+                asio_link_host::tr!("Настройки  F4", "Settings  F4").into(),
+                !a.switching,
+            ),
+            (
+                (14, 59, 126, 88),
+                Devices,
+                asio_link_host::tr!("Устройства ▾", "Devices ▾").into(),
+                !a.switching,
+            ),
+            (
+                (134, 59, 171, 88),
+                Record,
+                String::new(),
+                a.live.is_some() && a.finalizing.is_none(),
+            ),
+            (
+                (w - 170, 9, w - 16, 44),
+                Audio,
+                if a.switching {
+                    asio_link_host::tr!("Ожидание…", "Waiting…")
+                } else if crate::live::daw_running(a) {
+                    "●  DAW"
+                } else if a.live.as_ref().is_some_and(|l| !l.started) {
+                    asio_link_host::tr!("▶  Старт", "▶  Start")
+                } else if a.live.is_some() {
+                    asio_link_host::tr!("■  Стоп", "■  Stop")
+                } else {
+                    asio_link_host::tr!("▶  Старт", "▶  Start")
+                }
+                .into(),
+                crate::live::can_toggle(a),
+            ),
+            ((w - 146, 59, w - 109, 88), SaveAs, String::new(), true),
+            (
+                (179, 59, w - 197, 88),
+                Profiles,
+                format!("{}{}", if a.dirty() { "●  " } else { "" }, a.label()),
+                !a.switching,
+            ),
+            ((w - 189, 59, w - 152, 88), Save, String::new(), a.dirty()),
+            ((w - 96, 59, w - 59, 88), Flow, String::new(), !a.switching),
+            (
+                (w - 53, 59, w - 16, 88),
+                Undo,
+                String::new(),
+                !a.undo.is_empty(),
+            ),
+        ];
+        if let Some(r) = a.selected {
+            c.push((
+                (w - 217, h - 36, w - 16, h - 8),
+                Gain,
+                asio_link_host::local_format!("Уровень  {}    ▾", "Level  {}    ▾", db(r.level)),
+                true,
+            ))
+        }
+        if let Some(tag) = crate::updates::available() {
+            c.push((
+                (w - 530, 10, w - 385, 43),
+                Update,
+                format!("↑  {tag}"),
+                !a.switching,
+            ));
+        }
+        if let Some(live) = primary {
+            let ready = live.started
+                && !a.switching
+                && live.requested_driver().is_none()
+                && matches!(live.activity.daw_progress, Some((1, _)));
+            c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), ready));
+        }
+        let y = self.row(4, a).0;
+        let mut counts = [0usize; 3];
+        for (id, _) in a.tab_routes() {
+            counts[usize::from((id - 4) / 2)] += 1;
+        }
+        for (i, (id, label)) in a.prefs.tabs().enumerate() {
+            let x = 16 + i as i32 * 156;
+            let n = counts[usize::from((id - 4) / 2)];
+            c.push((
+                (x, y - 33, x + 150, y - 4),
+                Rack(id),
+                if n == 0 {
+                    label.into()
+                } else {
+                    format!("{label}   ·   {n}")
+                },
+                !a.switching && a.tab() != id && (a.has_pair(id) || idle),
+            ));
+        }
+        for g in 1..=if a.tab_visible(a.tab()) { 5 } else { 3 } {
+            let (y, z) = self.row(g, a);
+            if matches!(g, 4 | 5) && a.preview.is_some() {
+                continue;
+            }
+            c.push((
+                (w - 302, y + 2, w - 208, y + 23),
+                Master(g),
+                db(a.profile.group_level(g).unwrap()),
+                true,
+            ));
+            for k in 0..2 {
+                let x = w - 202 + 96 * k;
+                c.push((
+                    (x, y + 2, x + 90, y + 23),
+                    Map(g, k as u8),
+                    if k == 0 {
+                        "IN MIX   ▾"
+                    } else {
+                        "OUT MIX   ▾"
+                    }
+                    .into(),
+                    true,
+                ))
+            }
+            if matches!(g, 4 | 5) && a.tab() != 6 && a.preview.is_none() {
+                let job = a
+                    .live
+                    .as_ref()
+                    .and_then(|l| l.jobs[(g - 3) as usize].as_ref());
+                if g == 4 {
+                    let delay = a.delay(4, 0);
+                    c.push((
+                        (w - 441, y + 2, w - 344, y + 23),
+                        Delay(4, 0),
+                        format!("{delay:.1} ms"),
+                        delay.is_finite(),
+                    ));
+                    c.push((
+                        (w - 340, y + 2, w - 308, y + 23),
+                        ResetNetwork,
+                        "R".into(),
+                        !a.switching && delay.is_finite() && job.is_some_and(|j| j.status() == 1),
+                    ));
+                }
+                let label = match job {
+                    Some(j) if j.lost() != 0 => asio_link_host::tr!("Потери · стоп", "Loss · stop"),
+                    Some(j) if j.status() == 3 => {
+                        asio_link_host::tr!("Ошибка · стоп", "Error · stop")
+                    }
+                    Some(j) if j.status() == 1 => asio_link_host::tr!("● Стоп", "● Stop"),
+                    Some(_) => asio_link_host::tr!("Ожидание · стоп", "Waiting · stop"),
+                    None => asio_link_host::tr!("Сеть выкл. ▾", "Offline ▾"),
+                };
+                c.push(((w - 158, y + 28, w - 20, z - 9), Net(g), label.into(), true))
+            }
+            if matches!(g, 2 | 3) {
+                let count = 32 / i32::from(a.wdm_width());
+                let step = 32 / count;
+                for j in 0..count {
+                    let x = self.x(j * step);
+                    let d = a.delay(g, j as usize);
+                    c.push((
+                        (x, z - 31, self.x((j + 1) * step), z - 1),
+                        Delay(g, j as usize),
+                        if d.is_finite() {
+                            format!("{}ms", (d * 100.).round() / 100.)
+                        } else {
+                            "—".into()
+                        },
+                        true,
+                    ))
+                }
+            }
+        }
+        c
+    }
+}

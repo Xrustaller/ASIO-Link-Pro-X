@@ -1,0 +1,397 @@
+use super::*;
+pub(crate) unsafe fn preview(win: HWND, path: PathBuf) {
+    capture(win, path, win == tool::window());
+}
+pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
+    let (w, h) = if is_dialog {
+        let mut r = RECT::default();
+        GetWindowRect(win, &mut r).unwrap();
+        (r.right - r.left, r.bottom - r.top)
+    } else {
+        (1180, 704)
+    };
+    let screen = GetDC(Some(win));
+    let dc = CreateCompatibleDC(Some(screen));
+    let bitmap = CreateCompatibleBitmap(screen, w, h);
+    let old = SelectObject(dc, bitmap.into());
+    if is_dialog {
+        SendMessageW(
+            win,
+            WM_PRINT,
+            Some(WPARAM(dc.0 as usize)),
+            Some(LPARAM(
+                (PRF_NONCLIENT | PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize,
+            )),
+        );
+    } else {
+        app(|a| draw(dc, Layout { w, h }, a));
+    }
+    let _ = SelectObject(dc, old);
+    let mut info = BITMAPINFO::default();
+    let mut pixels = vec![0u8; 54 + (w * h * 4) as usize];
+    let len = pixels.len() as u32;
+    pixels[0..2].copy_from_slice(b"BM");
+    for (i, v) in [
+        (2, len),
+        (10, 54),
+        (14, 40),
+        (18, w as u32),
+        (22, h as u32),
+        (26, 0x200001),
+    ] {
+        pixels[i..i + 4].copy_from_slice(&v.to_le_bytes())
+    }
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: 40,
+        biWidth: w,
+        biHeight: h,
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    assert_eq!(
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            h as u32,
+            Some(pixels[54..].as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS
+        ),
+        h
+    );
+    std::fs::write(path, pixels).unwrap();
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    ReleaseDC(Some(win), screen);
+}
+pub(super) unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(HDC)) {
+    let screen = GetDC(Some(win));
+    let dc = CreateCompatibleDC(Some(screen));
+    let bitmap = CreateCompatibleBitmap(screen, layout.w, layout.h);
+    let old = SelectObject(dc, bitmap.into());
+    check(dc);
+    let _ = SelectObject(dc, old);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    ReleaseDC(Some(win), screen);
+}
+#[test]
+fn undo_keeps_last_twenty_changes() {
+    let mut a = App::new();
+    let mut expected = Vec::new();
+    for step in 0..200 {
+        if step >= 180 {
+            expected.push(a.profile.bytes().to_vec());
+        }
+        let pair = step % 16;
+        a.knob = Some(Knob {
+            group: 2,
+            pair: Some(pair),
+            initial: a.delay(2, pair),
+            y: 0,
+        });
+        a.turn(-3);
+        a.finish_turn(false);
+    }
+    let bytes: usize = a.undo.iter().map(|(_, snapshot)| snapshot.len()).sum();
+    assert_eq!(bytes, 20 * 5 * SIZE);
+    assert_eq!(a.undo.len(), 20);
+    for snapshot in expected.iter().rev() {
+        a.undo();
+        assert_eq!(a.profile.bytes(), snapshot);
+    }
+    assert!(a.undo.is_empty());
+    a.undo();
+    assert_eq!(a.profile.bytes(), &expected[0]);
+
+    // Route edits and adding a rack share the same history.
+    for _ in 0..20 {
+        a.toggle_sync();
+    }
+    a.map(2, 0, false);
+    assert_eq!(a.undo.len(), 20);
+    a.show_pair(6).unwrap();
+    assert_eq!(a.undo.len(), 20);
+    a.undo();
+    assert!(!a.has_pair(6));
+    a.undo();
+    assert_eq!(a.profile.bytes(), &expected[0]);
+}
+
+#[test]
+fn rack_visibility() {
+    let mut a = App::new();
+    let layout = Layout { w: 1180, h: 704 };
+    let mut tabs = layout
+        .controls(&a)
+        .into_iter()
+        .filter(|c| matches!(c.1, Action::Rack(_)));
+    assert!(tabs.next().unwrap().1 == Action::Rack(4));
+    assert!(tabs.next().is_none());
+    a.prefs.network = false;
+    a.prefs.looper = true;
+    a.sync_tabs();
+    assert!(!a.has_pair(6));
+    assert!(layout
+        .controls(&a)
+        .iter()
+        .any(|c| c.1 == Action::Rack(6) && c.3));
+    a.show_pair(6).unwrap();
+    a.show_pair(8).unwrap();
+    let bytes = a.encode(false).unwrap();
+    for mask in 0..8 {
+        a.prefs.network = mask & 1 != 0;
+        a.prefs.looper = mask & 2 != 0;
+        a.prefs.net2 = mask & 4 != 0;
+        a.sync_tabs();
+        let controls = layout.controls(&a);
+        let tabs = controls
+            .iter()
+            .filter_map(|c| match c.1 {
+                Action::Rack(id) => Some((id, c.0 .0)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected = [4, 6, 8]
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(tabs.iter().map(|t| t.0).collect::<Vec<_>>(), expected);
+        for (i, (_, x)) in tabs.iter().enumerate() {
+            assert_eq!(*x, 16 + i as i32 * 156);
+        }
+        assert_eq!(a.tab_visible(a.tab()), mask != 0);
+        let bottom = layout.cell(Pin(3, 0), &a).3;
+        assert_eq!(bottom == layout.h - 44 - 32, mask == 0);
+        if mask == 0 {
+            assert!(!controls.iter().any(|c| matches!(
+                c.1,
+                Action::Net(_)
+                    | Action::ResetNetwork
+                    | Action::Master(4 | 5)
+                    | Action::Map(4 | 5, _)
+            )));
+            assert!(layout.pin((24, bottom - 5), &a) == Some(Pin(3, 0)));
+        }
+        assert_eq!(a.encode(false).unwrap(), bytes);
+    }
+}
+pub(super) unsafe fn channel_indicators(win: HWND) {
+    let layout = Layout { w: 1180, h: 704 };
+    with_canvas(win, layout, |dc| {
+        app(|a| {
+            let hover = a.hover.take();
+            let note = std::mem::take(&mut a.note);
+            let yellow = || {
+                (layout.h - 40..layout.h - 4).any(|y| {
+                    (17..320).any(|x| {
+                        // GDI may blend every glyph pixel with the background.
+                        let [r, g, b, _] = GetPixel(dc, x, y).0.to_le_bytes();
+                        r > 170 && g > 120 && g < 215 && b < 120
+                    })
+                })
+            };
+            a.live
+                .as_mut()
+                .unwrap()
+                .policy_warnings
+                .push("SOUND++ 15 · WDM · 0x80070005".into());
+            draw(dc, layout, a);
+            assert!(yellow(), "missing Windows Audio warning");
+            a.live.as_mut().unwrap().policy_warnings.clear();
+            draw(dc, layout, a);
+            assert!(!yellow(), "stale Windows Audio warning");
+            a.note = note;
+            a.hover = hover;
+            a.live.as_mut().unwrap().simulate_indicators();
+            draw(dc, layout, a);
+            let contains = |a: &App, pin, ink| {
+                let (x, y, r, b) = layout.cell(pin, a);
+                (y..b).any(|j| (x..r).any(|i| GetPixel(dc, i, j) == view::color(ink)))
+            };
+            assert!(contains(a, Pin(7, 0), 0xff394d));
+            assert!(!contains(a, Pin(7, 1), 0xff394d));
+            assert!(contains(a, Pin(2, a.wdm_width()), 0xff5264));
+            assert!(contains(a, Pin(2, a.wdm_width() + 1), 0xff5264));
+            assert!(!contains(a, Pin(2, 0), 0xff5264));
+            let preview = a.preview;
+            let net2 = std::mem::replace(&mut a.prefs.net2, true);
+            for (tab, hot) in [(None, 0), (Some(8), 1)] {
+                a.preview = tab;
+                draw(dc, layout, a);
+                assert!(contains(a, Pin(5, hot), 0xff394d));
+                assert!(!contains(a, Pin(5, 1 - hot), 0xff394d));
+            }
+            a.preview = preview;
+            a.prefs.net2 = net2;
+        })
+    });
+    if let Some(path) = std::env::var_os("ASIO_INDICATORS") {
+        preview(win, path.into());
+    }
+}
+#[test]
+#[ignore = "local GDI timing, run in isolation"]
+fn measure_gdi() {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let cpu = || {
+            let mut k = FILETIME::default();
+            let mut u = FILETIME::default();
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut k,
+                &mut u,
+            )
+            .unwrap();
+            let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+            (ticks(k) + ticks(u)) / 10
+        };
+        let handles = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        STATE.with(|s| *s.borrow_mut() = Some(App::example()));
+        let win = create_window().unwrap();
+        assert!(!IsWindowVisible(win).as_bool());
+        for case in ["idle", "64ch", "drag", "duplicate"] {
+            app(|a| {
+                a.channels = if case == "idle" { 32 } else { 64 };
+                a.drag = None;
+                if matches!(case, "drag" | "duplicate") {
+                    a.begin(Pin(2, 0), None, (30, 180));
+                }
+            });
+            for _ in 0..5 {
+                let _ = InvalidateRect(Some(win), None, false);
+                paint(win);
+            }
+            let _ = GdiFlush();
+            let before = handles();
+            let mut times = [0; 5];
+            let mut paints = 0;
+            for t in &mut times {
+                let start = cpu();
+                for i in 0..80 {
+                    REDRAW_REQUESTED.set(false);
+                    if matches!(case, "drag" | "duplicate") {
+                        let x = if case == "drag" { 40 + i * 6 } else { 200 };
+                        proc(win, WM_MOUSEMOVE, WPARAM(1), LPARAM(x | (300 << 16)));
+                    } else if case == "64ch" {
+                        let _ = InvalidateRect(Some(win), None, false);
+                    }
+                    if case == "64ch" || REDRAW_REQUESTED.get() {
+                        paint(win);
+                        paints += 1;
+                    }
+                }
+                let _ = GdiFlush();
+                *t = cpu() - start;
+            }
+            assert_eq!(
+                paints,
+                match case {
+                    "idle" => 0,
+                    "duplicate" => 1,
+                    _ => 400,
+                }
+            );
+            assert_eq!(handles(), before);
+            times.sort_unstable();
+            println!(
+                "GDI {case} paints {paints} cpu_us/80 {times:?} handles {before} -> {} peak {}",
+                handles(),
+                GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS_PEAK)
+            );
+        }
+        let cached = handles();
+        SURFACE.take();
+        let _ = GdiFlush();
+        assert_eq!(handles() + 2, cached);
+        let mut baseline = None;
+        for i in 0..24 {
+            SetWindowPos(
+                win,
+                None,
+                0,
+                0,
+                1100 + i * 5,
+                720 + i,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+            if i == 0 {
+                let _ = GdiFlush();
+                println!("GDI after SetWindowPos, before paint {}", handles());
+            }
+            paint(win);
+            let (_, w, h) = layout(win);
+            SURFACE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().size, (w, h)));
+            let _ = GdiFlush();
+            assert_eq!(handles(), *baseline.get_or_insert(handles()));
+        }
+        DestroyWindow(win).unwrap();
+        let _ = GdiFlush();
+        assert_eq!(handles() + 2, baseline.unwrap());
+        println!("GDI destroyed {}", handles());
+    }
+}
+
+pub(super) unsafe fn check_surface(win: HWND) {
+    let render = || {
+        let _ = InvalidateRect(Some(win), None, false);
+        paint(win);
+        SURFACE.with_borrow(|slot| {
+            let surface = slot.as_ref().unwrap();
+            (surface.dc, surface.bitmap)
+        })
+    };
+    let original = render();
+    app(|a| a.begin(Pin(2, 0), None, (310, 250)));
+    assert_eq!(render(), original);
+    for (x, expected) in [(450, true), (450, false), (480, true)] {
+        REDRAW_REQUESTED.set(false);
+        proc(win, WM_MOUSEMOVE, WPARAM(1), LPARAM(x | (300 << 16)));
+        assert_eq!(REDRAW_REQUESTED.get(), expected);
+    }
+    app(|a| {
+        a.drag = None;
+        a.selected = None;
+        a.knob = Some(Knob {
+            group: 2,
+            pair: Some(0),
+            initial: a.delay(2, 0),
+            y: 0,
+        });
+        assert!(!a.turn(1));
+        assert!(a.turn(-6));
+        assert!(!a.turn(-7));
+        a.finish_turn(true);
+    });
+    assert_eq!(render(), original);
+    // Compare the repainted surface with a fresh one after removing the cable.
+    let (l, w, h) = layout(win);
+    with_canvas(win, Layout { w, h }, |dc| {
+        draw_scaled(dc, l, w, h);
+        for y in (0..h).step_by(13) {
+            for x in (0..w).step_by(17) {
+                assert_eq!(GetPixel(dc, x, y), GetPixel(original.0, x, y));
+            }
+        }
+    });
+    let mut rect = RECT::default();
+    GetWindowRect(win, &mut rect).unwrap();
+    proc(
+        win,
+        WM_DPICHANGED,
+        WPARAM(144 | (144 << 16)),
+        LPARAM((&rect as *const RECT) as isize),
+    );
+    SURFACE.with_borrow(|s| assert!(s.is_none()));
+    render();
+    proc(win, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+    SURFACE.with_borrow(|s| assert!(s.is_none()));
+}

@@ -1,0 +1,248 @@
+use super::*;
+pub unsafe fn choose_test_driver(main: HWND, index: usize) {
+    let w = create(main).unwrap();
+    assert!(IsWindowEnabled(GetDlgItem(Some(w), 10).unwrap()).as_bool());
+    send(w, 10, CB_SETCURSEL, index + 1, 0);
+    refresh(w);
+    assert!(WARNING.get());
+    command(w, main, 1).unwrap();
+    refresh(w);
+    for id in [1, 10, 50] {
+        assert!(!IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool());
+    }
+    close();
+}
+pub unsafe fn managed_dialog_test(main: HWND) {
+    let w = create(main).unwrap();
+    let enabled = |id| IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool();
+    assert!(enabled(10));
+    for id in [11, 12, 13, 14, 20, 21, 40, 41, 42, 50, 55] {
+        assert!(!enabled(id), "control {id}");
+    }
+    for id in [
+        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 53, 54, 56, 57,
+    ] {
+        assert!(enabled(id), "control {id}");
+    }
+    let original = app(|a| {
+        let t = &mut a.live.as_mut().unwrap().activity.timing;
+        let old = *t;
+        t.graph_wait = 201;
+        t.wdm_read = 302;
+        t.wdm_write = 403;
+        t.output = 54;
+        t.overruns = 75;
+        t.missed = 86;
+        t.overloads = 97;
+        t.processing = 1234;
+        t.max_processing = 5678;
+        t.clients = 234;
+        t.max_clients = 456;
+        old
+    });
+    check(w, 27, true);
+    refresh(w);
+    check_idle_refresh(w);
+    let mut buffer = [0u16; 128];
+    let len = GetDlgItemTextW(w, 71, &mut buffer);
+    let text = String::from_utf16_lossy(&buffer[..len as usize]);
+    assert!(["1234", "5678", "234", "456"]
+        .iter()
+        .all(|v| text.contains(v)));
+    let len = GetDlgItemTextW(w, 74, &mut buffer);
+    let stages = String::from_utf16_lossy(&buffer[..len as usize]);
+    assert!(["201", "302", "403", "54"]
+        .iter()
+        .all(|v| stages.contains(v)));
+    let len = GetDlgItemTextW(w, 73, &mut buffer);
+    let diagnostics = String::from_utf16_lossy(&buffer[..len as usize]);
+    assert!(diagnostics.contains("75") && diagnostics.contains("86") && diagnostics.contains("97"));
+    app(|a| a.live.as_mut().unwrap().activity.timing = original);
+    assert!(WARNING.get());
+    if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
+        crate::tests::preview(w, PathBuf::from(path).with_file_name("managed.bmp"));
+    }
+    check(w, 27, false);
+    refresh(w);
+    assert!(!WARNING.get());
+    for id in [40, 41, 42, 50, 55] {
+        command(w, main, id).unwrap();
+    }
+    assert!(app(|a| live::daw_running(a)));
+    close();
+}
+unsafe fn check_idle_refresh(w: HWND) {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    unsafe extern "system" fn observe(
+        w: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _: usize,
+        data: usize,
+    ) -> LRESULT {
+        if matches!(
+            msg,
+            WM_SETTEXT | BM_SETCHECK | WM_ENABLE | CB_RESETCONTENT | CB_SETCURSEL
+        ) {
+            *(data as *mut usize) += 1;
+        }
+        DefSubclassProc(w, msg, wp, lp)
+    }
+    let mut writes = 0usize;
+    let controls = [10, 11, 12, 13, 14, 15, 40, 41, 42, 50, 70, 71, 73, 74]
+        .map(|id| GetDlgItem(Some(w), id).unwrap());
+    for c in controls {
+        assert!(SetWindowSubclass(c, Some(observe), 99, (&raw mut writes) as usize).as_bool());
+    }
+    SendMessageW(w, WM_TIMER, Some(WPARAM(72)), None);
+    for c in controls {
+        assert!(RemoveWindowSubclass(c, Some(observe), 99).as_bool());
+    }
+    assert_eq!(writes, 0, "timer rewrote unchanged settings");
+}
+
+pub fn dialog_roundtrip() {
+    unsafe {
+        let w = create(HWND::default()).unwrap();
+        assert!(!IsWindowVisible(w).as_bool());
+        for id in [51, 52] {
+            assert!(GetDlgItem(Some(w), id).is_err());
+        }
+        assert_eq!(read(w).unwrap(), Prefs::default());
+        check_idle_refresh(w);
+        let tabs = [32, 25, 26].map(|id| {
+            let mut rect = RECT::default();
+            GetWindowRect(GetDlgItem(Some(w), id).unwrap(), &mut rect).unwrap();
+            rect
+        });
+        assert!(
+            tabs.windows(2).all(|pair| pair[0].right < pair[1].left),
+            "overlapping NETWORK / LOOPER / NETWORK 2 controls"
+        );
+        let shown = |id| {
+            let mut s = [0u16; 128];
+            let n = GetDlgItemTextW(w, id, &mut s) as usize;
+            String::from_utf16_lossy(&s[..n])
+        };
+        assert_eq!(shown(10), "Выберите ASIO x64");
+        assert_eq!(shown(70), "Выберите ASIO-драйвер.");
+        assert_eq!(shown(57), "Проверить обновления");
+        assert_eq!(shown(72), concat!("v", env!("CARGO_PKG_VERSION")));
+        assert_eq!(shown(11), "По выбору драйвера");
+        assert_eq!(shown(12), "По выбору драйвера");
+        assert_eq!((shown(13), shown(14)), ("32".into(), "32".into()));
+        if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
+            let path = PathBuf::from(path);
+            crate::tests::preview(w, path.with_file_name("tool.bmp"));
+            asio_link_host::set_english(true);
+            translate(w);
+            refresh(w);
+            crate::tests::preview(w, path.with_file_name("tool-en.bmp"));
+            asio_link_host::set_english(false);
+            translate(w);
+            refresh(w);
+        }
+        let p = Prefs {
+            inputs: 0,
+            outputs: 64,
+            frames: 2032,
+            hz: 384000,
+            strict: true,
+            allow32: true,
+            network: false,
+            net2: true,
+            looper: true,
+            auto: true,
+            ..Default::default()
+        };
+        fill(w, p.clone());
+        assert_eq!(read(w).unwrap(), p);
+        assert_eq!(shown(11), "384000");
+        assert_eq!(shown(12), "2032");
+        assert_eq!(shown(13), "0");
+        assert_eq!(shown(14), "64");
+        let id = GUID::new().unwrap();
+        let expected = app(|a| a.encode(false).unwrap());
+        let b = p.bytes(Some(id), &expected);
+        let snapshot = Prefs::decode(&b).unwrap();
+        assert_eq!(snapshot.prefs, p);
+        assert_eq!(snapshot.driver, Some(id));
+        assert_eq!(snapshot.profile, expected);
+        assert!(Prefs::decode(&b[..b.len() - 1]).is_none());
+        send(w, 14, CB_SETCURSEL, 0, 0);
+        assert!(read(w).is_err());
+        close();
+    }
+}
+
+#[test]
+fn shared_settings_keep_host_and_standalone_audio_separate() {
+    let guid = GUID::new().unwrap();
+    let standalone = Prefs {
+        auto: true,
+        hz: 44100,
+        frames: 128,
+        inputs: 2,
+        outputs: 8,
+        ..Default::default()
+    };
+    let raw = standalone.bytes(Some(guid), empty_profile().bytes());
+    let mut daw = Prefs {
+        hz: 48000,
+        frames: 256,
+        wdm: false,
+        net2: true,
+        strict: true,
+        ..Default::default()
+    };
+    let saved = common_bytes(Some(&raw), &daw);
+    let Snapshot {
+        mut prefs,
+        driver: id,
+        profile,
+    } = Prefs::decode(&saved).unwrap();
+    assert_eq!(profile, empty_profile().bytes());
+    assert_eq!(id, Some(guid));
+    assert_eq!(&saved[29..], &raw[29..]);
+    assert!(prefs.auto && prefs.net2 && prefs.strict && prefs.wdm);
+    assert_eq!(
+        (prefs.hz, prefs.frames, prefs.inputs, prefs.outputs),
+        (44100, 128, 2, 8)
+    );
+    prefs.looper = true;
+    daw.use_shared(&prefs);
+    assert!(daw.looper && !daw.wdm);
+    assert_eq!(
+        (daw.hz, daw.frames, daw.inputs, daw.outputs),
+        (48000, 256, 32, 32)
+    );
+}
+
+#[test]
+fn concurrent_edits_preserve_local_changes_and_session_audio() {
+    let old = Prefs::default();
+    let mut local = Prefs {
+        frames: 128,
+        looper: !old.looper,
+        ..old.clone()
+    };
+    let other = Prefs {
+        wdm: !old.wdm,
+        frames: 512,
+        network: !old.network,
+        strict: !old.strict,
+        ..old.clone()
+    };
+    local.merge_unchanged(&old, &other);
+    assert_eq!(
+        local,
+        Prefs {
+            frames: 128,
+            looper: !old.looper,
+            network: other.network,
+            strict: other.strict,
+            ..old
+        }
+    );
+}
