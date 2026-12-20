@@ -3,8 +3,10 @@ use asio_link_host::{
     catalog::{drivers, Entry, Preset},
     probe::Probe,
 };
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use windows::core::GUID;
+const UNDO_LIMIT: usize = 20;
 pub const SIZE: usize = 0x8128;
 pub const ROWS: [u32; 7] = [2, 1, 6, 7, 3, 4, 5];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +68,7 @@ pub struct App {
     extra: Vec<u8>,
     pub rack: u8,
     saved_session: Option<(GUID, usize)>,
-    pub undo: Vec<(u8, Vec<u8>)>,
+    pub undo: VecDeque<(u8, Vec<u8>)>,
     pub note: String,
 }
 pub(crate) fn empty_profile() -> Profile {
@@ -160,7 +162,7 @@ impl App {
             wdm_width: asio_link_host::vad::configured_layout().map_or(2, |v| v.settings().1 as u8),
             path: None,
             profiles: Default::default(),
-            undo: vec![],
+            undo: VecDeque::new(),
             note: String::new(),
         };
         a.refresh();
@@ -480,7 +482,7 @@ impl App {
                 )
                 .into());
             }
-            self.undo.push((self.rack, bytes.clone()));
+            self.push_undo(bytes.clone());
             let template = empty_profile();
             let at = if rack == 6 { 5 * SIZE } else { bytes.len() };
             let mut pair = template.bytes()[3 * SIZE..].to_vec();
@@ -660,15 +662,21 @@ impl App {
         self.profile = Profile::parse(b).unwrap();
         self.commit(old)
     }
+    fn push_undo(&mut self, snapshot: Vec<u8>) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back((self.rack, snapshot));
+    }
     fn commit(&mut self, old: Vec<u8>) {
         if old != self.profile.bytes() {
-            self.undo.push((self.rack, self.canonical(&old)));
+            self.push_undo(self.canonical(&old));
             self.refresh()
         }
     }
     pub fn undo(&mut self) {
         if self.live.is_none() {
-            if let Some((rack, bytes)) = self.undo.pop() {
+            if let Some((rack, bytes)) = self.undo.pop_back() {
                 self.show_document(bytes, rack);
                 self.sync_tabs();
             }
@@ -676,7 +684,7 @@ impl App {
         }
         // Undo snapshots use canonical rack order. Keep the current document
         // and history intact until the running graph accepts the replacement.
-        let Some((_, bytes)) = self.undo.last() else {
+        let Some((_, bytes)) = self.undo.back() else {
             return;
         };
         let Ok(doc) = asio_link_core::oas::Document::parse(bytes.clone()) else {
@@ -691,7 +699,7 @@ impl App {
             self.note = message;
             return;
         }
-        self.undo.pop();
+        self.undo.pop_back();
         self.profile = doc.main;
         self.extra = doc.extra;
         self.rack = 4;
@@ -770,7 +778,7 @@ impl App {
             }
         }
         let old = self.knob_bytes(k, k.initial);
-        self.undo.push((self.rack, self.canonical(&old)));
+        self.push_undo(self.canonical(&old));
     }
     pub fn parameter(&mut self, g: u32, pair: Option<usize>, value: f64) {
         let old = self.profile.bytes().to_vec();

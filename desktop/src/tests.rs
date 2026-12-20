@@ -78,6 +78,49 @@ unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(HDC)) {
     ReleaseDC(Some(win), screen);
 }
 #[test]
+fn undo_keeps_last_twenty_changes() {
+    let mut a = App::new();
+    let mut expected = Vec::new();
+    for step in 0..200 {
+        if step >= 180 {
+            expected.push(a.profile.bytes().to_vec());
+        }
+        let pair = step % 16;
+        a.knob = Some(Knob {
+            group: 2,
+            pair: Some(pair),
+            initial: a.delay(2, pair),
+            y: 0,
+        });
+        a.turn(-3);
+        a.finish_turn(false);
+    }
+    let bytes: usize = a.undo.iter().map(|(_, snapshot)| snapshot.len()).sum();
+    assert_eq!(bytes, 20 * 5 * SIZE);
+    assert_eq!(a.undo.len(), 20);
+    for snapshot in expected.iter().rev() {
+        a.undo();
+        assert_eq!(a.profile.bytes(), snapshot);
+    }
+    assert!(a.undo.is_empty());
+    a.undo();
+    assert_eq!(a.profile.bytes(), &expected[0]);
+
+    // Route edits and adding a rack share the same history.
+    for _ in 0..20 {
+        a.toggle_sync();
+    }
+    a.map(2, 0, false);
+    assert_eq!(a.undo.len(), 20);
+    a.show_pair(6).unwrap();
+    assert_eq!(a.undo.len(), 20);
+    a.undo();
+    assert!(!a.has_pair(6));
+    a.undo();
+    assert_eq!(a.profile.bytes(), &expected[0]);
+}
+
+#[test]
 fn rack_visibility() {
     let mut a = App::new();
     let layout = Layout { w: 1180, h: 704 };
