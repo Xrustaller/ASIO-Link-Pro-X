@@ -952,6 +952,7 @@ fn desktop_roundtrip() {
         });
         recording_stall(win);
         network_stall(win);
+        first_block_timeout(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
             hardware_reset(win, std::path::Path::new(&exe), false);
             hardware_reset(win, std::path::Path::new(&exe), true);
@@ -1110,6 +1111,52 @@ unsafe fn network_stall(win: HWND) {
             a.profile = original;
         });
     }
+}
+
+#[inline(never)]
+unsafe fn first_block_timeout(win: HWND) {
+    app(|a| {
+        let mut l = live::Live::simulated(
+            asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
+        );
+        l.started = false;
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        a.live = Some(l);
+    });
+    live::start_ready(win);
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_ref().unwrap();
+        assert!(l.started && l.waiting().is_none());
+    });
+    std::thread::sleep(std::time::Duration::from_millis(3050));
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert!(
+            l.started && l.waiting().is_none(),
+            "no restart after missing first block"
+        );
+        assert_eq!(l.activity.blocks, 0);
+        // A first callback racing the poll cancels the pending timeout.
+        l.simulate_missing_blocks();
+        assert_eq!(l.pulse(32)[32], 1.);
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.blocks, 1);
+        assert!(l.waiting().is_none());
+        a.live = None;
+        a.live = Some(live::Live::simulated(daw::direct(32).main));
+    });
+    for i in 0..6 {
+        app(|a| a.live.as_mut().unwrap().simulate_missing_blocks());
+        live::tick(win, 71);
+        assert_eq!(app(|a| a.live.is_some()), i < 5);
+    }
+    app(|a| {
+        assert!(a.note.contains("нет блоков ASIO"), "{}", a.note);
+        a.probe = None;
+    });
 }
 
 #[inline(never)]
@@ -1341,9 +1388,28 @@ unsafe fn recovery_edges(win: HWND) {
         );
         a.live = Some(l);
     });
-    let old = client();
+    // No reset while the DAW is unclaimed, paused, or just resuming.
     app(|a| {
         let l = a.live.as_mut().unwrap();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.daw_progress, Some((0, 0)));
+    });
+    let mut old = client();
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.daw_progress, Some((1, 0)));
+        old.pause();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert_eq!(l.activity.daw_progress, Some((3, 0)));
+        old.enable().unwrap();
+        l.simulate_missing_blocks();
+        assert!(l.tick(&a.profile));
+        assert!(l.tick(&a.profile));
+        assert_eq!(old.take_notices(), 0);
         use asio_link_host::multi::{DriverReply, DRIVER_NOTICE};
         let key = l.primary.as_ref().unwrap().key;
         let s = l.stream();
@@ -1381,6 +1447,16 @@ unsafe fn recovery_edges(win: HWND) {
     });
     live::tick(win, 71);
     assert_eq!(next.take_notices(), 8);
+    let starved = client();
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.activity.daw_progress, Some((1, 0)));
+        l.simulate_missing_blocks();
+        assert!(l.lost_row(1, std::time::Instant::now()));
+    });
+    live::tick(win, 71);
+    assert_eq!(starved.take_notices(), 8);
     app(|a| {
         assert!(a.live.as_ref().unwrap().waiting().is_some());
         a.live = None;

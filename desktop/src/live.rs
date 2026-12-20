@@ -14,6 +14,9 @@ pub enum Network {
     Output(std::net::SocketAddrV4, u32, u16),
 }
 
+const FIRST_BLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const BLOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_RESTARTS: u8 = 5;
 const PEAK_HOLD: Duration = Duration::from_millis(700);
 struct Peaks([[Option<Instant>; 64]; 12]);
 impl Peaks {
@@ -68,6 +71,7 @@ pub struct Live {
     recovered: bool,
     restarted_at: Option<Instant>,
     restart_window: Option<(Instant, u8)>,
+    first_block_retries: u8,
     previous: Option<asio_link_host::DawReset>,
     last_progress: Instant,
     last_hardware: Instant,
@@ -103,6 +107,7 @@ impl Live {
             recovered: false,
             restarted_at: None,
             restart_window: None,
+            first_block_retries: 0,
             previous: None,
             last_progress: Instant::now(),
             last_hardware: Instant::now(),
@@ -253,16 +258,25 @@ impl Live {
         self.pending = matches!(result, Err(Error::Busy));
         self.rejected = result.is_err() && !self.pending;
     }
+    fn expecting_blocks(&self) -> bool {
+        self.started
+            && (self.primary.is_none() || matches!(self.activity.daw_progress, Some((1, _))))
+    }
+    fn hardware_stalled(&self, now: Instant) -> bool {
+        let timeout = if self.activity.blocks == 0 {
+            FIRST_BLOCK_TIMEOUT
+        } else {
+            BLOCK_TIMEOUT
+        };
+        self.expecting_blocks() && now.saturating_duration_since(self.last_hardware) >= timeout
+    }
     pub fn tick(&mut self, profile: &Profile) -> bool {
         if self.pending {
             self.apply(profile)
         }
-        // Only a previously working stream can stall. Paused and unclaimed
-        // sessions must not trigger device changes. Media jobs depend on
-        // callbacks too. A confirmed reset drains them before reopening.
-        let stalled = (self.started
-            && self.activity.blocks > 0
-            && self.last_hardware.elapsed() >= Duration::from_secs(2)
+        // Zero is a valid block count. The host rechecks it and the current
+        // DAW claim under GRAPH before requesting a restart.
+        let stalled = (self.hardware_stalled(Instant::now())
             && (self.recover || self.primary.is_some()))
         .then_some(self.activity.blocks);
         let poll = if self.started {
@@ -272,7 +286,12 @@ impl Live {
         };
         match poll {
             Ok((a, deferred)) => {
+                // Give a newly claimed or resumed DAW a full interval.
+                if !self.expecting_blocks() || a.blocks != self.activity.blocks {
+                    self.last_hardware = Instant::now();
+                }
                 if a.blocks != self.activity.blocks {
+                    self.first_block_retries = 0;
                     if !a.reset
                         && self
                             .restarted_at
@@ -280,7 +299,6 @@ impl Live {
                     {
                         self.restart_window = None;
                     }
-                    self.last_hardware = Instant::now();
                 }
                 if a.daw_progress != self.activity.daw_progress
                     || matches!(a.daw_progress, Some((3, _)))
@@ -318,10 +336,21 @@ impl Live {
         self.started
             && (self.recover || self.primary.is_some())
             && !self.rejected
+            // Slow device starts can outlast the sliding restart window.
+            && !(self.activity.reset_reason == Some(ResetReason::Stalled)
+                && self.first_block_retries >= MAX_RESTARTS)
             && (self.activity.reset || self.jobs.iter().all(Option::is_none))
             && !self
                 .restart_window
-                .is_some_and(|(since, n)| n >= 5 && since.elapsed() < Duration::from_secs(15))
+                .is_some_and(|(since, n)| n >= MAX_RESTARTS && since.elapsed() < Duration::from_secs(15))
+    }
+    #[cfg(test)]
+    pub(crate) fn simulate_missing_blocks(&mut self) {
+        let gap = Duration::from_secs(4);
+        self.last_hardware = Instant::now() - gap;
+        if let Some((since, _)) = &mut self.restart_window {
+            *since -= gap;
+        }
     }
     #[cfg(test)]
     pub(crate) fn simulate_indicators(&mut self) {
@@ -340,18 +369,17 @@ impl Live {
         if !self.started {
             return false;
         }
-        let stalled = |at| now.saturating_duration_since(at) >= Duration::from_secs(2);
-        if self.activity.blocks > 0
-            && stalled(self.last_hardware)
-            && !matches!(self.activity.daw_progress, Some((3, _)))
-        {
+        if self.hardware_stalled(now) {
             return matches!(row, 1 | 6 | 7) || (self.wdm && matches!(row, 2 | 3));
         }
         match row {
             6 | 7 if self.primary.is_some() => match self.activity.daw_progress {
-                Some((3, _)) => false,
+                None | Some((0 | 3, _)) => false,
                 Some((2, _)) => true,
-                _ => stalled(self.last_progress),
+                _ => {
+                    self.activity.blocks > 0
+                        && now.saturating_duration_since(self.last_progress) >= BLOCK_TIMEOUT
+                }
             },
             4 | 5 | 10 | 11 => {
                 let job = if row < 6 { row - 3 } else { row - 7 };
@@ -364,21 +392,22 @@ impl Live {
         if !self.started {
             return None;
         }
-        if self.primary.is_some() {
-            match self.activity.daw_progress {
-                Some((3, _)) => return Some(asio_link_host::tr!("DAW · пауза", "DAW paused")),
-                Some((2, _)) => {
-                    return Some(asio_link_host::tr!("DAW отключена", "DAW disconnected"))
-                }
-                Some((1, n)) if n > 0 && self.last_progress.elapsed() < Duration::from_secs(2) => {}
-                _ if self.last_progress.elapsed() >= Duration::from_secs(2) => {
-                    return Some(asio_link_host::tr!("DAW не отвечает", "DAW not responding"))
-                }
-                _ => return Some(asio_link_host::tr!("Ожидание DAW", "Waiting for DAW")),
-            }
+        if self.hardware_stalled(Instant::now()) {
+            return Some(asio_link_host::tr!("Нет блоков ASIO", "No ASIO blocks"));
         }
-        (self.last_hardware.elapsed() >= Duration::from_secs(2))
-            .then(|| asio_link_host::tr!("Нет блоков ASIO", "No ASIO blocks"))
+        self.primary.as_ref()?;
+        match self.activity.daw_progress {
+            Some((3, _)) => Some(asio_link_host::tr!("DAW · пауза", "DAW paused")),
+            Some((2, _)) => Some(asio_link_host::tr!("DAW отключена", "DAW disconnected")),
+            Some((1, _)) if self.activity.blocks == 0 => {
+                Some(asio_link_host::tr!("Ожидание ASIO", "Waiting for ASIO"))
+            }
+            Some((1, _)) if self.last_progress.elapsed() >= BLOCK_TIMEOUT => {
+                Some(asio_link_host::tr!("DAW не отвечает", "DAW not responding"))
+            }
+            Some((1, n)) if n > 0 => None,
+            _ => Some(asio_link_host::tr!("Ожидание DAW", "Waiting for DAW")),
+        }
     }
     pub fn status(&self) -> String {
         if let Some(state) = self.waiting() {
@@ -427,7 +456,7 @@ impl Live {
         if !self.warm.is_empty() {
             warm.push_str(&format!("  ·  WASAPI ×{}", self.warm.len()));
         }
-        if self.recovered {
+        if self.recovered && self.activity.blocks > 0 {
             warm.push_str(asio_link_host::tr!("  ·  восстановлено", "  ·  recovered"));
         }
         let delay = s
@@ -693,6 +722,8 @@ pub unsafe fn start_ready(win: HWND) {
             Owner::Mock(_) => (),
         }
         l.started = true;
+        l.last_hardware = Instant::now();
+        l.last_progress = l.last_hardware;
         app(|a| daw::attach(a, l))?;
         if let Some(p) = l.policy.as_mut() {
             p.commit()
@@ -881,6 +912,11 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     // TCP reads can time out before the ASIO watchdog fires. Resume only
     // endpoints that were still connected when the audio blocks stopped.
     let stalled = old.activity.reset_reason == Some(ResetReason::Stalled);
+    let first_block_retries = if stalled && old.activity.blocks == 0 {
+        old.first_block_retries.saturating_add(1)
+    } else {
+        0
+    };
     // Snapshot both directions before closing either end of a local pair.
     let mut interrupted = [false; 5];
     for (i, spec) in network.iter_mut().enumerate() {
@@ -1053,6 +1089,7 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             }
             let now = Instant::now();
             next.restarted_at = Some(now);
+            next.first_block_retries = first_block_retries;
             next.restart_window = Some(match restart_window {
                 Some((at, n)) if at.elapsed() < Duration::from_secs(15) => (at, n + 1),
                 _ => (now, 1),
