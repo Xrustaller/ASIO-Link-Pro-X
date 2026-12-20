@@ -223,10 +223,7 @@ unsafe fn clients(win: HWND) -> Result<(), String> {
     }
     control(|l| {
         let s = l.stream();
-        let timeout = (1000. * s.frames() as f64 / s.rate())
-            .floor()
-            .clamp(1., 1000.) as u32;
-        let key = s.add_peer(timeout).map_err(|e| format!("{e:?}"))?;
+        let key = s.add_realtime_peer().map_err(|e| format!("{e:?}"))?;
         let invite = Invite {
             key,
             rate: s.rate(),

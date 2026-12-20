@@ -69,6 +69,7 @@ impl Client {
         direct: i32,
         source: &[f64],
         output: &mut [f64],
+        callback_start: std::time::Instant,
     ) {
         let f = self.frames;
         if self.input.render(f, source, &mut self.mix).is_err() {
@@ -127,7 +128,7 @@ impl Client {
                 self.activity.as_mut().map(|a| &mut a[4]),
             );
         }
-        let shared_start = (!self.peers.is_empty()).then(std::time::Instant::now);
+        let shared_start = (!self.peers.is_empty()).then_some(callback_start);
         let speakers = self
             .endpoint
             .as_ref()
@@ -352,9 +353,9 @@ impl Bridge {
     /// Register only after createBuffers. The key belongs to one client
     /// and is invalidated on removal or disposal of this buffer set.
     pub fn add_peer(&self, timeout_ms: u32) -> Result<multi::Key> {
-        self.join_peer(timeout_ms, false)
+        self.join_peer(Some(timeout_ms), false)
     }
-    fn join_peer(&self, timeout_ms: u32, primary: bool) -> Result<multi::Key> {
+    fn join_peer(&self, timeout_ms: Option<u32>, primary: bool) -> Result<multi::Key> {
         let settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
         let rate = settings.active_rate.ok_or(Error::Init)?;
         let frames = {
@@ -1008,6 +1009,20 @@ impl Standalone {
     pub fn add_daw_configured(
         &self,
         timeout: u32,
+        auto_rate: bool,
+        auto_size: bool,
+    ) -> Result<multi::Key> {
+        self.join_daw(Some(timeout), auto_rate, auto_size)
+    }
+    pub fn add_realtime_peer(&self) -> Result<multi::Key> {
+        self.bridge.join_peer(None, false)
+    }
+    pub fn add_realtime_daw(&self, auto_rate: bool, auto_size: bool) -> Result<multi::Key> {
+        self.join_daw(None, auto_rate, auto_size)
+    }
+    fn join_daw(
+        &self,
+        timeout: Option<u32>,
         auto_rate: bool,
         auto_size: bool,
     ) -> Result<multi::Key> {

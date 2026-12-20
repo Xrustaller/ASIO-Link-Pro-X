@@ -119,6 +119,54 @@ fn wait(h: &OwnedHandle, until: Instant) -> bool {
     let ms = remaining.as_nanos().div_ceil(1_000_000) as u32;
     unsafe { WaitForSingleObject(handle(h), ms) == WAIT_OBJECT_0 }
 }
+// Leave time for WDM, mixing and device encoding after the last return.
+// Short periods also need room for Windows to wake the callback thread.
+fn return_budget(frames: usize, rate: f64) -> Duration {
+    let period = Duration::from_secs_f64((frames as f64 / rate).min(1.));
+    let reserve = (period / 5).max(Duration::from_micros(650)).min(period / 2);
+    period - reserve
+}
+
+enum ReturnWait {
+    Fixed(Duration),
+    Realtime {
+        budget: Duration,
+        timer: Option<OwnedHandle>,
+    },
+}
+impl ReturnWait {
+    fn wait(&self, done: &OwnedHandle, started: Instant) -> bool {
+        match self {
+            Self::Fixed(timeout) => wait(done, started + *timeout),
+            Self::Realtime { budget, timer } => {
+                wait_return(done, timer.as_ref(), started + *budget)
+            }
+        }
+    }
+}
+
+fn wait_return(done: &OwnedHandle, timer: Option<&OwnedHandle>, until: Instant) -> bool {
+    let remaining = until.saturating_duration_since(Instant::now());
+    let ticks = (remaining.as_nanos() / 100) as i64;
+    if ticks == 0 {
+        return false;
+    }
+    unsafe {
+        if let Some(timer) = timer {
+            let timer = handle(timer);
+            // Negative 100 ns units select a relative one-shot timer. Rearming
+            // also clears a previous timeout when the event won the last wait.
+            if SetWaitableTimer(timer, &-ticks, 0, None, None, false).is_ok() {
+                let handles = [handle(done), timer];
+                return WaitForMultipleObjects(&handles, false, remaining.as_millis() as u32 + 1)
+                    == WAIT_OBJECT_0;
+            }
+        }
+        // Older Windows without high-resolution timers: never round up.
+        WaitForSingleObject(handle(done), remaining.as_millis() as u32) == WAIT_OBJECT_0
+    }
+}
+
 pub struct Wake(std::sync::Arc<OwnedHandle>);
 impl Wake {
     pub fn signal(&self) {
@@ -284,11 +332,11 @@ pub(crate) struct Peer {
     last_completed: u64,
     pending: bool,
     skipped: bool,
-    timeout: Duration,
+    return_wait: ReturnWait,
 }
 impl Peer {
-    pub fn new(channels: usize, frames: usize, rate: f64, timeout_ms: u32) -> Result<Self> {
-        if timeout_ms > 1000 {
+    pub fn new(channels: usize, frames: usize, rate: f64, timeout_ms: Option<u32>) -> Result<Self> {
+        if timeout_ms.is_some_and(|ms| ms > 1000) {
             return Err(Error::InvalidConfig);
         }
         let key = GUID::new()
@@ -304,7 +352,21 @@ impl Peer {
             last_completed: 0,
             pending: false,
             skipped: false,
-            timeout: Duration::from_millis(timeout_ms as u64),
+            return_wait: match timeout_ms {
+                Some(ms) => ReturnWait::Fixed(Duration::from_millis(ms as u64)),
+                None => ReturnWait::Realtime {
+                    budget: return_budget(frames, rate),
+                    timer: own(unsafe {
+                        CreateWaitableTimerExW(
+                            None,
+                            None,
+                            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                            TIMER_ALL_ACCESS.0,
+                        )
+                    })
+                    .ok(),
+                },
+            },
         })
     }
     pub fn state(&self) -> u64 {
@@ -480,7 +542,7 @@ impl Peer {
         self.pending = false;
         let p = &self.pipe;
         while p.get(FINISHED) != self.seq {
-            if p.get(CLAIM) != 1 || !wait(&p.done, started + self.timeout) {
+            if p.get(CLAIM) != 1 || !self.return_wait.wait(&p.done, started) {
                 break;
             }
         }
@@ -808,8 +870,7 @@ impl Drop for Remote {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
-    #[test]
-    fn pause_discards_only_unprocessed_returns() {
+    fn return_profile() -> Profile {
         let mut raw = vec![0xff; 5 * 0x8128];
         for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
             for (dst, val) in b
@@ -831,8 +892,117 @@ mod configuration_tests {
                 })
                 .unwrap();
         }
+        profile
+    }
+
+    #[test]
+    fn realtime_peers_share_the_callback_budget() {
+        for rate in [44100., 48000., 96000.] {
+            for frames in [64, 128, 256, 512] {
+                let period = Duration::from_secs_f64(frames as f64 / rate);
+                let budget = return_budget(frames, rate);
+                assert!(budget >= period / 2 && budget <= period - period / 5);
+                let mut peer = Peer::new(2, frames, rate, None).unwrap();
+                let mut audio = vec![0.; 2 * frames];
+                peer.pipe.put(CLAIM, 1);
+                peer.publish(&audio, None, 0, 0, 0, 0, None);
+                // Even a signalled event must not renew an exhausted deadline.
+                signal(&peer.pipe.done);
+                assert!(peer.collect(Instant::now() - period, &mut audio, None, None));
+                assert_eq!(
+                    unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
+                    WAIT_OBJECT_0
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "local timing, no audio devices"]
+    fn measure_peer_deadlines() {
+        let profile = return_profile();
+        for rate in [44100., 48000., 96000.] {
+            for frames in [64, 128, 256, 512] {
+                let period = Duration::from_secs_f64(frames as f64 / rate);
+                for count in [1, 3] {
+                    let mut peers = Vec::new();
+                    let mut workers = Vec::new();
+                    let new_peer = |index| {
+                        let timeout = std::env::var_os("ASIO_BENCH_LEGACY").map(|_| {
+                            let ms = period.as_secs_f64() * 1000.;
+                            if index == 0 {
+                                ms.ceil() as u32
+                            } else {
+                                ms.floor().max(1.) as u32
+                            }
+                        });
+                        Peer::new(32, frames, rate, timeout).unwrap()
+                    };
+                    for index in 0..count {
+                        let peer = new_peer(index);
+                        let mut remote =
+                            Remote::open(peer.key, 32, frames, rate, &profile).unwrap();
+                        workers.push(std::thread::spawn(move || {
+                            while remote.process(|_, _, out| out[0] = 0.125).is_ok() {}
+                        }));
+                        peers.push(peer);
+                    }
+                    let src = vec![0.; 32 * frames];
+                    let mut dst = src.clone();
+                    let mut misses = 0;
+                    for i in 0..105 {
+                        let start = Instant::now();
+                        for peer in &mut peers {
+                            peer.publish(&src, None, 0, 0, 0, 0, None);
+                        }
+                        for peer in &mut peers {
+                            if peer.collect(start, &mut dst, None, None) && i >= 5 {
+                                misses += 1;
+                            }
+                        }
+                        std::thread::sleep(period.saturating_sub(start.elapsed()));
+                    }
+                    // Stop responding, releasing each slot only after the deadline.
+                    drop(peers);
+                    for worker in workers {
+                        worker.join().unwrap();
+                    }
+                    let mut peers = Vec::new();
+                    for index in 0..count {
+                        let peer = new_peer(index);
+                        peer.pipe.put(CLAIM, 1);
+                        peers.push(peer);
+                    }
+                    let mut times = Vec::new();
+                    for _ in 0..21 {
+                        let start = Instant::now();
+                        for peer in &mut peers {
+                            peer.publish(&src, None, 0, 0, 0, 0, None);
+                        }
+                        for peer in &mut peers {
+                            assert!(peer.collect(start, &mut dst, None, None));
+                            peer.pipe.put(FINISHED, peer.seq);
+                        }
+                        times.push(start.elapsed());
+                    }
+                    times.sort();
+                    println!(
+                        "BENCH {rate} {frames} {count} {} {} {} {} {misses}",
+                        period.as_micros(),
+                        times[10].as_micros(),
+                        times[19].as_micros(),
+                        times.iter().filter(|&&t| t >= period).count()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pause_discards_only_unprocessed_returns() {
+        let profile = return_profile();
         for frames in [64, 128, 256] {
-            let mut peer = Peer::new(32, frames, 48000., 0).unwrap();
+            let mut peer = Peer::new(32, frames, 48000., Some(0)).unwrap();
             let key = peer.key;
             let connect = || {
                 let mut r = Remote::reserve(key, 32, frames, 48000., &profile).unwrap();
@@ -904,7 +1074,7 @@ mod configuration_tests {
     }
     #[test]
     fn missed_returns_exclude_paused_and_reject_stale_audio() {
-        let mut peer = Peer::new(2, 64, 48000., 0).unwrap();
+        let mut peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
         let mut out = [0.; 128];
         for (claim, finish, miss) in [
             (0, false, false),
@@ -925,7 +1095,7 @@ mod configuration_tests {
     }
     #[test]
     fn separate_counts_and_rejected_change() {
-        let mut peer = Peer::new(16, 64, 48000., 20).unwrap();
+        let mut peer = Peer::new(16, 64, 48000., Some(20)).unwrap();
         peer.primary = true;
         peer.widths(8, 16);
         peer.capabilities(Capabilities {

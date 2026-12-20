@@ -168,12 +168,9 @@ pub fn attach(a: &App, l: &mut live::Live) -> Result<(), String> {
 pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String> {
     let Some(d) = &a.daw else { return Ok(()) };
     let s = l.stream();
-    let timeout = (1000. * s.frames() as f64 / s.rate())
-        .ceil()
-        .clamp(1., 1000.) as u32;
     let mut retries = 20;
     let key = loop {
-        match s.add_daw_configured(timeout, a.prefs.hz == 0, a.prefs.frames == 0) {
+        match s.add_realtime_daw(a.prefs.hz == 0, a.prefs.frames == 0) {
             Ok(k) => break k,
             Err(asio_link_host::Error::Busy) if retries > 0 => {
                 retries -= 1;

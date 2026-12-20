@@ -1079,10 +1079,7 @@ fn reinvite(
 ) -> Result<(), String> {
     let s = next.stream();
     let profile = asio_link_core::oas::Document::parse(data).map_err(str::to_owned)?;
-    let timeout = (1000. * s.frames() as f64 / s.rate())
-        .floor()
-        .clamp(1., 1000.) as u32;
-    let key = s.add_peer(timeout).map_err(|e| format!("{e:?}"))?;
+    let key = s.add_realtime_peer().map_err(|e| format!("{e:?}"))?;
     let result = (|| {
         if input {
             s.peer_input(key, Some(true))

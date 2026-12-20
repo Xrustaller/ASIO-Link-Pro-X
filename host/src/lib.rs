@@ -92,7 +92,13 @@ struct Graph {
 // accesses the selected half. The graph is removed under the lock before disposal.
 unsafe impl Send for Graph {}
 impl Graph {
-    unsafe fn render(&mut self, half: usize, time: Ptr, direct: i32) {
+    unsafe fn render(
+        &mut self,
+        half: usize,
+        time: Ptr,
+        direct: i32,
+        callback_start: std::time::Instant,
+    ) {
         self.src.fill(0.);
         for l in self.lanes.iter().filter(|l| l.input) {
             let n = l.index * self.frames;
@@ -112,7 +118,7 @@ impl Graph {
             return;
         }
         if let Some(client) = &mut self.client {
-            client.process(half, time, direct, &self.src, &mut self.dst);
+            client.process(half, time, direct, &self.src, &mut self.dst, callback_start);
         }
         let mut overload = false;
         for l in self.lanes.iter().filter(|l| !l.input) {
@@ -153,6 +159,7 @@ unsafe extern "system" fn switch(index: i32, direct: i32) {
     dispatch(index, direct, null_mut())
 }
 unsafe fn dispatch(index: i32, direct: i32, t: Ptr) {
+    let callback_start = std::time::Instant::now();
     if !(0..=1).contains(&index) {
         return;
     }
@@ -163,7 +170,7 @@ unsafe fn dispatch(index: i32, direct: i32, t: Ptr) {
                 .as_ref()
                 .filter(|c| c.ports.is_some())
                 .map(|_| std::time::Instant::now());
-            g.render(index as usize, t, direct);
+            g.render(index as usize, t, direct, callback_start);
             if let (Some(t), Some(c)) = (start, &mut g.client) {
                 let elapsed = t.elapsed().as_micros() as u64;
                 c.timing.processing = elapsed;
