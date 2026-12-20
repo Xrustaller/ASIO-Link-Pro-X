@@ -89,25 +89,36 @@ impl Library {
     }
     fn select(&mut self, path: &Path, file: &Path) -> io::Result<()> {
         let path = std::path::absolute(path)?;
-        let i = self
+        fs::create_dir_all(file.parent().unwrap())?;
+        // The index itself is replaced atomically. Lock a stable sibling so
+        // every process reads the latest revision before adding its selection.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(file.with_extension("lock"))?;
+        lock.lock()?;
+        let mut next = Self::read(file)?;
+        let i = next
             .paths
             .iter()
             .position(|p| same(p, &path))
-            .unwrap_or(self.paths.len());
-        if i == self.paths.len() {
-            self.paths.push(path)
+            .unwrap_or(next.paths.len());
+        if i == next.paths.len() {
+            next.paths.push(path)
         } else {
-            self.paths[i] = path
+            next.paths[i] = path
         }
-        self.last = Some(i);
+        next.last = Some(i);
         let mut b = b"ALPROF01".to_vec();
         b.extend((i as u32).to_le_bytes());
-        for p in &self.paths {
+        for p in &next.paths {
             b.extend(wide(p));
             b.extend([0, 0]);
         }
-        fs::create_dir_all(file.parent().unwrap())?;
-        replace(file, &b)
+        replace(file, &b)?;
+        *self = next;
+        Ok(())
     }
     fn items(&self, current: Option<&Path>) -> Vec<String> {
         let mut items = vec![
@@ -192,6 +203,9 @@ fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<
     false
 }
 pub unsafe fn choose(win: HWND) {
+    if let Ok(latest) = index().and_then(|path| Library::read(&path)) {
+        app(|a| a.profiles = latest);
+    }
     let items = app(|a| a.profiles.items(a.path.as_deref()));
     let last = items.len() - 1;
     let (l, w, h) = layout(win);
@@ -323,8 +337,85 @@ pub fn roundtrip() {
     assert!(!restore(&mut missing, None, false, Library::read(&file)));
     assert!(missing.path.is_none() && missing.routes.is_empty() && !missing.note.is_empty());
     fs::remove_file(two).unwrap();
+    fs::remove_file(file.with_extension("lock")).unwrap();
     fs::remove_file(file).unwrap();
     fs::remove_file(key).unwrap();
     fs::remove_dir(root.join("Другая папка")).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn concurrent_profile_selection() {
+    const NAMES: [&str; 3] = ["base.oas", "A.oas", "B.oas"];
+    if let Some(dir) = std::env::var_os("ASIO_TEST_PROFILE_WRITER_DIR") {
+        let root = PathBuf::from(dir);
+        let file = root.join("Profiles.bin");
+        let mut a = App::new();
+        if let Ok(name) = std::env::var("ASIO_TEST_PROFILE_WRITER_NAME") {
+            // Both processes start with the same revision of the index.
+            restore(
+                &mut a,
+                None,
+                false,
+                Library::read(&root.join("snapshot.bin")),
+            );
+            assert_eq!(a.path, Some(root.join(NAMES[0])));
+            let path = root.join(name);
+            a.load(&path).unwrap();
+            a.profiles.select(&path, &file).unwrap();
+        } else {
+            restore(&mut a, None, false, Library::read(&file));
+            assert_eq!(a.profiles.paths.len(), 3);
+            for name in NAMES {
+                assert!(a.profiles.paths.contains(&root.join(name)));
+            }
+            assert!(NAMES[1..]
+                .iter()
+                .any(|name| a.path.as_ref() == Some(&root.join(name))));
+        }
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("asio-{:?}", GUID::new().unwrap()));
+    let file = root.join("Profiles.bin");
+    let snapshot = root.join("snapshot.bin");
+    fs::create_dir(&root).unwrap();
+    for name in NAMES {
+        fs::write(root.join(name), empty_profile().bytes()).unwrap();
+    }
+    Library::default()
+        .select(&root.join(NAMES[0]), &file)
+        .unwrap();
+    fs::copy(&file, &snapshot).unwrap();
+    for write in [true, false] {
+        let mut instances = ["A.oas", "B.oas"].map(|name| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "profiles::concurrent_profile_selection",
+                    "--nocapture",
+                ])
+                .stdout(std::process::Stdio::null())
+                .env("ASIO_TEST_PROFILE_WRITER_DIR", &root);
+            if write {
+                child.env("ASIO_TEST_PROFILE_WRITER_NAME", name);
+            }
+            child.spawn().unwrap()
+        });
+        for instance in &mut instances {
+            assert!(instance.wait().unwrap().success());
+        }
+    }
+    let mut lib = Library::read(&file).unwrap();
+    lib.select(&root.join("a.OAS"), &file).unwrap();
+    let saved = Library::read(&file).unwrap();
+    assert_eq!(saved.paths.len(), 3);
+    assert_eq!(saved.paths[saved.last.unwrap()], root.join("a.OAS"));
+    for name in NAMES {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    for path in [snapshot, file.with_extension("lock"), file] {
+        fs::remove_file(path).unwrap();
+    }
     fs::remove_dir(root).unwrap();
 }

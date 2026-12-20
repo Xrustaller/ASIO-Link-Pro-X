@@ -464,6 +464,8 @@ impl Live {
         let now = Instant::now();
         self.activity.peaks[7].0[0] = 1.25;
         self.activity.peaks[7].0[1] = 1.;
+        self.activity.peaks[5].0[..2].copy_from_slice(&[1.5, 1.]);
+        self.activity.aux_peaks[3].0[..2].copy_from_slice(&[1., 1.5]);
         self.clips.observe(&self.activity, now);
         self.activity.wdm.as_mut().unwrap().streams[0][1].code = 0x80000064;
         assert!(self.lost_row(1, now + Duration::from_secs(3)));

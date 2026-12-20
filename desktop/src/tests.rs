@@ -83,15 +83,23 @@ unsafe fn channel_indicators(win: HWND) {
         app(|a| {
             a.live.as_mut().unwrap().simulate_indicators();
             draw(dc, layout, a);
-            let contains = |pin, ink| {
+            let contains = |a: &App, pin, ink| {
                 let (x, y, r, b) = layout.cell(pin, a);
                 (y..b).any(|j| (x..r).any(|i| GetPixel(dc, i, j) == view::color(ink)))
             };
-            assert!(contains(Pin(7, 0), 0xff394d));
-            assert!(!contains(Pin(7, 1), 0xff394d));
-            assert!(contains(Pin(2, a.wdm_width()), 0xff5264));
-            assert!(contains(Pin(2, a.wdm_width() + 1), 0xff5264));
-            assert!(!contains(Pin(2, 0), 0xff5264));
+            assert!(contains(a, Pin(7, 0), 0xff394d));
+            assert!(!contains(a, Pin(7, 1), 0xff394d));
+            assert!(contains(a, Pin(2, a.wdm_width()), 0xff5264));
+            assert!(contains(a, Pin(2, a.wdm_width() + 1), 0xff5264));
+            assert!(!contains(a, Pin(2, 0), 0xff5264));
+            let preview = a.preview;
+            for (tab, hot) in [(None, 0), (Some(8), 1)] {
+                a.preview = tab;
+                draw(dc, layout, a);
+                assert!(contains(a, Pin(5, hot), 0xff394d));
+                assert!(!contains(a, Pin(5, 1 - hot), 0xff394d));
+            }
+            a.preview = preview;
         })
     });
     if let Some(path) = std::env::var_os("ASIO_INDICATORS") {
@@ -955,6 +963,7 @@ fn desktop_roundtrip() {
             assert!(a.live.is_none() && !a.switching && a.levels.is_some());
             assert!(a.note.contains("частота"));
         });
+        auxiliary_undo(win);
         recording_stall(win);
         network_stall(win);
         first_block_timeout(win);
@@ -965,6 +974,58 @@ fn desktop_roundtrip() {
             recovery_edges(win);
         }
         DestroyWindow(win).unwrap();
+    }
+}
+
+#[inline(never)]
+unsafe fn auxiliary_undo(win: HWND) {
+    for rack in [6, 8] {
+        let (original, profile) = app(|a| {
+            a.probe = None;
+            let old = std::mem::replace(a, App::new());
+            a.show_pair(rack).unwrap();
+            a.show_pair(4).unwrap();
+            let mut l = live::Live::simulated(empty_profile());
+            let aux = empty_profile();
+            if rack == 6 {
+                l.stream().looper(Some(&aux)).unwrap();
+                l.loop_profile = Some(aux);
+                l.looping = true;
+            } else {
+                l.stream().secondary(Some(&aux)).unwrap();
+                l.secondary_profile = Some(aux);
+                l.start_network(
+                    true,
+                    live::Network::Input("127.0.0.1:0".parse().unwrap(), 0., false),
+                )
+                .unwrap();
+            }
+            a.live = Some(l);
+            a.show_pair(rack).unwrap();
+            (old, a.encode(false).unwrap())
+        });
+        action(win, Action::Undo);
+        app(|a| {
+            assert!(a.has_pair(rack));
+            assert_eq!(a.encode(false).unwrap(), profile);
+            assert_eq!(a.preview, Some(rack));
+            assert_eq!(a.undo.len(), 1);
+            assert!(!a.note.is_empty());
+            let l = a.live.as_mut().unwrap();
+            if rack == 6 {
+                assert!(l.looping);
+                l.stream().looper(None).unwrap();
+                l.looping = false;
+            } else {
+                assert!(l.jobs[3].is_some());
+                devices::finish(l, 3).unwrap();
+            }
+        });
+        action(win, Action::Undo);
+        app(|a| {
+            assert!(!a.has_pair(rack) && a.undo.is_empty() && a.preview.is_none());
+            *a = original;
+        });
     }
 }
 

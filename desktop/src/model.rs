@@ -639,26 +639,34 @@ impl App {
         }
     }
     pub fn undo(&mut self) {
-        // Do not display a restored destination while the socket still sends to another one.
-        if let (Some(live), Some((_, prev))) = (&self.live, self.undo.last()) {
-            for g in [4, 5] {
-                let base = self.block(g);
-                let params = base + 0x8010..base + SIZE;
-                if live.jobs[(g - 3) as usize].is_some()
-                    && self.profile.bytes()[params.clone()] != prev[params]
-                {
-                    self.note = asio_link_host::tr!(
-                        "Для отмены отключите сеть.",
-                        "Disconnect the network to undo."
-                    )
-                    .into();
-                    return;
-                }
+        if self.live.is_none() {
+            if let Some((rack, bytes)) = self.undo.pop() {
+                self.show_document(bytes, rack);
             }
+            return;
         }
-        if let Some((rack, b)) = self.undo.pop() {
-            self.show_document(b, if self.live.is_some() { 4 } else { rack })
+        // Undo snapshots use canonical rack order. Keep the current document
+        // and history intact until the running graph accepts the replacement.
+        let Some((_, bytes)) = self.undo.last() else {
+            return;
+        };
+        let Ok(doc) = asio_link_core::oas::Document::parse(bytes.clone()) else {
+            self.note = asio_link_host::tr!(
+                "Неверная структура профиля OAS.",
+                "Invalid OAS profile structure."
+            )
+            .into();
+            return;
+        };
+        if let Err(message) = self.apply_document(&doc.main, &doc.extra) {
+            self.note = message;
+            return;
         }
+        self.undo.pop();
+        self.profile = doc.main;
+        self.extra = doc.extra;
+        self.rack = 4;
+        self.refresh_controls();
     }
     pub fn reset_delay(&mut self, group: u32, pair: usize) {
         let k = Knob {

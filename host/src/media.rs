@@ -231,13 +231,14 @@ impl Ports {
         let Some(o) = &self.output else { return };
         self.plan
             .combine(self.f, host, driver, &mut self.scratch, &mut self.out);
+        // Preserve overloads for the meter, but send only full-scale PCM.
+        if let Some(m) = meter {
+            m.record(&self.out, self.f);
+        }
         for x in &mut self.out {
             *x = x.clamp(-1., 1.)
         }
         o.push(&self.out);
-        if let Some(m) = meter {
-            m.record(&self.out, self.f);
-        }
     }
 }
 pub(crate) const LOOP_CHANNELS: usize = 64;
@@ -412,5 +413,49 @@ fn retry_only_established_connections_lost_during_the_stall() {
         assert_eq!(job.status(), 3);
         assert_eq!(job.disconnected_since(before), retry);
         assert!(!job.disconnected_since(Instant::now() + Duration::from_secs(1)));
+    }
+}
+
+#[test]
+fn network_peaks_before_clipping() {
+    let mut raw = vec![0xff; 5 * 0x8128];
+    for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
+        for (dst, val) in b
+            .chunks_exact_mut(4)
+            .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
+        {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    let mut profile = Profile::parse(raw).unwrap();
+    for column in 0..2 {
+        profile
+            .set(asio_link_core::oas::Route {
+                group: 5,
+                bank: 1,
+                row: 0,
+                column,
+                level: 256,
+            })
+            .unwrap();
+    }
+    let make = || Ports::new(Plan::new(&profile).unwrap(), 64, 32).unwrap();
+    let mut ports = make();
+    let mut second = make();
+    let (tx, rx) = pool(16 * 64, 2);
+    let (tx2, rx2) = pool(16 * 64, 2);
+    ports.output = Some(tx);
+    second.output = Some(tx2);
+    ports.secondary = Some(Box::new(second));
+    for level in [0.5, 0.75] {
+        let mut meter = bridge::Meter::default();
+        ports.send(&[0.; 2048], &[level; 2048], Some(&mut meter));
+        for reader in [&rx, &rx2] {
+            assert_eq!(reader.ready.try_recv().unwrap()[0], 1.);
+        }
+        assert_eq!(
+            [meter.0[0], ports.aux_peaks[3].0[0]],
+            [(level * 2.) as f32; 2]
+        );
     }
 }
