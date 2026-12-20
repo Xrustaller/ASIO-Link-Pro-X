@@ -14,4 +14,20 @@ foreach ($layout in '16devices_2channels','4devices_8channels') {
         }
     }
 }
+$legacy = New-Item -ItemType Directory -Force -Path (Join-Path $Destination '2016')
+foreach ($ext in 'sys','cat','inf') {
+    $file = "asiovadpro.$ext"
+    $path = Join-Path $legacy.FullName $file
+    if (!(Test-Path -LiteralPath $path)) {
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/DirkoAudio/ASIOLinkProRepack/$revision/original_extracted/x64/$file" -OutFile $path -MaximumRetryCount 2
+    }
+}
+# Restore the byte-exact catalogued 2016 stereo INF. The upstream x64
+# directory only includes the 4x8 INF. Both hashes are checked below.
+$stereo = Join-Path $legacy.FullName 'stereo.inf'
+if (!(Test-Path -LiteralPath $stereo)) {
+    $sourceInf = (Resolve-Path -LiteralPath (Join-Path $Destination '16devices_2channels/asiovadpro.inf')).Path
+    $text = [IO.File]::ReadAllText($sourceInf, [Text.Encoding]::Latin1)
+    [IO.File]::WriteAllText($stereo, $text.Replace('02/16/2017,13.37.53.806','07/31/2016,9.28.18.236'), [Text.Encoding]::Latin1)
+}
 & "$PSScriptRoot/check-vad-package.ps1" -Root $Destination -HashesOnly

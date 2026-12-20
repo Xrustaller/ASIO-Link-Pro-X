@@ -23,7 +23,8 @@ try {
     $defines = @("/DReleaseVersion=$version")
     if ($VadRoot) {
         $packages = & ./check-vad-package.ps1 -Root $VadRoot -HashesOnly
-        if (@($packages).Count -ne 2) { throw 'Both ASIOVADPRO layouts required' }
+        if (@($packages).Count -eq 4) { $defines += "/DLegacyVad=$VadRoot\2016" }
+        elseif (@($packages).Count -ne 2) { throw 'Both ASIOVADPRO layouts required' }
         $defines += "/DVad=$VadRoot"
     }
     cargo fmt --all -- --check

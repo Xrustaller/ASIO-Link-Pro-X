@@ -190,7 +190,7 @@ impl Prefs {
         Some((cfg, id))
     }
 }
-fn file() -> io::Result<PathBuf> {
+pub(super) fn file() -> io::Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::Error::other("LOCALAPPDATA"))?)
             .join("AsioLinkRust")
@@ -232,7 +232,7 @@ pub fn load(a: &mut App, restore: bool) -> bool {
     }
     auto
 }
-unsafe fn login(on: bool) -> Result<(), String> {
+pub(super) unsafe fn login(on: bool) -> Result<(), String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let value = format!("\"{}\" --startup", path.display());
     let bytes: Vec<u8> = value

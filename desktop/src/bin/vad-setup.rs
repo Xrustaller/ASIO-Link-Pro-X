@@ -119,6 +119,7 @@ unsafe fn run() -> windows::core::Result<i32> {
             if reboot.as_bool() {
                 return Ok(3010);
             }
+            let mut failure = 1062;
             for _ in 0..30 {
                 if let Some(dev) = existing()? {
                     let mut status = CM_DEVNODE_STATUS_FLAGS(0);
@@ -126,6 +127,10 @@ unsafe fn run() -> windows::core::Result<i32> {
                     if CM_Get_DevNode_Status(&mut status, &mut problem, dev.DevInst, 0)
                         == CR_SUCCESS
                     {
+                        if problem == CM_PROB_UNSIGNED_DRIVER {
+                            failure = 52;
+                            break;
+                        }
                         if problem == CM_PROB_NEED_RESTART {
                             return Ok(3010);
                         }
@@ -139,7 +144,7 @@ unsafe fn run() -> windows::core::Result<i32> {
             if let Some((set, dev)) = &mut created {
                 let _ = SetupDiRemoveDevice(set.0, dev);
             }
-            Ok(1062)
+            Ok(failure)
         }
         _ => Ok(87),
     }

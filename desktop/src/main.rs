@@ -6,6 +6,7 @@ mod live;
 mod model;
 mod parameter;
 mod profiles;
+mod reset;
 mod theme;
 mod tool;
 mod tray;
@@ -705,6 +706,13 @@ unsafe fn run() -> windows::core::Result<()> {
     Ok(())
 }
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--reset-settings")) {
+        if let Err(e) = reset::run() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     unsafe {
         use windows::Win32::System::Com::*;
         if let Err(e) = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
