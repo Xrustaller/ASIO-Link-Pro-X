@@ -73,6 +73,7 @@ pub(super) struct Device {
     clock: Arc<ClockState>,
     thread: Mutex<Option<(JoinHandle<()>, asio_link_host::multi::Wake)>>,
     initialized: AtomicBool,
+    awaiting_driver: AtomicBool,
     active: Mutex<Vec<(bool, usize)>>,
 }
 impl Device {
@@ -81,7 +82,9 @@ impl Device {
         self.active.lock().unwrap().clear();
         let mut w = self.work.lock().unwrap();
         w.buffers = None;
-        w.remote.release_driver();
+        if w.remote.release_driver() {
+            self.awaiting_driver.store(true, SeqCst);
+        }
     }
     pub(super) fn halt(&self) {
         let mut thread = self.thread.lock().unwrap();
@@ -145,6 +148,9 @@ unsafe fn device<'a>(p: This) -> &'a Device {
     (*p).peer.as_ref().unwrap()
 }
 pub(super) unsafe extern "system" fn init(p: This, _: Ptr) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) && refresh(p).is_none() {
+        return 0;
+    }
     device(p).initialized.store(true, SeqCst);
     1
 }
@@ -152,6 +158,9 @@ unsafe extern "system" fn name(_: This, out: *mut u8) {
     text(out, "ASIO Link Pro X")
 }
 unsafe extern "system" fn channels(p: This, a: *mut i32, b: *mut i32) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if a.is_null() || b.is_null() {
         return INVALID;
     }
@@ -159,6 +168,9 @@ unsafe extern "system" fn channels(p: This, a: *mut i32, b: *mut i32) -> i32 {
     0
 }
 unsafe extern "system" fn size(p: This, a: *mut i32, b: *mut i32, c: *mut i32, d: *mut i32) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if [a, b, c, d].iter().any(|v| v.is_null()) {
         return INVALID;
     }
@@ -170,6 +182,9 @@ unsafe extern "system" fn size(p: This, a: *mut i32, b: *mut i32, c: *mut i32, d
     0
 }
 unsafe extern "system" fn rate(p: This, out: *mut f64) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if out.is_null() {
         return INVALID;
     }
@@ -177,6 +192,9 @@ unsafe extern "system" fn rate(p: This, out: *mut f64) -> i32 {
     0
 }
 unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if r == device(p).rate || device(p).caps.supports(r) {
         0
     } else {
@@ -215,6 +233,7 @@ unsafe fn refresh(p: This) -> Option<(f64, i32)> {
     *dev.clock.latency.lock().unwrap() = next.latency();
     *dev.clock.now.lock().unwrap() = (0, 0);
     dev.work.lock().unwrap().remote = next;
+    dev.awaiting_driver.store(false, SeqCst);
     Some((dev.rate, dev.frames))
 }
 // Only the primary, idle DAW can replace the negotiated stream. Never
@@ -241,6 +260,9 @@ unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
     -997
 }
 unsafe extern "system" fn set_rate(p: This, r: f64) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if r == device(p).rate {
         return 0;
     }
@@ -250,6 +272,9 @@ unsafe extern "system" fn set_rate(p: This, r: f64) -> i32 {
     change(p, r, device(p).frames)
 }
 unsafe extern "system" fn position(p: This, n: *mut [u32; 2], t: *mut [u32; 2]) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if n.is_null() || t.is_null() {
         return INVALID;
     }
@@ -259,6 +284,9 @@ unsafe extern "system" fn position(p: This, n: *mut [u32; 2], t: *mut [u32; 2]) 
     0
 }
 unsafe extern "system" fn info(p: This, ch: *mut Info) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     let Some(c) = ch.as_mut() else { return INVALID };
     if !(0..device(p).channels[usize::from(c.input != 1)]).contains(&c.index)
         || !matches!(c.input, 0 | 1)
@@ -290,6 +318,9 @@ unsafe extern "system" fn create(
     f: i32,
     c: *const Callbacks,
 ) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     let d = device(p);
     if !d.initialized.load(SeqCst) || d.thread.lock().unwrap().is_some() {
         return -997;
@@ -487,6 +518,9 @@ unsafe extern "system" fn dispose(p: This) -> i32 {
     0
 }
 unsafe extern "system" fn latency(p: This, a: *mut i32, b: *mut i32) -> i32 {
+    if device(p).awaiting_driver.load(SeqCst) {
+        return -997;
+    }
     if a.is_null() || b.is_null() {
         return INVALID;
     }
@@ -585,6 +619,7 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
         }),
         thread: Mutex::new(None),
         initialized: AtomicBool::new(false),
+        awaiting_driver: AtomicBool::new(false),
         active: Mutex::new(Vec::new()),
     });
     0

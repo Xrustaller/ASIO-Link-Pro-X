@@ -55,6 +55,7 @@ const ASK: u64 = 1;
 const ACCEPTED: u64 = 2;
 const RELEASED: u64 = 3;
 const REFUSED: u64 = 4;
+const OPENING: u64 = 5;
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DriverReply {
@@ -400,13 +401,20 @@ impl Peer {
                 return DriverReply::Timeout;
             }
             let result = match v & 7 {
-                RELEASED => return DriverReply::Released,
+                RELEASED => DriverReply::Released,
                 REFUSED => DriverReply::Refused,
                 ASK | ACCEPTED if !expired => return DriverReply::Waiting,
                 _ => DriverReply::Timeout,
             };
+            // Claim the handoff before dropping the graph lock. A timeout on
+            // the DAW side must not revive the old session once opening begins.
+            let next = if result == DriverReply::Released {
+                (v & !7) | OPENING
+            } else {
+                0
+            };
             if slot
-                .compare_exchange(v, 0, std::sync::atomic::Ordering::AcqRel, Acquire)
+                .compare_exchange(v, next, std::sync::atomic::Ordering::AcqRel, Acquire)
                 .is_ok()
             {
                 return result;
@@ -696,24 +704,28 @@ impl Remote {
     }
     // Only on the IASIO control thread after halting and releasing the buffers.
     // A DAW may query the new format immediately when disposeBuffers returns.
-    pub fn release_driver(&self) {
+    pub fn release_driver(&self) -> bool {
         let slot = self.pipe.word(CHANGE);
         let v = slot.load(Acquire);
         if v >= DECLINED || v & 7 != ACCEPTED {
-            return;
+            return false;
         }
         let released = (v & !7) | RELEASED;
         if slot
             .compare_exchange(v, released, std::sync::atomic::Ordering::AcqRel, Acquire)
             .is_err()
         {
-            return;
+            return false;
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.pipe.get(CLOSED) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let _ = slot.compare_exchange(released, 0, std::sync::atomic::Ordering::AcqRel, Acquire);
+        // Cancel only an unclaimed release. Once the host owns it, the old
+        // format is invalid even if the new driver is still opening.
+        slot.compare_exchange(released, 0, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .is_err()
+            || self.pipe.get(CLOSED) != 0
     }
     pub fn take_notices(&self) -> u32 {
         self.take_events().0

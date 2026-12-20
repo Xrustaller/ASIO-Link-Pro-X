@@ -1318,7 +1318,7 @@ unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, switch: bool) {
         )
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(16);
     while !marker.exists() {
         assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(5));
@@ -1675,17 +1675,36 @@ unsafe fn check_driver_switch(
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    for (i, pick) in [2, 1, 2].into_iter().enumerate() {
+    for (i, pick) in [2, 1, 2, 0].into_iter().enumerate() {
         while !app(|a| {
             let l = a.live.as_ref().unwrap();
             l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
         }) {
             wait();
         }
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            if i == 2 {
+                l.mock_open = Some(|probe| {
+                    std::thread::sleep(std::time::Duration::from_millis(3350));
+                    probe.request_rate(44100);
+                    probe.request_buffer_change()
+                });
+            } else if i == 3 {
+                l.mock_open = Some(|_| false);
+            }
+        });
         tool::choose_test_driver(win, pick);
-        while app(|a| a.live.as_ref().unwrap().requested_driver().is_some()) {
+        while app(|a| a.live.as_ref().and_then(|l| l.requested_driver()).is_some()) {
             live::tick(win, 71);
             wait();
+        }
+        if i == 3 {
+            app(|a| {
+                assert!(a.live.is_none() && !a.switching && a.failed_stream.is_some());
+                assert_eq!(daw::saved_driver(a), Some(replacement));
+            });
+            break;
         }
         while !app(|a| {
             let l = a.live.as_ref().unwrap();
@@ -1703,17 +1722,20 @@ unsafe fn check_driver_switch(
             if i != 2 {
                 assert!(!a.note.is_empty());
             }
-            assert_eq!(daw::saved_driver(a), a.driver);
+            daw::saved(a);
+            assert_eq!(daw::saved_driver(a), Some(original));
             let l = a.live.as_mut().unwrap();
             let block = l.pulse(2);
             assert_eq!(block[32 + 7], 0.5);
             assert!((block[64 + 2] - 0.5).abs() <= 1. / 32767.);
         });
+        live::tick(win, 71);
+        app(|a| assert_eq!(daw::saved_driver(a), a.driver));
     }
     assert!(child.wait().unwrap().success());
     app(|a| {
         a.live = None;
         a.daw = None;
     });
-    eprintln!("DAW refusal, failed driver rollback, successful switch and MIX return passed");
+    eprintln!("DAW refusal, rollback, slow format change, MIX return and dual failure passed");
 }

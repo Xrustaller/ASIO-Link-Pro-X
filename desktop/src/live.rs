@@ -174,6 +174,9 @@ struct DriverChoice {
 }
 pub struct Live {
     driver_choice: Option<DriverChoice>,
+    pub awaiting_return: bool,
+    #[cfg(test)]
+    pub mock_open: Option<fn(&mut asio_link_host::probe::Probe) -> bool>,
     pub driver_error: Option<String>,
     clips: Box<Peaks>,
     pub jobs: [Option<asio_link_host::media::Job>; 5],
@@ -209,6 +212,9 @@ impl Live {
     fn new(owner: Owner, wdm: bool) -> Self {
         Self {
             driver_choice: None,
+            awaiting_return: false,
+            #[cfg(test)]
+            mock_open: None,
             driver_error: None,
             clips: Box::new(Peaks([[None; 64]; 12])),
             jobs: [None, None, None, None, None],
@@ -656,6 +662,7 @@ unsafe fn negotiate(win: HWND) -> bool {
     let Some((mut old, wanted, prior, wdm, id, channels, prefs)) = request else {
         return false;
     };
+    let awaiting_return = old.awaiting_return;
     let warm = std::mem::take(&mut old.warm);
     let initial = old.initial_flags;
     drop(old);
@@ -682,6 +689,7 @@ unsafe fn negotiate(win: HWND) -> bool {
             );
         }
         l.initial_flags = initial;
+        l.awaiting_return = awaiting_return;
         app(|a| daw::attach(a, &mut l))?;
         Ok(Box::new(l))
     };
@@ -743,6 +751,13 @@ pub unsafe fn tick(win: HWND, id: usize) {
     let event = app(|a| {
         let live = a.live.as_mut()?;
         if live.tick(&a.profile) {
+            // Opening hardware and publishing an invitation do not prove
+            // that the DAW accepted the new format and returned audio.
+            if live.awaiting_return && live.activity.daw_progress.is_some_and(|(_, done)| done > 0)
+            {
+                live.awaiting_return = false;
+                daw::saved(a);
+            }
             return None;
         }
         let reason = live.activity.reset_reason;
@@ -1053,6 +1068,9 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         wdm,
         policy,
         primary,
+        #[cfg(test)]
+        mock_open,
+        awaiting_return,
         mut deferred,
         ..
     } = old;
@@ -1076,8 +1094,10 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         let copy = Profile::parse(profile.bytes().to_vec()).unwrap();
         let mut next = match owner.take() {
             #[cfg(test)]
-            Some(Owner::Mock(probe)) => {
-                if target.is_some() && driver == Some(DriverId::zeroed()) {
+            Some(Owner::Mock(mut probe)) => {
+                if mock_open.is_some_and(|open| !open(&mut probe))
+                    || (target.is_some() && driver == Some(DriverId::zeroed()))
+                {
                     owner = Some(Owner::Mock(probe));
                     return Err("Mock driver unavailable".into());
                 }
@@ -1210,6 +1230,7 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             }
             next.warm = warm;
             next.recovered = !daw_restart;
+            next.awaiting_return = switched || awaiting_return;
             if let Some(old) = deferred.as_mut() {
                 if target.is_some() {
                     old.release_primary();
@@ -1226,7 +1247,6 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
                 a.note = warnings.join(" · ");
                 if switched {
                     a.driver = target;
-                    daw::saved(a);
                 }
             });
         }

@@ -138,7 +138,7 @@ fn save(a: &App, wdm: bool) -> io::Result<()> {
 }
 pub fn saved(a: &mut App) {
     if let Some(l) = &a.live {
-        if l.primary.is_some() {
+        if l.primary.is_some() && !l.awaiting_return {
             if let Err(e) = save(a, l.wdm) {
                 a.note = asio_link_host::local_format!("Профиль DAW · {e}", "DAW profile · {e}")
             }
@@ -191,7 +191,7 @@ pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String>
         channels: s.width() as u32,
         profile: direct(s.width()),
     };
-    if persist {
+    if persist && !l.awaiting_return {
         save(a, l.wdm).map_err(|e| e.to_string())?;
     }
     let ticket = invite

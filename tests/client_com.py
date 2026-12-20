@@ -64,17 +64,29 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch'):
             while not check() and time.monotonic()<deadline:
                 time.sleep(.002)
             assert check(), (messages,received)
+        sizes=[I() for _ in range(4)]
+        hz=c.c_double()
         for i in range(3):
-            assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)==0
+            if i==2:
+                # The replacement is still opening when disposeBuffers returns.
+                assert call(device,13,P)(c.byref(hz))!=0
+                assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])!=0
+                assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)!=0
+                wait_for(lambda:call(device,3,P)(None)==1)
+            frames=512 if i==2 else 256
+            assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
+            assert sizes[2].value==frames,sizes[2].value
+            assert call(device,13,P)(c.byref(hz))==0 and hz.value==(44100 if i==2 else 48000)
+            assert call(device,19,P,I,I,P)(lanes,2,frames,callbacks)==0
             assert call(device,7)()==0
-            if i<2:
-                # Reject the first request. Accept both subsequent resets.
-                wait_for(lambda:len(messages)==i+2)
-            else:
-                wait_for(lambda:len(received)>=3)
+            wait_for(lambda:len(messages)==i+2)
             assert call(device,8)()==0
             assert call(device,20)()==0
-        assert messages==[3,3,3],messages
+        # Both requested hardware and fallback failed.
+        assert call(device,3,P)(None)==0
+        assert call(device,13,P)(c.byref(hz))!=0
+        assert call(device,19,P,I,I,P)(lanes,2,512,callbacks)!=0
+        assert messages==[3,3,3,3],messages
         assert received==[1.]*3,received
         assert call(device,2)()==0
         assert call(factory,2)()==0
