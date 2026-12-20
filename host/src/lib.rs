@@ -84,7 +84,7 @@ struct Graph {
     src: Vec<f64>,
     dst: Vec<f64>,
     mix: Matrix,
-    meters: Vec<i64>,
+    // meters: Vec<i64>,
     processed: u64,
     client: Option<bridge::Client>,
 }
@@ -110,9 +110,12 @@ impl Graph {
                 return;
             }
         }
+        // Activity.peaks is collected separately in Client::process.
+        // The host never reads the extra source peaks from this pass.
+        // if self.mix.render_metered(self.frames, &self.src, &mut self.dst, &mut self.meters).is_err() {
         if self
             .mix
-            .render_metered(self.frames, &self.src, &mut self.dst, &mut self.meters)
+            .render(self.frames, &self.src, &mut self.dst)
             .is_err()
         {
             return;
@@ -380,7 +383,7 @@ impl Session {
             src: zeros(inputs * f)?,
             dst: zeros(outputs * f)?,
             mix,
-            meters: zeros(inputs)?,
+            // meters: zeros(inputs)?,
             processed: 0,
             client,
         };
