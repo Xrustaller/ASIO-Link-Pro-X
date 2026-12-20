@@ -222,6 +222,40 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
         let _ = DeleteObject(font.into());
     }
 }
+// Popup windows are outside the dialog's composited area.
+unsafe fn draw_popup_row(w: HWND, d: &DRAWITEMSTRUCT) -> bool {
+    let r = d.rcItem;
+    let width = r.right - r.left;
+    let height = r.bottom - r.top;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let Some(row) = Surface::new(d.hDC, width, height) else {
+        return false;
+    };
+    let mut item = *d;
+    item.hDC = row.dc;
+    item.rcItem = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    draw(w, &item);
+    BitBlt(
+        d.hDC,
+        r.left,
+        r.top,
+        width,
+        height,
+        Some(row.dc),
+        0,
+        0,
+        SRCCOPY,
+    )
+    .is_ok()
+}
+
 pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
     match msg {
         WM_INITDIALOG => {
@@ -276,7 +310,9 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
             if !matches!(d.CtlType, ODT_MENU | ODT_BUTTON | ODT_COMBOBOX) {
                 return None;
             }
-            draw(w, d);
+            if d.CtlType == ODT_BUTTON || !draw_popup_row(w, d) {
+                draw(w, d);
+            }
             Some(1)
         }
         _ => None,

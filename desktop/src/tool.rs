@@ -416,8 +416,9 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
     let mut b = vec![
         style as u16,
         (style >> 16) as u16,
-        0,
-        0,
+        // Present the dialog and its children together, including live statistics.
+        WS_EX_COMPOSITED.0 as u16,
+        (WS_EX_COMPOSITED.0 >> 16) as u16,
         0,
         0,
         0,
@@ -689,7 +690,9 @@ unsafe fn send(w: HWND, id: i32, msg: u32, x: usize, y: isize) -> isize {
     SendDlgItemMessageW(w, id, msg, WPARAM(x), LPARAM(y)).0
 }
 unsafe fn check(w: HWND, id: i32, on: bool) {
-    send(w, id, BM_SETCHECK, on as usize, 0);
+    if checked(w, id) != on {
+        send(w, id, BM_SETCHECK, on as usize, 0);
+    }
 }
 unsafe fn selected(w: HWND, id: i32) -> usize {
     send(w, id, CB_GETCURSEL, 0, 0) as usize
@@ -786,6 +789,14 @@ unsafe fn read(w: HWND) -> Result<Prefs, String> {
     )
 }
 thread_local! { static WARNING: Cell<bool> = const {Cell::new(false)}; }
+// Even an identical WM_SETTEXT can repaint a native control synchronously.
+unsafe fn refresh_text(w: HWND, id: i32, text: &str) {
+    let mut current = [0u16; 512];
+    let len = GetDlgItemTextW(w, id, &mut current) as usize;
+    if len == current.len() - 1 || !current[..len].iter().copied().eq(text.encode_utf16()) {
+        let _ = SetDlgItemTextW(w, id, &HSTRING::from(text));
+    }
+}
 unsafe fn status(w: HWND, label: String) {
     let (initial, saved, daw, unavailable) = app(|a| {
         (
@@ -860,7 +871,7 @@ unsafe fn status(w: HWND, label: String) {
         None
     };
     WARNING.set(text.is_some());
-    let _ = SetDlgItemTextW(w, 70, &HSTRING::from(text.unwrap_or(&label)));
+    refresh_text(w, 70, text.unwrap_or(&label));
 }
 unsafe fn refresh(w: HWND) {
     let (active, running, tone, through, wave, label) = app(|a| match &a.live {
@@ -894,7 +905,7 @@ unsafe fn refresh(w: HWND) {
     } else {
         "Init ASIO"
     };
-    let _ = SetDlgItemTextW(w, 50, &HSTRING::from(init));
+    refresh_text(w, 50, init);
     for (id, value) in [(40, tone), (41, through), (42, wave)] {
         check(w, id, value)
     }
@@ -917,7 +928,9 @@ unsafe fn refresh(w: HWND) {
             _ => !active,
         };
         if let Ok(c) = GetDlgItem(Some(w), id) {
-            let _ = EnableWindow(c, enable);
+            if IsWindowEnabled(c).as_bool() != enable {
+                let _ = EnableWindow(c, enable);
+            }
         }
     }
     status(w, label);
@@ -951,9 +964,9 @@ unsafe fn refresh(w: HWND) {
         );
         (monitor, stages, errors)
     });
-    let _ = SetDlgItemTextW(w, 74, &HSTRING::from(stages));
-    let _ = SetDlgItemTextW(w, 73, &HSTRING::from(errors));
-    let _ = SetDlgItemTextW(w, 71, &HSTRING::from(monitor));
+    refresh_text(w, 74, &stages);
+    refresh_text(w, 73, &errors);
+    refresh_text(w, 71, &monitor);
 }
 
 // Preserve the standalone driver's GUID and embedded auto-start profile
@@ -1422,6 +1435,7 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     });
     check(w, 27, true);
     refresh(w);
+    check_idle_refresh(w);
     let mut buffer = [0u16; 128];
     let len = GetDlgItemTextW(w, 71, &mut buffer);
     let text = String::from_utf16_lossy(&buffer[..len as usize]);
@@ -1451,6 +1465,38 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     close();
 }
 #[cfg(test)]
+unsafe fn check_idle_refresh(w: HWND) {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    unsafe extern "system" fn observe(
+        w: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _: usize,
+        data: usize,
+    ) -> LRESULT {
+        if matches!(
+            msg,
+            WM_SETTEXT | BM_SETCHECK | WM_ENABLE | CB_RESETCONTENT | CB_SETCURSEL
+        ) {
+            *(data as *mut usize) += 1;
+        }
+        DefSubclassProc(w, msg, wp, lp)
+    }
+    let mut writes = 0usize;
+    let controls = [10, 11, 12, 13, 14, 15, 40, 41, 42, 50, 70, 71, 73, 74]
+        .map(|id| GetDlgItem(Some(w), id).unwrap());
+    for c in controls {
+        assert!(SetWindowSubclass(c, Some(observe), 99, (&raw mut writes) as usize).as_bool());
+    }
+    SendMessageW(w, WM_TIMER, Some(WPARAM(72)), None);
+    for c in controls {
+        assert!(RemoveWindowSubclass(c, Some(observe), 99).as_bool());
+    }
+    assert_eq!(writes, 0, "timer rewrote unchanged settings");
+}
+
+#[cfg(test)]
 pub fn dialog_roundtrip() {
     unsafe {
         let w = create(HWND::default()).unwrap();
@@ -1459,6 +1505,7 @@ pub fn dialog_roundtrip() {
             assert!(GetDlgItem(Some(w), id).is_err());
         }
         assert_eq!(read(w).unwrap(), Prefs::default());
+        check_idle_refresh(w);
         let shown = |id| {
             let mut s = [0u16; 128];
             let n = GetDlgItemTextW(w, id, &mut s) as usize;
