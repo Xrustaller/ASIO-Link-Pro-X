@@ -55,20 +55,57 @@ impl Sender {
         self.lost.fetch_add(1, Ordering::Relaxed);
     }
 }
+#[derive(Default)]
+struct Stop {
+    requested: AtomicBool,
+    socket: std::sync::Mutex<std::sync::Weak<std::net::TcpStream>>,
+}
+impl Stop {
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+    fn request(&self) {
+        if self.requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Interrupt read_exact/write_all before joining the network worker.
+        // A weak reference lets failed connections close without waiting for UI cleanup.
+        let socket = self.socket.lock().unwrap().upgrade();
+        if let Some(socket) = socket {
+            use std::os::windows::io::AsRawSocket;
+            use windows::Win32::{Foundation::HANDLE, System::IO::CancelIoEx};
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            // Winsock shutdown rejects future operations but an already pending
+            // receive can still wait for the next byte. Cancel only this socket.
+            unsafe {
+                let _ = CancelIoEx(HANDLE(socket.as_raw_socket() as *mut _), None);
+            }
+        }
+    }
+    fn register(&self, stream: std::net::TcpStream) -> Option<Arc<std::net::TcpStream>> {
+        let stream = Arc::new(stream);
+        let mut slot = self.socket.lock().unwrap();
+        if self.requested() {
+            return None;
+        }
+        *slot = Arc::downgrade(&stream);
+        Some(stream)
+    }
+}
 pub struct Job {
     disconnected: Arc<OnceLock<Instant>>,
     state: Arc<AtomicU8>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
     lost: Arc<AtomicU64>,
 }
 impl Job {
     fn spawn(
         lost: Arc<AtomicU64>,
-        work: impl FnOnce(&AtomicBool, &AtomicU8) -> io::Result<()> + Send + 'static,
+        work: impl FnOnce(&Stop, &AtomicU8) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let state = Arc::new(AtomicU8::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::default());
         let disconnected = Arc::new(OnceLock::new());
         let lost_at = disconnected.clone();
         let (s, t) = (state.clone(), stop.clone());
@@ -114,10 +151,10 @@ impl Job {
         self.lost.load(Ordering::Relaxed)
     }
     pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Release)
+        self.stop.request()
     }
     pub fn finish(&mut self) -> io::Result<()> {
-        self.stop.store(true, Ordering::Release);
+        self.stop.request();
         if let Some(w) = self.worker.take() {
             w.join().map_err(|_| io::Error::other("media worker"))??
         }
@@ -362,14 +399,12 @@ impl Standalone {
                         file.write(&b)?;
                         let _ = rx.free.try_send(b);
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        if !stop.load(Ordering::Acquire) =>
-                    {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !stop.requested() => {
                         continue
                     }
                     Err(_) => break,
                 }
-                if stop.load(Ordering::Acquire) {
+                if stop.requested() {
                     while let Ok(b) = rx.ready.try_recv() {
                         file.write(&b)?;
                     }

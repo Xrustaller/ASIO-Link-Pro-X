@@ -1251,6 +1251,84 @@ unsafe fn network_stall(win: HWND) {
             );
         }
     }
+    // Feed the real receiver part of a handshake or a PCM packet. A peer
+    // sending one byte every 40 ms defeats a per-read 500 ms timeout.
+    {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Instant,
+        };
+        let mut l = Live::simulated(profile(0, 8));
+        let capture = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(dest) = capture.local_addr().unwrap() else {
+            unreachable!()
+        };
+        l.start_network(false, Output(dest, 48000, 16)).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while l.jobs[2].as_ref().unwrap().status() != 1 {
+            assert!(Instant::now() < until, "TCP test sender did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (mut socket, _) = capture.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut prefix = [0; 100];
+        socket.read_exact(&mut prefix[..60]).unwrap();
+        l.pulse(64);
+        socket.read_exact(&mut prefix[60..]).unwrap();
+        devices::finish(&mut l, 2).unwrap();
+        app(|a| a.live = Some(l));
+        for (second, bytes) in [(false, 4), (true, 100)] {
+            let addr = address();
+            app(|a| {
+                let l = a.live.as_mut().unwrap();
+                if second {
+                    l.stream().secondary(Some(&profile(1, 9))).unwrap();
+                }
+                l.start_network(second, Input(addr, 0., false)).unwrap();
+            });
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket.set_nodelay(true).unwrap();
+            socket.write_all(&prefix[..bytes]).unwrap();
+            let slow = std::thread::spawn(move || {
+                for _ in 0..24 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    if socket.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+            });
+            std::thread::sleep(Duration::from_millis(120));
+            let slot = if second { 3 } else { 1 };
+            assert_eq!(
+                app(|a| a.live.as_ref().unwrap().jobs[slot]
+                    .as_ref()
+                    .unwrap()
+                    .status()),
+                u8::from(second)
+            );
+            let started = Instant::now();
+            PostMessageW(Some(win), WM_APP + 2, WPARAM(0), LPARAM(0)).unwrap();
+            if second {
+                devices::control(|l| devices::finish(l, slot)).unwrap();
+            } else {
+                action(win, Action::Net(4));
+            }
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, Some(win), WM_APP + 2, WM_APP + 2, PM_REMOVE).as_bool());
+            DispatchMessageW(&msg);
+            let elapsed = started.elapsed();
+            eprintln!("Partial TCP packet, slot {slot}: {elapsed:?}");
+            slow.join().unwrap();
+            assert!(elapsed < Duration::from_millis(250));
+            assert!(app(
+                |a| !a.switching && a.live.as_ref().unwrap().jobs[slot].is_none()
+            ));
+        }
+        app(|a| a.live = None);
+    }
     for cross in [false, true] {
         let (original, settings) = app(|a| {
             let old = std::mem::replace(&mut a.profile, profile(0, 8));

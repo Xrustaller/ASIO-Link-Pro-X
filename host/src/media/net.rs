@@ -135,12 +135,27 @@ fn read_block(s: &mut impl Read, c: Channel, n: usize) -> io::Result<Vec<f64>> {
     }
     Ok(samples)
 }
+// Local shutdown interrupts socket I/O. Report a disconnect only if the
+// worker failed independently of the user's stop request.
+fn tcp_job(
+    lost: Arc<AtomicU64>,
+    work: impl FnOnce(&Stop, &AtomicU8) -> io::Result<()> + Send + 'static,
+) -> io::Result<Job> {
+    Job::spawn(lost, move |stop, state| {
+        let result = work(stop, state);
+        if stop.requested() {
+            Ok(())
+        } else {
+            result
+        }
+    })
+}
 fn accept(
     listener: TcpListener,
     mut tx: Sender,
     replacements: Receiver<(Sender, usize)>,
     mut advance: usize,
-    stop: &AtomicBool,
+    stop: &Stop,
     state: &AtomicU8,
     rate: u32,
     f: usize,
@@ -148,8 +163,8 @@ fn accept(
     sync: bool,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
-    let mut stream = loop {
-        if stop.load(Ordering::Acquire) {
+    let stream = loop {
+        if stop.requested() {
             return Ok(());
         }
         match listener.accept() {
@@ -160,6 +175,10 @@ fn accept(
             Err(e) => return Err(e),
         }
     };
+    let Some(socket) = stop.register(stream) else {
+        return Ok(());
+    };
+    let mut stream = socket.as_ref();
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let (c, n, wire, block) = read_format(&mut stream)?;
@@ -170,7 +189,7 @@ fn accept(
     let mut buf = vec![0.; f * 16];
     let mut cursor = 0;
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.requested() {
         let raw = read_block(&mut stream, c, n)?;
         // Change queues at a packet boundary. Never reuse samples from a partial block.
         if let Ok((next, skip)) = replacements.try_recv() {
@@ -252,8 +271,8 @@ impl Standalone {
         let (tx, rx) = pool(f * 16, 8 + delay);
         let clock = Arc::<AtomicU64>::default();
         let ticks = clock.clone();
-        let job = Job::spawn(tx.lost.clone(), move |stop, state| {
-            let result = accept(
+        let job = tcp_job(tx.lost.clone(), move |stop, state| {
+            accept(
                 listener,
                 tx,
                 replacements,
@@ -264,12 +283,7 @@ impl Standalone {
                 f,
                 &ticks,
                 sync,
-            );
-            if stop.load(Ordering::Acquire) {
-                Ok(())
-            } else {
-                result
-            }
+            )
         })?;
         self.port(|p| {
             let p = if second {
@@ -304,23 +318,30 @@ impl Standalone {
         let c = codec(bits)?;
         let f = self.frames() as usize;
         let (tx, rx) = pool(f * 16, 8);
-        let job = Job::spawn(tx.lost.clone(), move |stop, state| {
+        let job = tcp_job(tx.lost.clone(), move |stop, state| {
             let mut bank = resample::Bank::new(local, rate, bits, f, false, false)?;
             let mut data = Vec::new();
             let mut elapsed = 0u128;
-            let mut s = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(800))?;
+            if stop.requested() {
+                return Ok(());
+            }
+            let s = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(800))?;
+            let Some(socket) = stop.register(s) else {
+                return Ok(());
+            };
+            let mut s = socket.as_ref();
             s.set_nodelay(true)?;
             s.set_write_timeout(Some(Duration::from_millis(500)))?;
             let start = unsafe { bridge::timeGetTime() } as u64 * 1_000_000;
             s.write_all(&format(rate, scaled, bits, start, bank.delay_ms))?;
             state.store(1, Ordering::Release);
             let mut seq = 1u64;
-            while !stop.load(Ordering::Acquire) {
+            while !stop.requested() {
                 match rx.ready.recv_timeout(Duration::from_millis(25)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(_) => continue,
                     Ok(b) => {
-                        if stop.load(Ordering::Acquire) {
+                        if stop.requested() {
                             break;
                         }
                         let stamp = start + (elapsed * 1_000_000_000 / local as u128) as u64;
@@ -371,6 +392,36 @@ mod tests {
         }
     }
     #[test]
+    fn stop_before_registration_and_during_silent_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancelled = Stop::default();
+        cancelled.request();
+        let client = TcpStream::connect(addr).unwrap();
+        assert!(cancelled.register(listener.accept().unwrap().0).is_none());
+        drop(client);
+
+        let _silent = TcpStream::connect(addr).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (ready, wait) = sync_channel(1);
+        let mut job = tcp_job(Arc::default(), move |stop, state| {
+            let socket = stop.register(reader).unwrap();
+            state.store(1, Ordering::Release);
+            ready.send(()).unwrap();
+            read_format(&mut socket.as_ref()).map(|_| ())
+        })
+        .unwrap();
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let before = Instant::now();
+        job.finish().unwrap();
+        assert!(before.elapsed() < Duration::from_millis(250));
+        assert!(!job.disconnected_since(before));
+    }
+    #[test]
     fn local_tcp() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -382,7 +433,7 @@ mod tests {
                 tx,
                 replacements,
                 0,
-                &AtomicBool::new(false),
+                &Stop::default(),
                 &AtomicU8::new(0),
                 48000,
                 64,
