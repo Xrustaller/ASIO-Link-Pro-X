@@ -328,16 +328,7 @@ unsafe extern "system" fn set_rate(p: Ptr, hz: f64) -> i32 {
 }
 #[cfg(test)]
 pub(crate) fn check_tool() {
-    let mut bytes = vec![255u8; 5 * 0x8128];
-    for (i, b) in bytes.chunks_exact_mut(0x8128).enumerate() {
-        for (c, n) in b
-            .chunks_exact_mut(4)
-            .zip([0x404a7f, 0x8128, i as u32 + 1, 256])
-        {
-            c.copy_from_slice(&n.to_le_bytes());
-        }
-        b[0x8010..].fill(0);
-    }
+    let bytes = crate::tests::profile_fixture(0);
     for (inputs, outputs, hz) in [(0, 2, 44100), (2, 0, 44100), (3, 7, 44100), (7, 3, 96000)] {
         let (_table, d) = simulated_device(48000, 256);
         let cfg = ToolConfig {
@@ -411,7 +402,7 @@ pub(crate) fn check_tool() {
         })
         .unwrap();
     check_callback_clock(&profile);
-    let mut probe = Probe::new(Profile::parse(profile.bytes().to_vec()).unwrap()).unwrap();
+    let mut probe = Probe::new(profile.clone()).unwrap();
     let key = probe.stream().add_realtime_peer().unwrap();
     let remote = super::multi::Remote::open(key, N, F, 48000., &profile).unwrap();
     probe.measure(64).unwrap();
@@ -445,7 +436,7 @@ pub(crate) fn check_tool() {
             level: 256,
         })
         .unwrap();
-    let copy = || Profile::parse(profile.bytes().to_vec()).unwrap();
+    let copy = || profile.clone();
     probe.update(copy()).unwrap();
     for direction in [0, 1] {
         FAILED_TRANSFER.set(Some(direction));
@@ -466,7 +457,7 @@ pub(crate) fn check_tool() {
 
 #[cfg(test)]
 fn check_callback_clock(profile: &Profile) {
-    let probe = Probe::new(Profile::parse(profile.bytes().to_vec()).unwrap()).unwrap();
+    let probe = Probe::new(profile.clone()).unwrap();
     let key = probe.stream().add_peer(0).unwrap();
     let mut remote = super::multi::Remote::open(key, N, F, 48000., profile).unwrap();
     let cb = unsafe { (*probe.device.get()).callback };
@@ -517,9 +508,7 @@ fn check_callback_clock(profile: &Profile) {
         Some(ResetReason::Clock)
     );
     drop(remote);
-    let mut restarted = probe
-        .reopen(Profile::parse(profile.bytes().to_vec()).unwrap())
-        .unwrap();
+    let mut restarted = probe.reopen(profile.clone()).unwrap();
     assert!(restarted.measure(64).unwrap()[64] > 0.99);
     assert!(!restarted.stream().poll().unwrap().reset);
 }

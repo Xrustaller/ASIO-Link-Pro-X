@@ -178,3 +178,16 @@ fn overrun_uses_exact_period_and_keeps_counters() {
         assert_eq!(timing.max_processing, 5333);
     }
 }
+
+/// Keep the test racks unrouted. Legacy fixtures have an all-ones metadata
+/// tail, while the probe requires zero delays and disabled network settings.
+pub(crate) fn profile_fixture(tail: u8) -> Vec<u8> {
+    let mut bytes = asio_link_core::oas::Profile::empty().bytes().to_vec();
+    for rack in bytes
+        .as_chunks_mut::<{ asio_link_core::oas::RECORD_SIZE }>()
+        .0
+    {
+        rack[0x8010..].fill(tail);
+    }
+    bytes
+}

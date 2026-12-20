@@ -97,7 +97,7 @@ fn response_codes() {
 fn latency_frames_preserve_sign_and_truncate() {
     use asio_link_core::oas::Profile;
     let mut raw = vec![0u8; 5 * 0x8128];
-    for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
+    for (i, b) in raw.as_chunks_mut::<0x8128>().0.iter_mut().enumerate() {
         for (j, val) in [0x404a7f_u32, 0x8128, (i + 1) as u32, 256]
             .iter()
             .enumerate()
@@ -117,10 +117,12 @@ fn latency_frames_preserve_sign_and_truncate() {
 
 fn empty_profile() -> asio_link_core::oas::Profile {
     let mut raw = vec![0u8; 5 * 0x8128];
-    for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
-        for (dst, val) in b
-            .chunks_exact_mut(4)
-            .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
+    for (i, b) in raw.as_chunks_mut::<0x8128>().0.iter_mut().enumerate() {
+        for (dst, val) in
+            b.as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
         {
             dst.copy_from_slice(&val.to_le_bytes());
         }
@@ -134,7 +136,7 @@ fn delay_update_requires_unchanged_routes_and_record_order() {
     let mut raw = empty_profile().bytes().to_vec();
     raw.rotate_left(SIZE * 2);
     let p = Profile::parse(raw.clone()).unwrap();
-    for block in raw.chunks_exact_mut(SIZE) {
+    for block in raw.as_chunks_mut::<SIZE>().0 {
         if matches!(block[8], 2 | 3) {
             block[0x80a8..].fill(1);
         }

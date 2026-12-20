@@ -11,9 +11,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         p.set(*r)?;
     }
     let mut n = routes.len();
-    for b in doc.extra.chunks_exact(0x8128) {
-        for (i, v) in b[16..0x8010].chunks_exact(4).enumerate() {
-            let level = i32::from_le_bytes(v.try_into()?);
+    for b in doc
+        .extra
+        .as_chunks::<{ asio_link_core::oas::RECORD_SIZE }>()
+        .0
+    {
+        for (i, v) in b[16..0x8010].as_chunks::<4>().0.iter().enumerate() {
+            let level = i32::from_le_bytes(*v);
             if level >= 0 {
                 println!(
                     "{},{},{},{},{}",

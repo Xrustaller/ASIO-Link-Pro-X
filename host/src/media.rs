@@ -466,16 +466,7 @@ fn retry_only_established_connections_lost_during_the_stall() {
 
 #[test]
 fn network_peaks_before_clipping() {
-    let mut raw = vec![0xff; 5 * 0x8128];
-    for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
-        for (dst, val) in b
-            .chunks_exact_mut(4)
-            .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
-        {
-            dst.copy_from_slice(&val.to_le_bytes());
-        }
-    }
-    let mut profile = Profile::parse(raw).unwrap();
+    let mut profile = Profile::parse(crate::tests::profile_fixture(0xff)).unwrap();
     for column in 0..2 {
         profile
             .set(asio_link_core::oas::Route {

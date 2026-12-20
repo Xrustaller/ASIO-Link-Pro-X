@@ -1,13 +1,17 @@
 use crate::matrix::Matrix;
 // ASIO Link Pro 2.4.4.2 OAS. Preserve unknown fields and inactive cells verbatim.
-const SIZE: usize = 0x8128;
+pub const RECORD_SIZE: usize = 0x8128;
+pub const PROFILE_SIZE: usize = 5 * RECORD_SIZE;
+use RECORD_SIZE as SIZE;
 const WDM_DELAYS: usize = 0x80a8;
 const SIDE: usize = 64;
 const BANK_BYTES: usize = SIDE * SIDE * 4;
 fn bank_cells(block: &[u8], bank: u8) -> impl Iterator<Item = (u8, u8, i32)> + '_ {
     let start = 16 + usize::from(bank) * BANK_BYTES;
     block[start..start + BANK_BYTES]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .map(|(i, cell)| ((i / SIDE) as u8, (i % SIDE) as u8, word(cell) as i32))
 }
@@ -32,13 +36,13 @@ pub struct Document {
 }
 impl Document {
     pub fn parse(mut bytes: Vec<u8>) -> Result<Self, &'static str> {
-        if bytes.len() % SIZE != 0 || !matches!(bytes.len() / SIZE, 5 | 7 | 9) {
+        if !bytes.len().is_multiple_of(SIZE) || !matches!(bytes.len() / SIZE, 5 | 7 | 9) {
             return Err("Invalid OAS length");
         }
-        let extra = bytes.split_off(5 * SIZE);
+        let extra = bytes.split_off(PROFILE_SIZE);
         let main = Profile::parse(bytes)?;
         let mut ids = Vec::new();
-        for b in extra.chunks_exact(SIZE) {
+        for b in extra.as_chunks::<SIZE>().0 {
             if word(b) != MAGIC || word(&b[4..]) != SIZE as u32 {
                 return Err("Invalid OAS extension");
             }
@@ -54,7 +58,9 @@ impl Document {
     }
     pub fn has_looper(&self) -> bool {
         self.extra
-            .chunks_exact(2 * SIZE)
+            .as_chunks::<{ 2 * SIZE }>()
+            .0
+            .iter()
             .any(|b| word(&b[8..]) == 6)
     }
     pub fn into_bytes(self) -> Vec<u8> {
@@ -69,11 +75,13 @@ impl Document {
         let id = if network { 8 } else { 6 };
         let pair = self
             .extra
-            .chunks_exact(2 * SIZE)
+            .as_chunks::<{ 2 * SIZE }>()
+            .0
+            .iter()
             .find(|b| word(&b[8..]) == id)
             .ok_or("Missing auxiliary group pair")?;
         let mut out = self.main.0;
-        for block in out.chunks_exact_mut(SIZE) {
+        for block in out.as_chunks_mut::<SIZE>().0 {
             let g = word(&block[8..]);
             if matches!(g, 4 | 5) {
                 let start = (g - 4) as usize * SIZE;
@@ -84,14 +92,42 @@ impl Document {
         Profile::parse(out)
     }
 }
+#[derive(Clone)]
 pub struct Profile(Vec<u8>);
 impl Profile {
+    /// New five-rack profile without routes. Preserve the desktop MIX and network defaults.
+    pub fn empty() -> Self {
+        let mut b = vec![0; PROFILE_SIZE];
+        for (i, s) in b.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
+            for (f, n) in
+                s.as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([MAGIC, SIZE as u32, i as u32 + 1, 256])
+            {
+                f.copy_from_slice(&n.to_le_bytes())
+            }
+            s[16..0x8010].fill(255);
+            if i == 2 {
+                for d in s[WDM_DELAYS..].as_chunks_mut::<8>().0 {
+                    d.copy_from_slice(&25f64.to_le_bytes())
+                }
+            }
+            if i >= 3 {
+                s[0x8012..0x801b].copy_from_slice(b"127.0.0.1");
+                s[0x8094..0x8098].copy_from_slice(&16u32.to_le_bytes());
+                s[0x8098..0x809c].copy_from_slice(&44100u32.to_le_bytes())
+            }
+        }
+        Self(b)
+    }
+
     pub fn parse(bytes: Vec<u8>) -> Result<Self, &'static str> {
-        if bytes.len() != 5 * SIZE {
+        if bytes.len() != PROFILE_SIZE {
             return Err("Expected five 0x8128-byte OAS records");
         }
         let mut seen = [false; 6];
-        for block in bytes.chunks_exact(SIZE) {
+        for block in bytes.as_chunks::<SIZE>().0 {
             if word(block) != MAGIC || word(&block[4..]) != SIZE as u32 {
                 return Err("Unsupported OAS header");
             }
@@ -103,8 +139,12 @@ impl Profile {
         }
         Ok(Self(bytes))
     }
-    fn group(&self, id: u32) -> Option<&[u8]> {
-        self.0.chunks_exact(SIZE).find(|b| word(&b[8..]) == id)
+    pub fn group(&self, id: u32) -> Option<&[u8; SIZE]> {
+        self.0
+            .as_chunks::<SIZE>()
+            .0
+            .iter()
+            .find(|b| word(&b[8..]) == id)
     }
     pub fn group_level(&self, group: u32) -> Option<i32> {
         self.group(group).map(|b| word(&b[12..]) as i32)
@@ -113,8 +153,10 @@ impl Profile {
     /// A record reordering or a change to any unknown field falls back to a full update.
     pub fn matches_except_wdm_delays(&self, other: &Self) -> bool {
         self.0
-            .chunks_exact(SIZE)
-            .zip(other.0.chunks_exact(SIZE))
+            .as_chunks::<SIZE>()
+            .0
+            .iter()
+            .zip(other.0.as_chunks::<SIZE>().0)
             .all(|(a, b)| {
                 let end = match word(&a[8..]) {
                     2 | 3 => WDM_DELAYS,
@@ -151,7 +193,7 @@ impl Profile {
     }
     /// Iterate matrices in a sequence of OAS group records, including auxiliary racks.
     pub fn block_routes(bytes: &[u8]) -> impl Iterator<Item = Route> + '_ {
-        bytes.chunks_exact(SIZE).flat_map(|b| {
+        bytes.as_chunks::<SIZE>().0.iter().flat_map(|b| {
             let group = word(&b[8..]);
             (0..=1).flat_map(move |bank| {
                 bank_cells(b, bank).filter_map(move |(row, column, level)| {
@@ -172,7 +214,9 @@ impl Profile {
         }
         let b = self
             .0
-            .chunks_exact_mut(SIZE)
+            .as_chunks_mut::<SIZE>()
+            .0
+            .iter_mut()
             .find(|b| word(&b[8..]) == r.group)
             .ok_or("Unknown group")?;
         let i = 16 + r.bank as usize * BANK_BYTES + 4 * (r.row as usize * SIDE + r.column as usize);
@@ -184,8 +228,8 @@ impl Profile {
 mod tests {
     use super::*;
     fn fixture() -> Vec<u8> {
-        let mut data = vec![255; 5 * SIZE];
-        for (i, b) in data.chunks_exact_mut(SIZE).enumerate() {
+        let mut data = vec![255; PROFILE_SIZE];
+        for (i, b) in data.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
             b[..4].copy_from_slice(&MAGIC.to_le_bytes());
             b[4..8].copy_from_slice(&(SIZE as u32).to_le_bytes());
             b[12..16].copy_from_slice(&256i32.to_le_bytes());
@@ -235,6 +279,29 @@ mod tests {
         p.set(Route { level: -1, ..r }).unwrap();
         assert_eq!(p.bytes(), bytes);
     }
+    #[test]
+    fn new_profile_is_empty_and_independent_after_cloning() {
+        let p = Profile::empty();
+        assert_eq!(p.routes().count(), 0);
+        assert_eq!(p.wdm_offsets(2, 48000), Some([0; 16]));
+        assert_eq!(p.wdm_offsets(3, 48000), Some([1200; 16]));
+        let mut copy = p.clone();
+        copy.set(Route {
+            group: 1,
+            bank: 0,
+            row: 0,
+            column: 0,
+            level: 256,
+        })
+        .unwrap();
+        assert_eq!(copy.routes().count(), 1);
+        assert_eq!(p.routes().count(), 0);
+        assert_eq!(
+            Document::parse(p.bytes().to_vec()).unwrap().into_bytes(),
+            p.bytes()
+        );
+    }
+
     #[test]
     fn malformed_files_rejected() {
         let mut data = fixture();
@@ -340,20 +407,25 @@ mod extended {
         let mut bytes = Vec::new();
         for g in [2u32, 3, 1, 4, 5, 6, 7, 8, 9] {
             let mut r = vec![255; SIZE];
-            for (dst, n) in r.chunks_exact_mut(4).zip([MAGIC, SIZE as u32, g, 256 + g]) {
+            for (dst, n) in
+                r.as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([MAGIC, SIZE as u32, g, 256 + g])
+            {
                 dst.copy_from_slice(&n.to_le_bytes())
             }
             bytes.extend(r);
         }
         for (net, id) in [(true, 8), (false, 6)] {
             let file = Document::parse(bytes.clone()).unwrap();
-            assert_eq!(file.extra, &bytes[5 * SIZE..]);
+            assert_eq!(file.extra, &bytes[PROFILE_SIZE..]);
             let p = file.auxiliary(net).unwrap();
             assert_eq!(p.group_level(4), Some(256 + id));
             assert_eq!(p.group_level(5), Some(257 + id));
         }
         for i in [5, 6] {
-            bytes.copy_within(4 * SIZE..5 * SIZE, i * SIZE);
+            bytes.copy_within(4 * SIZE..PROFILE_SIZE, i * SIZE);
         }
         assert!(Document::parse(bytes.clone())
             .unwrap()

@@ -185,7 +185,9 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         asio_link_host::tr!("Отмена", "Cancel"),
     );
     b.push(0);
-    b.chunks_exact(2)
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
         .collect()
 }
@@ -413,7 +415,9 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
         },
     );
     b.push(0);
-    b.chunks_exact(2)
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
         .collect()
 }

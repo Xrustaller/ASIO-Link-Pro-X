@@ -43,11 +43,13 @@ fn wide(path: &Path) -> Vec<u8> {
         .collect()
 }
 fn paths(data: &[u8]) -> io::Result<Vec<PathBuf>> {
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let units: Vec<_> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
     units

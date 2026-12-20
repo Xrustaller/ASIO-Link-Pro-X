@@ -1094,7 +1094,9 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         s.status()
     } else if let Some(levels) = a.levels {
         let mut counts = levels
-            .chunks_exact(32)
+            .as_chunks::<32>()
+            .0
+            .iter()
             .map(|p| p.iter().filter(|v| **v != 0.).count());
         asio_link_host::local_format!(
             "Тест {}   ·   Host {}   Out {}   WDM {}",

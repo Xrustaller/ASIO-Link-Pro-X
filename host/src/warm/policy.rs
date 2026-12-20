@@ -33,7 +33,7 @@ unsafe fn wave_id(index: u32) -> Option<String> {
     let mut bytes = 0u32;
     if waveOutMessage(h, SIZE, (&mut bytes as *mut u32) as usize, 0) != 0
         || !(2..=65536).contains(&bytes)
-        || bytes % 2 != 0
+        || !bytes.is_multiple_of(2)
     {
         return None;
     }
@@ -392,7 +392,10 @@ mod tests {
 
         let d = samples(48000);
         assert_eq!(d.len(), 96000);
-        assert_eq!(d.chunks_exact(2).filter(|p| p[0] != p[1]).count(), 0);
+        assert_eq!(
+            d.as_chunks::<2>().0.iter().filter(|p| p[0] != p[1]).count(),
+            0
+        );
         assert_eq!(d.windows(2).filter(|v| v[0] <= 0 && v[1] > 0).count(), 880);
     }
 }

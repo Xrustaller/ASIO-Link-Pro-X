@@ -905,9 +905,7 @@ unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     };
     let addr = |g: u8| -> Result<_, String> {
         let b = p
-            .bytes()
-            .chunks_exact(SIZE)
-            .find(|b| b[8] == g)
+            .group(u32::from(g))
             .ok_or(asio_link_host::tr!("Нет группы", "Missing group"))?;
         let name = String::from_utf8_lossy(&b[0x8012..0x8092]);
         let endpoint = net::address(name.split('\0').next().unwrap_or(""))

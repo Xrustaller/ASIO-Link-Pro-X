@@ -935,16 +935,7 @@ impl Drop for Remote {
 mod configuration_tests {
     use super::*;
     fn empty_profile() -> Profile {
-        let mut raw = vec![0xff; 5 * 0x8128];
-        for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
-            for (dst, val) in b
-                .chunks_exact_mut(4)
-                .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
-            {
-                dst.copy_from_slice(&val.to_le_bytes());
-            }
-        }
-        Profile::parse(raw).unwrap()
+        Profile::parse(crate::tests::profile_fixture(0xff)).unwrap()
     }
     fn return_profile() -> Profile {
         let mut profile = empty_profile();
@@ -1241,7 +1232,10 @@ mod configuration_tests {
             let period = Duration::from_secs_f64(frames as f64 / rate as f64);
             for stalled in [true, false] {
                 let mut bytes = direct_profile(32).bytes().to_vec();
-                for b in bytes.chunks_exact_mut(0x8128) {
+                for b in bytes
+                    .as_chunks_mut::<{ asio_link_core::oas::RECORD_SIZE }>()
+                    .0
+                {
                     b[0x8010..].fill(0);
                 }
                 let probe =

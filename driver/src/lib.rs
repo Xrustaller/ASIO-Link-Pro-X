@@ -154,7 +154,11 @@ pub unsafe extern "system" fn AsioLinkCreateHosted(
         return POINTER;
     }
     *out = null_mut();
-    if device.is_null() || profile.is_null() || len != 5 * 0x8128 || channels <= 0 {
+    if device.is_null()
+        || profile.is_null()
+        || len != asio_link_core::oas::PROFILE_SIZE
+        || channels <= 0
+    {
         return INVALID;
     }
     let Ok(profile) =
@@ -717,7 +721,7 @@ pub unsafe extern "system" fn AsioLinkUpdateProfile(
     data: *const u8,
     len: usize,
 ) -> i32 {
-    if device.is_null() || data.is_null() || len != 5 * 0x8128 {
+    if device.is_null() || data.is_null() || len != asio_link_core::oas::PROFILE_SIZE {
         return INVALID;
     }
     let Some(bridge) = (*device.cast::<Object>()).hosted.as_ref() else {

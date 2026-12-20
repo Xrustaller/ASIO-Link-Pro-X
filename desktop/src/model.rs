@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use windows::core::GUID;
 const UNDO_LIMIT: usize = 20;
-pub const SIZE: usize = 0x8128;
+pub use asio_link_core::oas::{PROFILE_SIZE, RECORD_SIZE as SIZE};
 pub const ROWS: [u32; 7] = [2, 1, 6, 7, 3, 4, 5];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pin(pub u32, pub u8);
@@ -72,27 +72,7 @@ pub struct App {
     pub note: String,
 }
 pub(crate) fn empty_profile() -> Profile {
-    let mut b = vec![0; SIZE * 5];
-    for (i, s) in b.chunks_exact_mut(SIZE).enumerate() {
-        for (f, n) in s
-            .chunks_exact_mut(4)
-            .zip([0x404a7f, SIZE as u32, i as u32 + 1, 256])
-        {
-            f.copy_from_slice(&n.to_le_bytes())
-        }
-        s[16..0x8010].fill(255);
-        if i == 2 {
-            for d in s[0x80a8..].chunks_exact_mut(8) {
-                d.copy_from_slice(&25f64.to_le_bytes())
-            }
-        }
-        if i >= 3 {
-            s[0x8012..0x801b].copy_from_slice(b"127.0.0.1");
-            s[0x8094..0x8098].copy_from_slice(&16u32.to_le_bytes());
-            s[0x8098..0x809c].copy_from_slice(&44100u32.to_le_bytes())
-        }
-    }
-    Profile::parse(b).unwrap()
+    Profile::empty()
 }
 #[cfg(test)]
 fn demo() -> Profile {
@@ -207,7 +187,7 @@ impl App {
     pub fn dirty(&self) -> bool {
         (if self.rack == 4 {
             !self.saved.starts_with(self.profile.bytes())
-                || self.saved.get(5 * SIZE..) != Some(self.extra.as_slice())
+                || self.saved.get(PROFILE_SIZE..) != Some(self.extra.as_slice())
         } else {
             self.saved != self.canonical(self.profile.bytes())
         }) || self
@@ -231,7 +211,9 @@ impl App {
             let base = self.block(g);
             let block = profile
                 .bytes()
-                .chunks_exact(SIZE)
+                .as_chunks::<SIZE>()
+                .0
+                .iter()
                 .find(|b| b[8] == g as u8)
                 .unwrap();
             if self.profile.bytes()[base + 0x8010..base + SIZE] != block[0x8010..] {
@@ -425,12 +407,14 @@ impl App {
         if rack == 4 {
             return;
         }
-        let (main, extra) = bytes.split_at_mut(5 * SIZE);
+        let (main, extra) = bytes.split_at_mut(PROFILE_SIZE);
         let pair = extra
-            .chunks_exact_mut(2 * SIZE)
+            .as_chunks_mut::<{ 2 * SIZE }>()
+            .0
+            .iter_mut()
             .find(|b| b[8] == rack)
             .unwrap();
-        for b in main.chunks_exact_mut(SIZE) {
+        for b in main.as_chunks_mut::<SIZE>().0 {
             if matches!(b[8], 4 | 5) {
                 let start = (b[8] - 4) as usize * SIZE;
                 b[12..].swap_with_slice(&mut pair[start + 12..start + SIZE]);
@@ -446,13 +430,19 @@ impl App {
     }
     fn show_document(&mut self, mut b: Vec<u8>, rack: u8) {
         Self::swap_pair(&mut b, rack);
-        self.extra = b.split_off(5 * SIZE);
+        self.extra = b.split_off(PROFILE_SIZE);
         self.profile = Profile::parse(b).unwrap();
         self.rack = rack;
         self.refresh()
     }
     pub fn has_pair(&self, rack: u8) -> bool {
-        rack == 4 || self.extra.chunks_exact(2 * SIZE).any(|p| p[8] == rack)
+        rack == 4
+            || self
+                .extra
+                .as_chunks::<{ 2 * SIZE }>()
+                .0
+                .iter()
+                .any(|p| p[8] == rack)
     }
     pub fn show_pair(&mut self, rack: u8) -> Result<(), String> {
         if self.live.is_some() && matches!(rack, 4 | 6 | 8) && self.has_pair(rack) {
@@ -484,9 +474,9 @@ impl App {
             }
             self.push_undo(bytes.clone());
             let template = empty_profile();
-            let at = if rack == 6 { 5 * SIZE } else { bytes.len() };
+            let at = if rack == 6 { PROFILE_SIZE } else { bytes.len() };
             let mut pair = template.bytes()[3 * SIZE..].to_vec();
-            for (i, b) in pair.chunks_exact_mut(SIZE).enumerate() {
+            for (i, b) in pair.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
                 b[8..12].copy_from_slice(&(rack as u32 + i as u32).to_le_bytes());
             }
             bytes.splice(at..at, pair);
@@ -497,7 +487,9 @@ impl App {
     pub fn block(&self, g: u32) -> usize {
         self.profile
             .bytes()
-            .chunks_exact(SIZE)
+            .as_chunks::<SIZE>()
+            .0
+            .iter()
             .position(|s| s[8] == g as u8)
             .unwrap()
             * SIZE
@@ -575,7 +567,7 @@ impl App {
             self.probe = None;
             return;
         };
-        let profile = Profile::parse(self.profile.bytes().to_vec()).unwrap();
+        let profile = self.profile.clone();
         let ok = if let Some(probe) = &self.probe {
             probe.update(profile).is_ok()
         } else {
@@ -623,7 +615,7 @@ impl App {
             self.preview = None;
         }
         self.other_routes.clear();
-        for pair in self.extra.chunks_exact(2 * SIZE) {
+        for pair in self.extra.as_chunks::<{ 2 * SIZE }>().0 {
             if !matches!(pair[8], 6 | 8) {
                 continue;
             }

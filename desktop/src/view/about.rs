@@ -86,7 +86,9 @@ fn template(driver: &str) -> Vec<u32> {
         b.push(0);
     }
     b.push(0);
-    b.chunks_exact(2)
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
         .collect()
 }

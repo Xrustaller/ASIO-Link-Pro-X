@@ -682,7 +682,9 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         item(0x80, id, x, 392, w, 19, tab | u32::from(id == 1), label)
     }
     b.push(0);
-    b.chunks_exact(2)
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
         .collect()
 }

@@ -114,7 +114,10 @@ impl Matrix {
         output: &mut [f64],
         mut meters: Option<&mut [i64]>,
     ) -> Result<(), &'static str> {
-        if frames == 0 || input.len() % frames != 0 || output.len() % frames != 0 {
+        if frames == 0
+            || !input.len().is_multiple_of(frames)
+            || !output.len().is_multiple_of(frames)
+        {
             return Err("Partial channel");
         }
         let inputs = input.len() / frames;

@@ -673,9 +673,7 @@ fn desktop_roundtrip() {
             std::fs::remove_file(tmp).unwrap();
             a.show_pair(4).unwrap();
             a.probe = None;
-            a.live = Some(live::Live::simulated(
-                asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
-            ));
+            a.live = Some(live::Live::simulated(a.profile.clone()));
             for id in [6, 8, 4] {
                 a.show_pair(id).unwrap();
                 assert_eq!(a.tab(), id);
@@ -842,9 +840,7 @@ fn desktop_roundtrip() {
             *a = App::example();
             a.probe = None;
             a.levels = None;
-            let mut live = live::Live::simulated(
-                asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
-            );
+            let mut live = live::Live::simulated(a.profile.clone());
             assert_eq!(live.stream().frames(), 256);
             assert_eq!(live.stream().rate(), 48000.);
             assert_eq!(live.stream().latency(), Some([0, 0]));
@@ -1051,10 +1047,10 @@ fn desktop_roundtrip() {
                 eprintln!("Primary DAW COM callback and HOST IN MIX passed");
                 // Separate COM process sends on LOOPER 64. The server contributes
                 // 0.5 and the client 0.25, then both see exactly one block of 0.75.
-                use asio_link_core::oas::{Document, Profile, Route};
+                use asio_link_core::oas::{Document, Route};
                 let key = live.stream().add_peer(500).unwrap();
-                let mut host = Profile::parse(a.profile.bytes().to_vec()).unwrap();
-                let mut peer = Profile::parse(a.profile.bytes().to_vec()).unwrap();
+                let mut host = a.profile.clone();
+                let mut peer = a.profile.clone();
                 for (p, send, receive, level) in [(&mut host, 0, 9, 128), (&mut peer, 1, 10, 256)] {
                     p.set(Route {
                         group: 5,
@@ -1074,13 +1070,15 @@ fn desktop_roundtrip() {
                     .unwrap();
                 }
                 let mut bytes = a.profile.bytes().to_vec();
-                for block in bytes.chunks_exact_mut(SIZE) {
+                for block in bytes.as_chunks_mut::<{ SIZE }>().0.iter_mut() {
                     block[16..0x8010].fill(255);
                 }
                 for g in [4u32, 5] {
                     let start = peer
                         .bytes()
-                        .chunks_exact(SIZE)
+                        .as_chunks::<{ SIZE }>()
+                        .0
+                        .iter()
                         .position(|b| b[8] == g as u8)
                         .unwrap()
                         * SIZE;
@@ -1126,7 +1124,7 @@ fn desktop_roundtrip() {
                 live.stream().remove_peer(key).unwrap();
                 live.stream().looper(None).unwrap();
             }
-            let mut aux = asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap();
+            let mut aux = a.profile.clone();
             for (group, bank, column) in [(5, 1, 0), (4, 0, 9)] {
                 aux.set(asio_link_core::oas::Route {
                     group,
@@ -1214,7 +1212,7 @@ fn desktop_roundtrip() {
                     for (i, buf) in bytes.chunks(512).enumerate() {
                         let mut raw = [0i16; 256];
                         if i >= muted {
-                            for (v, b) in raw.iter_mut().zip(buf.chunks_exact(2)) {
+                            for (v, b) in raw.iter_mut().zip(buf.as_chunks::<2>().0) {
                                 *v = i16::from_le_bytes([b[0], b[1]])
                             }
                         }
@@ -1261,9 +1259,7 @@ fn desktop_roundtrip() {
             assert!(a.live.is_none() && a.levels.is_some());
             assert!(a.note.contains("сброс"));
             a.probe = None;
-            let mut live = live::Live::simulated(
-                asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
-            );
+            let mut live = live::Live::simulated(a.profile.clone());
             live.recover = true;
             live.mock().request_rate(0);
             a.live = Some(live);
@@ -1504,9 +1500,7 @@ unsafe fn recording_stall(win: HWND) {
     };
     app(|a| {
         a.probe = None;
-        let mut l = live::Live::simulated(
-            asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
-        );
+        let mut l = live::Live::simulated(a.profile.clone());
         l.jobs[0] = Some(l.stream().record(&path).unwrap());
         for source in [64, 65, 66] {
             assert_eq!(l.pulse(source)[source - 32], 1.);
@@ -1773,9 +1767,7 @@ unsafe fn network_stall(win: HWND) {
 #[inline(never)]
 unsafe fn first_block_timeout(win: HWND) {
     app(|a| {
-        let mut l = live::Live::simulated(
-            asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
-        );
+        let mut l = live::Live::simulated(a.profile.clone());
         l.started = false;
         l.simulate_missing_blocks();
         assert!(l.tick(&a.profile));
@@ -1911,9 +1903,7 @@ unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str) {
                 level: 256,
             })
             .unwrap();
-        let mut l = live::Live::simulated(
-            asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
-        );
+        let mut l = live::Live::simulated(a.profile.clone());
         daw::publish(a, &mut l, false).unwrap();
         a.live = Some(l);
     });

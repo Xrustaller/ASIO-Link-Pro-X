@@ -398,12 +398,11 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     {
         return LRESULT(0);
     }
-    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
-        || (msg == WM_KEYDOWN && wp.0 != 27)
+    if (matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
+        || (msg == WM_KEYDOWN && wp.0 != 27))
+        && app(|a| a.knob.is_some() || a.pressed_reset.is_some())
     {
-        if app(|a| a.knob.is_some() || a.pressed_reset.is_some()) {
-            return LRESULT(0);
-        }
+        return LRESULT(0);
     }
     match msg {
         WM_TIMER if wp.0 == endpoint_names::TIMER => {

@@ -43,8 +43,8 @@ pub fn embed(dll: bool) {
             let at = 6 + 16 * i + 12;
             let dib = u32::from_le_bytes(active[at..at + 4].try_into().unwrap()) as usize;
             assert_eq!(active[dib + 14], 4);
-            for color in active[dib + 40..dib + 104].chunks_exact_mut(4) {
-                if color == [255, 0, 255, 0] {
+            for color in active[dib + 40..dib + 104].as_chunks_mut::<4>().0 {
+                if *color == [255, 0, 255, 0] {
                     color.copy_from_slice(&[0, 255, 0, 0]);
                 }
             }

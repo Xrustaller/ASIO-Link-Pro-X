@@ -100,7 +100,7 @@ pub struct Preset {
 }
 impl Preset {
     pub fn parse(bytes: &[u8]) -> Result<Self, i32> {
-        if bytes.len() != 48 + 5 * 0x8128 || &bytes[..8] != b"ALPX64\x01\0" {
+        if bytes.len() != 48 + asio_link_core::oas::PROFILE_SIZE || &bytes[..8] != b"ALPX64\x01\0" {
             return Err(INVALID);
         }
         let id = GUID::try_from(std::str::from_utf8(&bytes[8..44]).map_err(|_| INVALID)?)
@@ -164,13 +164,7 @@ mod tests {
     fn fixture() -> Vec<u8> {
         let mut b = b"ALPX64\x01\0aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_vec();
         b.extend(32u32.to_le_bytes());
-        for i in 1..=5u32 {
-            let mut block = vec![255; 0x8128];
-            for (p, n) in block.chunks_exact_mut(4).zip([0x404a7fu32, 0x8128, i, 256]) {
-                p.copy_from_slice(&n.to_le_bytes())
-            }
-            b.extend(block)
-        }
+        b.extend(crate::tests::profile_fixture(0xff));
         b
     }
     #[test]

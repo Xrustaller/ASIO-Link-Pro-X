@@ -99,9 +99,11 @@ fn restart_limit_requires_sustained_audio() {
         let mut now = Instant::now();
         let mut poll = |blocks: u64, reply: bool, reset: bool| {
             now += Duration::from_millis(100);
-            let mut current = Activity::default();
-            current.blocks = previous.blocks + blocks;
-            current.reset = reset;
+            let mut current = Activity {
+                blocks: previous.blocks + blocks,
+                reset,
+                ..Default::default()
+            };
             if managed {
                 let done = previous.daw_progress.map_or(0, |(_, n)| n);
                 current.daw_progress = Some((1, if reply { current.blocks } else { done }));
@@ -354,7 +356,7 @@ impl Live {
     }
     pub fn switch_profile(&mut self, profile: &Profile) -> Result<(), String> {
         for attempt in 0..=20 {
-            let copy = Profile::parse(profile.bytes().to_vec()).unwrap();
+            let copy = profile.clone();
             match self.stream().update(copy) {
                 Ok(()) => {
                     self.pending = false;
@@ -375,9 +377,7 @@ impl Live {
         unreachable!()
     }
     pub fn apply(&mut self, profile: &Profile) {
-        let result = self
-            .stream()
-            .update(Profile::parse(profile.bytes().to_vec()).unwrap());
+        let result = self.stream().update(profile.clone());
         self.pending = matches!(result, Err(Error::Busy));
         self.rejected = result.is_err() && !self.pending;
     }
@@ -674,7 +674,7 @@ unsafe fn negotiate(win: HWND) -> bool {
         let mut settings = prefs.clone();
         settings.hz = hz;
         settings.frames = frames;
-        let profile = app(|a| Profile::parse(a.profile.bytes().to_vec()).unwrap());
+        let profile = app(|a| a.profile.clone());
         let mut l = open(
             win,
             Preset {
@@ -928,7 +928,7 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
         Preset {
             id,
             channels: a.channels,
-            profile: Profile::parse(a.profile.bytes().to_vec()).unwrap(),
+            profile: a.profile.clone(),
         }
     });
     let result = open(win, preset, &name, wdm, start, settings).and_then(|mut live| {
@@ -1047,7 +1047,7 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         a.switching = true;
         (
             a.live.take().unwrap(),
-            Profile::parse(a.profile.bytes().to_vec()).unwrap(),
+            a.profile.clone(),
             a.driver,
             a.channels,
         )
@@ -1116,7 +1116,7 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     };
     drop(policy);
     let mut build = |driver: Option<DriverId>, rollback: bool| -> Result<Live, String> {
-        let copy = Profile::parse(profile.bytes().to_vec()).unwrap();
+        let copy = profile.clone();
         let mut next = match owner.take() {
             #[cfg(test)]
             Some(Owner::Mock(mut probe)) => {
