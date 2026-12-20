@@ -161,3 +161,20 @@ fn lifecycle_and_mixed_sample_types() {
     }
     probe::check_tool();
 }
+
+#[test]
+fn overrun_uses_exact_period_and_keeps_counters() {
+    use std::time::Duration;
+    let mut timing = bridge::Timing::default();
+    let period = Duration::from_secs_f64(256. / 48000.);
+    for (elapsed, count) in [
+        (period, 0),
+        (period + Duration::from_nanos(1), 1),
+        (Duration::ZERO, 1),
+    ] {
+        timing.begin(Duration::ZERO);
+        timing.finish(elapsed, period);
+        assert_eq!(timing.overruns, count);
+        assert_eq!(timing.max_processing, 5333);
+    }
+}

@@ -570,19 +570,20 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         tab,
         asio_link_host::tr!("Звук Windows…", "Windows Sound…"),
     );
-    item(0x82, 70, 12, 298, 332, 13, 0, "");
+    item(0x82, 70, 12, 292, 332, 12, 0, "");
     item(
         0x82,
         93,
         12,
-        314,
+        305,
         77,
-        13,
+        12,
         0,
         asio_link_host::tr!("Мониторинг", "Monitoring"),
     );
-    item(0x82, 73, 96, 328, 248, 13, 0, "");
-    item(0x82, 71, 96, 314, 248, 13, 0, "");
+    item(0x82, 71, 96, 305, 248, 12, 0, "");
+    item(0x82, 74, 12, 318, 332, 12, 0, "");
+    item(0x82, 73, 12, 331, 332, 12, 0, "");
     item(
         0x82,
         85,
@@ -866,32 +867,37 @@ unsafe fn refresh(w: HWND) {
         }
     }
     status(w, label);
-    let monitor = app(|a| {
+    let (monitor, stages, errors) = app(|a| {
         let Some(l) = a.live.as_ref().filter(|l| l.started) else {
-            return "—".to_string();
+            return ("—".to_string(), String::new(), String::new());
         };
         let t = l.activity.timing;
-        asio_link_host::local_format!(
+        let monitor = asio_link_host::local_format!(
             "ASIO {} · макс. {} мкс      Клиенты {} · макс. {} мкс",
             "ASIO {} · peak {} µs      Clients {} · peak {} µs",
             t.processing,
             t.max_processing,
             t.clients,
             t.max_clients
-        )
-    });
-    let errors = app(|a| {
-        let Some(l) = a.live.as_ref().filter(|l| l.started) else {
-            return String::new();
-        };
-        let t = l.activity.timing;
-        asio_link_host::local_format!(
-            "Пропуски клиентов {} · Пики выхода > 0 дБ {}",
-            "Missed client blocks {} · Output peaks > 0 dB {}",
+        );
+        let stages = asio_link_host::local_format!(
+            "Блокировка {} мкс · Чтение WDM {} мкс · Запись WDM {} мкс · Выход {} мкс",
+            "Lock wait {} µs · WDM read {} µs · WDM write {} µs · Output {} µs",
+            t.graph_wait,
+            t.wdm_read,
+            t.wdm_write,
+            t.output
+        );
+        let errors = asio_link_host::local_format!(
+            "Превышения периода {} · Пропуски клиентов {} · Пики выхода > 0 дБ {}",
+            "Period overruns {} · Missed client blocks {} · Output peaks > 0 dB {}",
+            t.overruns,
             t.missed,
             t.overloads
-        )
+        );
+        (monitor, stages, errors)
     });
+    let _ = SetDlgItemTextW(w, 74, &HSTRING::from(stages));
     let _ = SetDlgItemTextW(w, 73, &HSTRING::from(errors));
     let _ = SetDlgItemTextW(w, 71, &HSTRING::from(monitor));
 }
@@ -1348,6 +1354,11 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     let original = app(|a| {
         let t = &mut a.live.as_mut().unwrap().activity.timing;
         let old = *t;
+        t.graph_wait = 201;
+        t.wdm_read = 302;
+        t.wdm_write = 403;
+        t.output = 54;
+        t.overruns = 75;
         t.missed = 86;
         t.overloads = 97;
         t.processing = 1234;
@@ -1364,9 +1375,14 @@ pub unsafe fn managed_dialog_test(main: HWND) {
     assert!(["1234", "5678", "234", "456"]
         .iter()
         .all(|v| text.contains(v)));
+    let len = GetDlgItemTextW(w, 74, &mut buffer);
+    let stages = String::from_utf16_lossy(&buffer[..len as usize]);
+    assert!(["201", "302", "403", "54"]
+        .iter()
+        .all(|v| stages.contains(v)));
     let len = GetDlgItemTextW(w, 73, &mut buffer);
     let diagnostics = String::from_utf16_lossy(&buffer[..len as usize]);
-    assert!(diagnostics.contains("86") && diagnostics.contains("97"));
+    assert!(diagnostics.contains("75") && diagnostics.contains("86") && diagnostics.contains("97"));
     app(|a| a.live.as_mut().unwrap().activity.timing = original);
     assert!(WARNING.get());
     if let Some(path) = std::env::var_os("ASIO_PREVIEW") {

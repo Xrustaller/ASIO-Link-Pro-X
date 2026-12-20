@@ -120,6 +120,11 @@ impl Graph {
         if let Some(client) = &mut self.client {
             client.process(half, time, direct, &self.src, &mut self.dst, callback_start);
         }
+        let output_start = self
+            .client
+            .as_ref()
+            .and_then(|c| c.period)
+            .map(|_| std::time::Instant::now());
         let mut overload = false;
         for l in self.lanes.iter().filter(|l| !l.input) {
             let n = l.index * self.frames;
@@ -135,6 +140,9 @@ impl Graph {
         // IASIO::outputReady, once per encoded block until the driver declines.
         if !self.ready.is_null() && call!(self.ready, 23, i32) != 0 {
             self.ready = null_mut();
+        }
+        if let (Some(start), Some(client)) = (output_start, &mut self.client) {
+            client.timing.output = start.elapsed().as_micros() as u64;
         }
         self.processed = self.processed.wrapping_add(1)
     }
@@ -165,16 +173,14 @@ unsafe fn dispatch(index: i32, direct: i32, t: Ptr) {
     }
     if let Ok(mut guard) = GRAPH.lock() {
         if let Some(g) = guard.as_mut() {
-            let start = g
-                .client
-                .as_ref()
-                .filter(|c| c.ports.is_some())
-                .map(|_| std::time::Instant::now());
+            if let Some(c) = g.client.as_mut().filter(|c| c.period.is_some()) {
+                c.timing.begin(callback_start.elapsed());
+            }
             g.render(index as usize, t, direct, callback_start);
-            if let (Some(t), Some(c)) = (start, &mut g.client) {
-                let elapsed = t.elapsed().as_micros() as u64;
-                c.timing.processing = elapsed;
-                c.timing.max_processing = c.timing.max_processing.max(elapsed);
+            if let Some(c) = &mut g.client {
+                if let Some(period) = c.period {
+                    c.timing.finish(callback_start.elapsed(), period);
+                }
             }
         }
     }

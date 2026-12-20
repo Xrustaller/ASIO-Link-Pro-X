@@ -4,7 +4,11 @@ use asio_link_core::{
     wdm::{Bus, Outcome, Routing},
     LegacyDeviceLayout,
 };
-use std::{cell::UnsafeCell, sync::Arc};
+use std::{
+    cell::UnsafeCell,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 pub type Transfer = unsafe extern "system" fn(*mut u8, usize) -> i32;
 #[derive(Clone)]
 enum Transport {
@@ -58,6 +62,7 @@ pub(super) struct Client {
     last_stamp: Option<u64>,
     pub(crate) ports: Option<media::Ports>,
     pub(crate) timing: Timing,
+    pub(super) period: Option<Duration>,
     activity: Option<Box<[Meter; 8]>>,
     tool: Option<ToolSignal>,
 }
@@ -108,11 +113,16 @@ impl Client {
         self.sample_position = position.wrapping_add(f as u64);
         let speakers_ready = self.endpoint.as_mut().is_some_and(|e| {
             let send = &e.send;
-            matches!(
+            let start = self.period.map(|_| Instant::now());
+            let complete = matches!(
                 e.bus
                     .read(&mut self.mix, output, stamp, |b| send.exchange(b)),
                 Ok(Outcome::Complete)
-            )
+            );
+            if let Some(start) = start {
+                self.timing.wdm_read = start.elapsed().as_micros() as u64;
+            }
+            complete
         });
         // MIX-only sessions defer reads. Native writes negotiate their own
         // formats and can continue through a failed SPEAKERS transaction.
@@ -128,7 +138,8 @@ impl Client {
                 self.activity.as_mut().map(|a| &mut a[4]),
             );
         }
-        let shared_start = (!self.peers.is_empty()).then_some(callback_start);
+        // The deadline includes earlier work. Client timing begins only here.
+        let clients_start = (!self.peers.is_empty()).then(Instant::now);
         let speakers = self
             .endpoint
             .as_ref()
@@ -151,7 +162,7 @@ impl Client {
         if let Some(data) = looper.as_deref_mut() {
             data.fill(0.)
         }
-        if let Some(start) = shared_start {
+        if clients_start.is_some() {
             let mut capture = self
                 .endpoint
                 .as_mut()
@@ -164,7 +175,7 @@ impl Client {
             // All participants share the original block deadline.
             for peer in self.peers.iter_mut().filter(|p| p.to_input) {
                 if peer.collect(
-                    start,
+                    callback_start,
                     &mut self.mix,
                     capture.as_deref_mut(),
                     looper.as_deref_mut(),
@@ -217,21 +228,24 @@ impl Client {
                 *dst += sample;
             }
         }
-        if let Some(start) = shared_start {
+        if let Some(start) = clients_start {
             let mut capture = self
                 .endpoint
                 .as_mut()
                 .filter(|_| ready)
                 .map(|e| e.capture.as_mut_slice());
             for peer in self.peers.iter_mut().filter(|p| !p.to_input) {
-                if peer.collect(start, output, capture.as_deref_mut(), looper.as_deref_mut()) {
+                if peer.collect(
+                    callback_start,
+                    output,
+                    capture.as_deref_mut(),
+                    looper.as_deref_mut(),
+                ) {
                     self.timing.missed = self.timing.missed.saturating_add(1);
                 }
             }
             self.timing.clients = start.elapsed().as_micros() as u64;
             self.timing.max_clients = self.timing.max_clients.max(self.timing.clients);
-        } else {
-            self.timing.clients = 0;
         }
         if let Some(ports) = &mut self.ports {
             ports.send(&self.mix, output, self.activity.as_mut().map(|a| &mut a[5]));
@@ -244,13 +258,17 @@ impl Client {
         if ready {
             if let Some(e) = &mut self.endpoint {
                 let send = &e.send;
+                let start = self.period.map(|_| Instant::now());
                 let written = e.bus.write_shared(
                     &self.mix,
                     output,
-                    shared_start.map(|_| e.capture.as_slice()),
+                    clients_start.map(|_| e.capture.as_slice()),
                     stamp,
                     |b| send.exchange(b),
                 );
+                if let Some(start) = start {
+                    self.timing.wdm_write = start.elapsed().as_micros() as u64;
+                }
                 if let Some(rows) = &mut self.activity {
                     rows[2].record(e.bus.speaker_samples(), f);
                     if matches!(written, Ok(Outcome::Complete)) {
@@ -544,6 +562,7 @@ impl Bridge {
             last_stamp: None,
             ports: None,
             timing: Timing::default(),
+            period: None,
             activity: None,
             tool: None,
         };
@@ -650,12 +669,34 @@ pub(crate) fn active(samples: &[f64], frames: usize) -> u64 {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Timing {
+    /// Durations in microseconds for the last callback, including graph contention.
     pub processing: u64,
+    pub graph_wait: u64,
+    pub wdm_read: u64,
+    pub wdm_write: u64,
+    pub output: u64,
+    pub overruns: u64,
     pub clients: u64,
     pub max_processing: u64,
     pub max_clients: u64,
     pub missed: u64,
     pub overloads: u64,
+}
+impl Timing {
+    pub(super) fn begin(&mut self, graph_wait: Duration) {
+        self.graph_wait = graph_wait.as_micros() as u64;
+        self.wdm_read = 0;
+        self.wdm_write = 0;
+        self.clients = 0;
+        self.output = 0;
+    }
+    pub(super) fn finish(&mut self, elapsed: Duration, period: Duration) {
+        self.processing = elapsed.as_micros() as u64;
+        self.max_processing = self.max_processing.max(self.processing);
+        if elapsed > period {
+            self.overruns = self.overruns.saturating_add(1);
+        }
+    }
 }
 /// Activity since the last successful poll, including single-sample transients.
 #[derive(Default, Debug)]
@@ -893,6 +934,10 @@ impl Standalone {
             if let Some(e) = &mut client.endpoint {
                 e.bus.strict_clock = config.strict
             }
+            client.period = Some(
+                Duration::try_from_secs_f64(frames as f64 / rate)
+                    .map_err(|_| Error::InvalidConfig)?,
+            );
             client.ports = Some(ports);
             client.tool = Some(ToolSignal {
                 config,

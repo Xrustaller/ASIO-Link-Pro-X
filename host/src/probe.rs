@@ -345,10 +345,69 @@ pub(crate) fn check_tool() {
             stream.begin().unwrap();
             stream.test_signal(true, false).unwrap();
             ((*(*d.get()).callback).switch)(0, 1);
-            assert_eq!(stream.poll().unwrap().blocks, 1);
+            let first = stream.poll().unwrap();
+            assert_eq!(first.blocks, 1);
+            if inputs == 3 && outputs == 7 {
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let holder = std::thread::spawn(move || {
+                    let _graph = super::GRAPH.lock().unwrap();
+                    tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                });
+                rx.recv().unwrap();
+                let start = std::time::Instant::now();
+                ((*(*d.get()).callback).switch)(1, 1);
+                let wall = start.elapsed().as_micros();
+                holder.join().unwrap();
+                let timing = stream.poll().unwrap().timing;
+                println!("GRAPH contention: wall={wall} us, {timing:?}");
+                assert!(timing.graph_wait >= 15_000);
+                assert!(timing.processing >= timing.graph_wait);
+                assert!(u128::from(timing.processing) <= wall);
+                assert!(timing.max_processing >= timing.processing);
+                assert_eq!(timing.overruns, first.timing.overruns + 1);
+                assert_eq!(
+                    (timing.wdm_read, timing.wdm_write, timing.clients),
+                    (0, 0, 0)
+                );
+            }
             if outputs != 0 {
                 assert!((&*(&(*d.get()).samples)[N][0].get())[1] > 0.);
             }
         }
     }
+
+    let mut profile = Profile::parse(bytes).unwrap();
+    profile
+        .set(asio_link_core::oas::Route {
+            group: 3,
+            bank: 1,
+            row: 0,
+            column: 0,
+            level: 256,
+        })
+        .unwrap();
+    let mut probe = Probe::new(Profile::parse(profile.bytes().to_vec()).unwrap()).unwrap();
+    let key = probe.stream().add_realtime_peer().unwrap();
+    let remote = super::multi::Remote::open(key, N, F, 48000., &profile).unwrap();
+    probe.measure(64).unwrap();
+    let timing = probe.stream().poll().unwrap().timing;
+    println!("WDM with silent client: {timing:?}");
+    assert_eq!(timing.missed, 1);
+    assert!(timing.wdm_read > 0 && timing.wdm_write > 0 && timing.output > 0);
+    assert!(timing.clients > 0);
+    assert!(
+        timing.processing
+            >= timing.graph_wait
+                + timing.wdm_read
+                + timing.clients
+                + timing.wdm_write
+                + timing.output
+    );
+    drop(remote);
+    probe.stream().remove_peer(key).unwrap();
+    probe.silence().unwrap();
+    let next = probe.stream().poll().unwrap().timing;
+    assert_eq!(next.clients, 0);
+    assert_eq!(next.max_clients, timing.clients);
 }
