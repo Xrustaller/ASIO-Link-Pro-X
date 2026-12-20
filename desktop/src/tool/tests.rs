@@ -20,7 +20,7 @@ pub unsafe fn managed_dialog_test(main: HWND) {
         assert!(!enabled(id), "control {id}");
     }
     for id in [
-        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 53, 54, 56, 57,
+        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 53, 54, 56, 57,
     ] {
         assert!(enabled(id), "control {id}");
     }
@@ -40,6 +40,13 @@ pub unsafe fn managed_dialog_test(main: HWND) {
         t.max_clients = 456;
         old
     });
+    // This fixture owns the engine in the same process as its fake DAW.
+    check(w, 33, false);
+    refresh(w);
+    assert!(WARNING.get());
+    check(w, 33, true);
+    refresh(w);
+    assert!(!WARNING.get());
     check(w, 27, true);
     refresh(w);
     check_idle_refresh(w);

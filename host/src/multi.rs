@@ -282,7 +282,11 @@ pub(crate) struct Callback {
     pub position: u64,
 }
 
+type LocalRender = Box<dyn FnMut(Block, &[f64], &mut [f64]) -> bool + Send>;
+
 pub(crate) struct Peer {
+    local: Option<LocalRender>,
+    local_blocks: u64,
     pub primary: bool,
     pub to_input: bool,
     pub key: Key,
@@ -306,6 +310,8 @@ impl Peer {
             .to_le_bytes();
         Ok(Self {
             key,
+            local: None,
+            local_blocks: 0,
             primary: false,
             to_input: false,
             pipe: Pipe::open(key, channels, frames, rate, true)?,
@@ -411,11 +417,12 @@ impl Peer {
             .put(WIDTHS, ((input as u64) << 32) | output as u64);
     }
     pub fn completed(&self) -> u64 {
-        if self.has_return() {
+        let ipc = if self.has_return() {
             self.seq
         } else {
             self.last_completed
-        }
+        };
+        ipc.wrapping_add(self.local_blocks)
     }
     fn has_return(&self) -> bool {
         self.pipe.get(FINISHED) == self.seq && self.pipe.get(CLIENT_FLAGS) & CANCELLED == 0
@@ -450,6 +457,33 @@ impl Peer {
     pub fn latency(&self, input: i32, output: i32) {
         self.pipe.put(LATENCY, input as u64);
         self.pipe.put(LATENCY + 1, output as u64);
+    }
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    // Add at this peer's original position in the output sum. The primary
+    // input mix is final here and includes any clients routed into the DAW.
+    pub fn render_local(&mut self, meta: Callback, input: &[f64], output: &mut [f64]) -> bool {
+        if self.state() != 1 {
+            return false;
+        }
+        let Some(render) = self.local.as_mut() else {
+            return false;
+        };
+        let block = Block {
+            sequence: self.local_blocks.wrapping_add(1),
+            half: meta.half as i32,
+            direct: meta.direct,
+            timestamp: meta.stamp,
+            position: meta.position,
+            reset: false,
+        };
+        if !render(block, input, output) {
+            return true;
+        }
+        self.local_blocks = block.sequence;
+        false
     }
     pub fn publish(
         &mut self,
@@ -561,6 +595,8 @@ impl Drop for Peer {
 }
 
 pub struct Remote {
+    key: Key,
+    local: bool,
     claimed: bool,
     pipe: Pipe,
     passthrough: bool,

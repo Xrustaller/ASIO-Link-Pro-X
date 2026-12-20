@@ -31,6 +31,14 @@
 4. For standalone use, select **Start**. To use a DAW, select **ASIO Link Pro X** in its audio settings. The DAW then controls when ASIO starts and stops.
 5. Use the profile menu to create or open a profile. Drag between channels to connect them. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
 
+## DAW engine modes
+
+By default, the engine and patchbay run in a separate process. To host both in your DAW, enable **Settings → Run engine inside DAW** and restart the DAW. Standalone operation stays separate. Both modes use the same profiles and routing.
+
+In embedded mode the primary DAW receives the mix directly on the ASIO thread. A slow DAW callback delays the entire block. Keep the separate process for isolation from DAW stalls. Invited clients use buffered communication in both modes and disconnect when the primary session ends.
+
+In embedded mode a driver crash can also close the DAW. Stop recordings and save edits before quitting. Close the DAW before updating the DLL.
+
 ## ASIOVADPRO and upgrades
 
 If the installer includes both driver versions, **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.

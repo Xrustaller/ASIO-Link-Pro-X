@@ -75,7 +75,16 @@ pub fn load(a: &mut App, restore: bool) -> bool {
     auto
 }
 pub(super) unsafe fn login(on: bool) -> Result<(), String> {
-    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let module = own_module().map_err(|e| e.to_string())?;
+    let mut buf = vec![0u16; 32768];
+    let len = GetModuleFileNameW(Some(module), &mut buf) as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut path = PathBuf::from(OsString::from_wide(&buf[..len]));
+    if module != GetModuleHandleW(None).map_err(|e| e.to_string())? {
+        path.set_file_name("ASIO Link Pro X.exe");
+    }
     let value = format!("\"{}\" --startup", path.display());
     let bytes: Vec<u8> = value
         .encode_utf16()
@@ -157,6 +166,7 @@ pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
     }
     if !w.0.is_null() {
         check(w, 31, check_at_start());
+        check(w, 33, embedded_enabled());
         if lang != asio_link_host::english() {
             translate(w);
         }
@@ -209,8 +219,15 @@ pub fn check_at_start() -> bool {
         .as_deref()
         != Some(b"0")
 }
-fn save_update_setting(on: bool) -> io::Result<()> {
-    let path = file()?.with_file_name("Updates.txt");
+pub fn embedded_enabled() -> bool {
+    file()
+        .ok()
+        .and_then(|p| std::fs::read(p.with_file_name("Engine.txt")).ok())
+        .as_deref()
+        == Some(b"1")
+}
+fn save_switch(name: &str, on: bool) -> io::Result<()> {
+    let path = file()?.with_file_name(name);
     std::fs::create_dir_all(path.parent().unwrap())?;
     profiles::replace(&path, if on { b"1" } else { b"0" })
 }
@@ -604,6 +621,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
         WM_INITDIALOG => {
             SetWindowLongPtrW(w, GWLP_USERDATA, lp.0);
             check(w, 31, check_at_start());
+            check(w, 33, embedded_enabled());
             update_controls(w);
             combo(
                 w,
@@ -628,6 +646,18 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
         WM_COMMAND => {
             let main = HWND(GetWindowLongPtrW(w, GWLP_USERDATA) as _);
             let id = (wp.0 & 65535) as i32;
+            if id == i32::from(theme::INFO_BUTTON) && (wp.0 >> 16) as u32 == BN_CLICKED {
+                parameter::notice(
+                    w,
+                    asio_link_host::tr!("Режимы движка", "Engine modes"),
+                    asio_link_host::tr!(
+                        "Внутри DAW\n+ Экономит ресурсы процессора и память.\n− Зависание DAW может прервать весь звук.\n\nОтдельный процесс\n+ Другие маршруты могут работать при зависании DAW.\n− Требует больше ресурсов процессора и памяти.",
+                        "Inside DAW\n+ Lower CPU and memory use.\n− A DAW freeze can interrupt all audio.\n\nSeparate process\n+ Other routes can keep working if the DAW freezes.\n− Higher CPU and memory use."
+                    ),
+                    false,
+                );
+                return 1;
+            }
             if id == 10 && (wp.0 >> 16) as u32 == CBN_SELCHANGE {
                 app(|a| {
                     if let Some(l) = a.live.as_mut() {
@@ -644,11 +674,18 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 }
                 return 1;
             }
-            if id == 31 && (wp.0 >> 16) as u32 == BN_CLICKED {
-                if let Err(e) = save_update_setting(checked(w, 31)) {
+            if matches!(id, 31 | 33) && (wp.0 >> 16) as u32 == BN_CLICKED {
+                let name = if id == 31 {
+                    "Updates.txt"
+                } else {
+                    "Engine.txt"
+                };
+                if let Err(e) = save_switch(name, checked(w, id)) {
                     check(w, 31, check_at_start());
+                    check(w, 33, embedded_enabled());
                     alert(w, &e.to_string());
                 } else {
+                    refresh(w);
                     notify();
                 }
                 return 1;

@@ -1,5 +1,5 @@
 ﻿#ifndef ReleaseVersion
-#define ReleaseVersion "0.3.0"
+#define ReleaseVersion "0.4.0"
 #endif
 #define Name "ASIO Link Pro X"
 #define DriverId "{{7A8E54F6-FD54-4464-91E0-E84B6B5FB0AC}"
@@ -59,6 +59,12 @@ ru.Multi=4 × 8   ·   4 восьмиканальных устройства
 en.Multi=4 × 8   ·   4 eight-channel devices
 ru.DriverError=Не удалось установить ASIOVADPRO. Код %1. Подробности в Windows\INF\setupapi.dev.log.
 en.DriverError=Could not install ASIOVADPRO. Code %1. See Windows\INF\setupapi.dev.log.
+ru.RollbackError=Не удалось восстановить ASIOVADPRO. Код %1.
+en.RollbackError=Could not restore ASIOVADPRO. Code %1.
+ru.ConfigError=Не удалось восстановить настройки ASIOVADPRO.
+en.ConfigError=Could not restore ASIOVADPRO settings.
+ru.PublisherError=Windows не доверяет издателю ASIOVADPRO (0xE0000242).
+en.PublisherError=Windows does not trust the ASIOVADPRO publisher (0xE0000242).
 ru.RestartLater=Для завершения установки ASIOVADPRO требуется перезагрузка Windows.
 en.RestartLater=Restart Windows to finish installing ASIOVADPRO.
 ru.CheckFailed=Ошибка проверки пакета ASIOVADPRO.
@@ -242,20 +248,21 @@ begin
 end;
 
 #ifdef Vad
-procedure RestoreSetting(Name: String; Present: Boolean; Old: Cardinal);
+function RestoreSetting(Key, Name: String; Present: Boolean; Old: Cardinal): Boolean;
 begin
-  if Present then RegWriteDWordValue(HKLM64, ConfigKey, Name, Old)
-  else RegDeleteValue(HKLM64, ConfigKey, Name);
+  if Present then Result := RegWriteDWordValue(HKLM64, Key, Name, Old)
+  else Result := not RegValueExists(HKLM64, Key, Name) or RegDeleteValue(HKLM64, Key, Name);
 end;
 
 function InstallVad: String;
 var
   Dir, Inf, Hash, Helper, Target, SysHash, CatHash, SysFile, CatFile: String;
-  D, C, OldD, OldC, ReadD, ReadC: Cardinal;
-  HadD, HadC, Keep: Boolean;
+  D, C, OldD, OldC, ReadD, ReadC, ServiceD, ServiceC: Cardinal;
+  HadD, HadC, HadKey, Keep, Restored, HadServiceD, HadServiceC: Boolean;
   Code: Integer;
 begin
   Result := '';
+  PendingRestart := False;
   if not WantsVad then exit;
 #ifndef LegacyVad
   if ExpandConstant('{param:VADYEAR|}') = '2016' then begin
@@ -301,17 +308,27 @@ begin
      (CompareText(GetSHA256OfFile(Dir+'asiovadpro.cat'), CatHash) <> 0) then exit;
   if FileExists(Target) and (CompareText(GetSHA256OfFile(Target), ModernSys) <> 0) and
      (CompareText(GetSHA256OfFile(Target), LegacySys) <> 0) then exit;
-  if not Exec(Helper, '--stage', Dir, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
-    Result := FmtMessage(CustomMessage('DriverError'), [IntToStr(Code)]);
-    exit;
-  end;
+  if FileExists(Dir+'vad-state.txt') and not DeleteFile(Dir+'vad-state.txt') then exit;
+  if FileExists(Dir+'vad-package.txt') and not DeleteFile(Dir+'vad-package.txt') then exit;
+  HadKey := RegKeyExists(HKLM64, ConfigKey);
   HadD := RegQueryDWordValue(HKLM64, ConfigKey, 'NumDevices', OldD);
   HadC := RegQueryDWordValue(HKLM64, ConfigKey, 'NumChannels', OldC);
+  HadServiceD := RegQueryDWordValue(HKLM64, ServiceKey, 'NumDevices', ServiceD);
+  HadServiceC := RegQueryDWordValue(HKLM64, ServiceKey, 'NumChannels', ServiceC);
+  if (not HadD and RegValueExists(HKLM64, ConfigKey, 'NumDevices')) or
+     (not HadC and RegValueExists(HKLM64, ConfigKey, 'NumChannels')) or
+     (not HadServiceD and RegValueExists(HKLM64, ServiceKey, 'NumDevices')) or
+     (not HadServiceC and RegValueExists(HKLM64, ServiceKey, 'NumChannels')) then exit;
+  if not Exec(Helper, '--prepare-package', Dir, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
+    if Code = -536870334 then Result := CustomMessage('PublisherError')
+    else Result := FmtMessage(CustomMessage('DriverError'), [IntToStr(Code)]);
+    exit;
+  end;
   Keep := False;
   try
     if not RegWriteDWordValue(HKLM64, ConfigKey, 'NumDevices', D) or
        not RegWriteDWordValue(HKLM64, ConfigKey, 'NumChannels', C) then exit;
-    if not Exec(Helper, '--install', Dir, SW_HIDE, ewWaitUntilTerminated, Code) or
+    if not Exec(Helper, '--prepare-install', Dir, SW_HIDE, ewWaitUntilTerminated, Code) or
        ((Code <> 0) and (Code <> 3010)) then begin
       if Code = 52 then begin
         Result := CustomMessage('SignError');
@@ -332,11 +349,38 @@ begin
     Result := '';
   finally
     if not Keep then begin
-      RestoreSetting('NumDevices', HadD, OldD);
-      RestoreSetting('NumChannels', HadC, OldC);
-      RegDeleteKeyIfEmpty(HKLM64, ConfigKey);
+      Restored := RestoreSetting(ConfigKey, 'NumDevices', HadD, OldD);
+      if not RestoreSetting(ConfigKey, 'NumChannels', HadC, OldC) then Restored := False;
+      if not HadKey then RegDeleteKeyIfEmpty(HKLM64, ConfigKey);
+      Code := 0;
+      if FileExists(Dir+'vad-state.txt') then begin
+        // Let PnP finish creating audio endpoints before requesting removal.
+        // An immediate second update can trigger PNP_VetoDevice and a reboot.
+        Sleep(2000);
+        Code := -1;
+        if not Exec(Helper, '--rollback', Dir, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
+          if Code = 3010 then Result := Result + ' ' + CustomMessage('RestartLater')
+          else Result := Result + ' ' + FmtMessage(CustomMessage('RollbackError'), [IntToStr(Code)]);
+        end else if RegKeyExists(HKLM64, ServiceKey) then begin
+          if not RestoreSetting(ServiceKey, 'NumDevices', HadServiceD, ServiceD) then Restored := False;
+          if not RestoreSetting(ServiceKey, 'NumChannels', HadServiceC, ServiceC) then Restored := False;
+        end;
+        Log('ASIOVADPRO rollback code ' + IntToStr(Code));
+      end;
+      if not Restored then Result := Result + ' ' + CustomMessage('ConfigError');
+      if (Code = 0) and FileExists(Dir+'vad-package.txt') then begin
+        if not Exec(Helper, '--discard-package', Dir, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+          Result := Result + ' ' + FmtMessage(CustomMessage('RollbackError'), [IntToStr(Code)]);
+        Log('ASIOVADPRO package cleanup code ' + IntToStr(Code));
+      end;
     end;
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if PendingRestart then Result := 3010;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

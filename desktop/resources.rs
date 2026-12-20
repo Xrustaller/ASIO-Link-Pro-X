@@ -34,7 +34,7 @@ pub fn embed(dll: bool) {
         .replace("ASIO_VERSION_NUM", &format!("{numeric},0"))
         .replace("ASIO_VERSION_TEXT", &format!(r#""{version}\0""#));
     let mut source = source;
-    if !dll {
+    {
         // Keep the idle icon's original pixels and transparency in both sizes.
         // Only change the magenta accent in the 4-bit DIB palettes.
         let mut active = fs::read(dir.join("asiolink.ico")).unwrap();

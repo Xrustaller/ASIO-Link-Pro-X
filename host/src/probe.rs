@@ -359,6 +359,15 @@ pub(crate) fn check_tool() {
             stream.begin().unwrap();
             stream.test_signal(true, false).unwrap();
             ((*(*d.get()).callback).switch)(0, 1);
+            if inputs == 3 && outputs == 7 {
+                // The UI can drain a completed block while the graph is busy.
+                let _guard = super::GRAPH.lock().unwrap();
+                assert_eq!(stream.completed_blocks(), 1);
+                let (blocks, rows, _) = stream.take_meter_peaks();
+                assert_eq!(blocks, 1);
+                assert!(rows[7].0[0] > 0.);
+                assert_eq!(stream.take_meter_peaks().1[7].0[0], 0.);
+            }
             let first = stream.poll().unwrap();
             assert_eq!(first.blocks, 1);
             if inputs == 3 && outputs == 7 {

@@ -42,6 +42,7 @@ pub unsafe fn start_ready(win: HWND) {
         alert(win, &e)
     } else {
         tray::set_running(win, true);
+        sync_timer(win);
     }
 }
 pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
@@ -116,6 +117,7 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
                 a.sync_tabs()
             });
             tray::set_running(win, start);
+            sync_timer(win);
         }
         Err(e) => {
             let _ = KillTimer(Some(win), TIMER);

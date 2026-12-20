@@ -38,7 +38,12 @@ fn setting(name: &str, host: bool) -> bool {
     }
     matches!(
         name,
-        "Tool.bin" | "Profiles.bin" | "Language.txt" | "Updates.txt" | "RecordingFolder.bin"
+        "Tool.bin"
+            | "Profiles.bin"
+            | "Language.txt"
+            | "Engine.txt"
+            | "Updates.txt"
+            | "RecordingFolder.bin"
     ) || name
         .strip_prefix("Client-")
         .and_then(|s| s.strip_suffix(".bin"))
@@ -116,6 +121,7 @@ fn reset_preserves_profiles_and_rolls_back_on_error() {
         "Language.txt",
         "Profiles.bin",
         "RecordingFolder.bin",
+        "Engine.txt",
         "Updates.txt",
         "Client-6af6546b8291e74b-0351302F-B1F1-4A5D-8613-787F77C20EA4.bin",
         "Hosts/6af6546b8291e74b/driver",

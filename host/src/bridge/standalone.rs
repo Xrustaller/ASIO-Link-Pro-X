@@ -129,6 +129,7 @@ impl Standalone {
         let rate = session.sample_rate();
         let physical = session.physical_channels();
         let pcm_bits;
+        let meter_feed = Arc::new(meter_feed::Feed::default());
         let (mut input, mut output) = (0, 0);
         let latency = (call!(p,10,i32,*mut i32=>&mut input,*mut i32=>&mut output) == 0)
             .then_some([input, output]);
@@ -164,8 +165,10 @@ impl Standalone {
                 through: false,
             });
             client.activity = Some(Box::default());
+            client.meter_feed = Some(meter_feed.clone());
         }
         Ok(Self {
+            meter_feed,
             pcm_bits,
             bridge,
             buffers,
@@ -358,6 +361,17 @@ impl Standalone {
     pub fn poll(&self) -> Result<Activity> {
         self.poll_inner(false, None).map(|(activity, _)| activity)
     }
+    /// Drain just the accumulated meter rows. No driver calls, reset handling
+    /// or notifications. Callers combining this with poll must merge the peaks.
+    /// Channels are consumed independently. The counter tracks progress only.
+    pub fn take_meter_peaks(&self) -> (u64, [Meter; 8], [Meter; 4]) {
+        self.meter_feed.take()
+    }
+
+    /// Read callback progress without locking the graph or consuming peaks.
+    pub fn completed_blocks(&self) -> u64 {
+        self.meter_feed.blocks()
+    }
     pub fn poll_for_restart(&self, stalled: Option<u64>) -> Result<(Activity, Option<DawReset>)> {
         self.poll_inner(true, stalled)
     }
@@ -435,17 +449,7 @@ impl Standalone {
                 peer.notify(bits);
             }
         }
-        let aux_peaks = g
-            .client
-            .as_mut()
-            .and_then(|c| c.ports.as_mut())
-            .map(|p| std::mem::take(&mut p.aux_peaks))
-            .unwrap_or_default();
-        let rows = g
-            .client
-            .as_mut()
-            .and_then(|c| c.activity.as_mut())
-            .ok_or(Error::Init)?;
+        let (_, rows, aux_peaks) = self.meter_feed.take();
         let reset_reason = match reset {
             0 => fault,
             CLOCK_RESET => Some(ResetReason::Clock),
@@ -464,7 +468,7 @@ impl Standalone {
                         .enumerate()
                         .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
                 }),
-                peaks: std::mem::take(rows.as_mut()),
+                peaks: rows,
                 aux_peaks,
                 blocks: g.processed,
                 reset: reset_reason.is_some(),

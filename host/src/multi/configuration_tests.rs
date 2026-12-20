@@ -594,6 +594,44 @@ fn pause_discards_only_unprocessed_returns() {
 }
 
 #[test]
+fn embedded_primary_preserves_timing_progress_and_other_clients() {
+    let mut peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
+    peer.primary = true;
+    let mut remote = Remote::reserve(peer.key, 2, 64, 48000., &direct_profile(2)).unwrap();
+    peer.local = Some(Box::new(|block, input, output| {
+        assert_eq!(
+            (block.half, block.direct, block.timestamp, block.position),
+            (1, 1, 987, 64)
+        );
+        if input[0] == 0. {
+            return false;
+        }
+        for (out, sample) in output.iter_mut().zip(input) {
+            *out += sample;
+        }
+        true
+    }));
+    let meta = Callback {
+        half: 1,
+        direct: 1,
+        stamp: 987,
+        position: 64,
+    };
+    let mut dst = [0.125; 128];
+    assert!(!peer.render_local(meta, &[0.5; 128], &mut dst));
+    assert_eq!(peer.completed(), 0);
+    remote.enable().unwrap();
+    assert!(!peer.render_local(meta, &[0.5; 128], &mut dst));
+    assert!(peer.render_local(meta, &[0.; 128], &mut dst));
+    assert_eq!(peer.completed(), 1);
+    assert_eq!(peer.pipe.get(REQUEST), 0);
+    remote.pause();
+    assert!(!peer.render_local(meta, &[0.5; 128], &mut dst));
+    assert_eq!(dst, [0.625; 128]);
+    assert_eq!(peer.completed(), 1);
+}
+
+#[test]
 fn supported_sizes_and_rates() {
     let mut c = Capabilities {
         min: 64,

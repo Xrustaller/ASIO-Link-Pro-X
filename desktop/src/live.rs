@@ -1,6 +1,10 @@
 mod restart_limit;
 use restart_limit::{RestartLimit, MAX_RESTARTS};
+mod meters;
 mod poll;
+#[cfg(test)]
+pub(crate) use meters::check_fast_read;
+pub(crate) use meters::sync_timer;
 use poll::stopped_message;
 pub use poll::tick;
 mod startup;
@@ -33,7 +37,14 @@ const PEAK_HOLD: Duration = Duration::from_millis(700);
 struct Peaks([[Option<Instant>; 64]; 12]);
 impl Peaks {
     fn observe(&mut self, a: &Activity, now: Instant) {
-        for (row, meter) in self.0.iter_mut().zip(a.peaks.iter().chain(&a.aux_peaks)) {
+        self.observe_rows(a.peaks.iter().chain(&a.aux_peaks), now)
+    }
+    fn observe_rows<'a>(
+        &mut self,
+        rows: impl Iterator<Item = &'a asio_link_host::Meter>,
+        now: Instant,
+    ) {
+        for (row, meter) in self.0.iter_mut().zip(rows) {
             for (last, &level) in row.iter_mut().zip(&meter.0) {
                 if level > 1. {
                     *last = Some(now);
@@ -74,6 +85,7 @@ pub struct Live {
     pub mock_open: Option<fn(&mut asio_link_host::probe::Probe) -> bool>,
     pub driver_error: Option<String>,
     clips: Box<Peaks>,
+    meters: Box<meters::Display>,
     pub jobs: [Option<asio_link_host::media::Job>; 5],
     pub looping: bool,
     pub started: bool,
@@ -89,6 +101,8 @@ pub struct Live {
     previous: Option<asio_link_host::DawReset>,
     last_progress: Instant,
     last_hardware: Instant,
+    observed_blocks: u64,
+    daw_stalled: bool,
     pub loop_profile: Option<Profile>,
     pub secondary_profile: Option<Profile>,
     network: [Option<Network>; 4],
@@ -113,6 +127,7 @@ impl Live {
             mock_open: None,
             driver_error: None,
             clips: Box::new(Peaks([[None; 64]; 12])),
+            meters: Box::default(),
             jobs: [None, None, None, None, None],
             looping: false,
             started: true,
@@ -129,6 +144,8 @@ impl Live {
             previous: None,
             last_progress: Instant::now(),
             last_hardware: Instant::now(),
+            observed_blocks: 0,
+            daw_stalled: false,
             loop_profile: None,
             secondary_profile: None,
             network: [None; 4],
@@ -279,12 +296,31 @@ impl Live {
             && (self.primary.is_none() || matches!(self.activity.daw_progress, Some((1, _))))
     }
     fn hardware_stalled(&self, now: Instant) -> bool {
-        let timeout = if self.activity.blocks == 0 {
+        let timeout = if self.observed_blocks == 0 {
             FIRST_BLOCK_TIMEOUT
         } else {
             BLOCK_TIMEOUT
         };
         self.expecting_blocks() && now.saturating_duration_since(self.last_hardware) >= timeout
+    }
+    fn observe_hardware(&mut self, blocks: u64) {
+        if !self.expecting_blocks() || blocks != self.observed_blocks {
+            self.last_hardware = Instant::now();
+        }
+        self.observed_blocks = blocks;
+    }
+    fn busy_report(&mut self) {
+        // A busy graph can mean the callback is running normally. Keep
+        // the last complete report intact for DAW and WDM comparisons.
+        self.observe_hardware(self.stream().completed_blocks());
+    }
+    fn observe_daw(&mut self, a: &Activity, now: Instant) {
+        // Only a fresh report can confirm that a claimed DAW stopped replying.
+        if a.daw_progress != self.activity.daw_progress || !matches!(a.daw_progress, Some((1, _))) {
+            self.last_progress = now;
+        }
+        self.daw_stalled =
+            a.blocks > 0 && now.saturating_duration_since(self.last_progress) >= BLOCK_TIMEOUT;
     }
     pub fn tick(&mut self, profile: &Profile) -> bool {
         if self.pending {
@@ -294,18 +330,16 @@ impl Live {
         // DAW claim under GRAPH before requesting a restart.
         let stalled = (self.hardware_stalled(Instant::now())
             && (self.recover || self.primary.is_some()))
-        .then_some(self.activity.blocks);
+        .then_some(self.observed_blocks);
         let poll = if self.started {
             self.stream().poll_for_restart(stalled)
         } else {
             self.stream().poll().map(|a| (a, None))
         };
         match poll {
-            Ok((a, deferred)) => {
+            Ok((mut a, deferred)) => {
                 // Give a newly claimed or resumed DAW a full interval.
-                if !self.expecting_blocks() || a.blocks != self.activity.blocks {
-                    self.last_hardware = Instant::now();
-                }
+                self.observe_hardware(a.blocks);
                 if self.restarts.attempts > 0 {
                     let stream = self.stream();
                     let period = Duration::from_secs_f64(stream.frames() as f64 / stream.rate());
@@ -317,11 +351,7 @@ impl Live {
                         &a,
                     );
                 }
-                if a.daw_progress != self.activity.daw_progress
-                    || matches!(a.daw_progress, Some((3, _)))
-                {
-                    self.last_progress = Instant::now();
-                }
+                self.observe_daw(&a, Instant::now());
                 if let Some(old) = self.previous.as_ref() {
                     if a.daw_progress
                         .is_some_and(|(state, done)| state == 1 && done > 0)
@@ -340,12 +370,17 @@ impl Live {
                 }
                 self.deferred = deferred;
                 if self.started {
-                    self.clips.observe(&a, Instant::now());
+                    let now = Instant::now();
+                    self.clips.observe(&a, now);
+                    self.meters.service(&mut a, now);
                 }
                 *self.activity = a;
                 !self.activity.reset
             }
-            Err(Error::Busy) => true,
+            Err(Error::Busy) => {
+                self.busy_report();
+                true
+            }
             Err(_) => false,
         }
     }
@@ -355,6 +390,36 @@ impl Live {
             && !self.rejected
             && self.restarts.attempts < MAX_RESTARTS
             && (self.activity.reset || self.jobs.iter().all(Option::is_none))
+    }
+    #[cfg(test)]
+    pub(crate) fn check_busy_report(&mut self) {
+        self.simulate_missing_blocks();
+        self.busy_report();
+        assert_eq!(self.activity.blocks, 0);
+        assert_eq!(self.observed_blocks, 2);
+        assert!(self.waiting().is_none());
+        self.simulate_missing_blocks();
+        self.busy_report();
+        assert!(self.hardware_stalled(Instant::now()));
+        self.last_hardware = Instant::now();
+    }
+    #[cfg(test)]
+    pub(crate) fn check_daw_timeout(&mut self) {
+        let now = Instant::now();
+        let mut report = Activity {
+            blocks: 2,
+            daw_progress: self.activity.daw_progress,
+            ..Default::default()
+        };
+        assert_eq!(report.daw_progress, Some((1, 0)));
+        self.last_progress = now - BLOCK_TIMEOUT;
+        self.busy_report();
+        assert!(!self.lost_row(6, now));
+        self.observe_daw(&report, now);
+        assert!(self.lost_row(6, now));
+        report.daw_progress = Some((1, 1));
+        self.observe_daw(&report, now);
+        assert!(!self.lost_row(6, now));
     }
     #[cfg(test)]
     pub(crate) fn simulate_missing_blocks(&mut self) {
@@ -368,6 +433,7 @@ impl Live {
         self.activity.peaks[5].0[..2].copy_from_slice(&[1.5, 1.]);
         self.activity.aux_peaks[3].0[..2].copy_from_slice(&[1., 1.5]);
         self.clips.observe(&self.activity, now);
+        self.meters.service(&mut self.activity, now);
         self.activity.wdm.as_mut().unwrap().streams[0][1].code = 0x80000064;
         assert!(self.lost_row(1, now + Duration::from_secs(3)));
         assert!(!self.lost_row(1, now));
@@ -386,10 +452,7 @@ impl Live {
             6 | 7 if self.primary.is_some() => match self.activity.daw_progress {
                 None | Some((0 | 3, _)) => false,
                 Some((2, _)) => true,
-                _ => {
-                    self.activity.blocks > 0
-                        && now.saturating_duration_since(self.last_progress) >= BLOCK_TIMEOUT
-                }
+                _ => self.daw_stalled,
             },
             4 | 5 | 10 | 11 => {
                 let job = if row < 6 { row - 3 } else { row - 7 };
@@ -409,10 +472,10 @@ impl Live {
         match self.activity.daw_progress {
             Some((3, _)) => Some(asio_link_host::tr!("DAW · пауза", "DAW paused")),
             Some((2, _)) => Some(asio_link_host::tr!("DAW отключена", "DAW disconnected")),
-            Some((1, _)) if self.activity.blocks == 0 => {
+            Some((1, _)) if self.observed_blocks == 0 => {
                 Some(asio_link_host::tr!("Ожидание ASIO", "Waiting for ASIO"))
             }
-            Some((1, _)) if self.last_progress.elapsed() >= BLOCK_TIMEOUT => {
+            Some((1, _)) if self.daw_stalled => {
                 Some(asio_link_host::tr!("DAW не отвечает", "DAW not responding"))
             }
             Some((1, n)) if n > 0 => None,
@@ -492,6 +555,7 @@ impl Live {
 
 const TIMER: usize = 71;
 pub unsafe fn stop(win: HWND) {
+    meters::stop(win);
     tray::set_running(win, false);
     let _ = KillTimer(Some(win), TIMER);
     // A driver can pump window messages during stop/release. Do not hold STATE.

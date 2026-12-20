@@ -6,8 +6,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     thread::JoinHandle,
 };
-// This worker executes the DAW callback outside the hardware driver's thread.
-// MMCSS registration belongs to this thread and must be released here too.
+// Only the IPC worker processes audio. Embedded control notices do not need MMCSS.
 struct AudioTask(windows::Win32::Foundation::HANDLE);
 impl AudioTask {
     fn register() -> Option<Self> {
@@ -56,7 +55,7 @@ struct Buffers {
 }
 struct Work {
     remote: Remote,
-    buffers: Option<Buffers>,
+    buffers: Option<Arc<Mutex<Buffers>>>,
 }
 struct ClockState {
     latency: Mutex<[i32; 2]>,
@@ -96,16 +95,16 @@ impl Device {
     }
 }
 impl Buffers {
-    unsafe fn process(
+    unsafe fn process<const LOCAL: bool>(
         &mut self,
         block: Block,
         src: &[f64],
         dst: &mut [f64],
         rate: f64,
         clock: &ClockState,
-    ) {
+    ) -> bool {
         if !clock.run.load(SeqCst) || !(0..=1).contains(&block.half) {
-            return;
+            return false;
         }
         if block.reset {
             if let Some(message) = self.message {
@@ -119,7 +118,15 @@ impl Buffers {
             let len = buf.len();
             let start = len * lane.index;
             if lane.input {
-                buf.copy_from_slice(&src[start..start + len])
+                let input = &src[start..start + len];
+                if LOCAL {
+                    // Same signed-zero normalization as Remote::process_until.
+                    for (dst, sample) in buf.iter_mut().zip(input) {
+                        *dst = *sample + 0.;
+                    }
+                } else {
+                    buf.copy_from_slice(input)
+                }
             } else {
                 buf.fill(0.)
             }
@@ -140,9 +147,74 @@ impl Buffers {
         for lane in self.lanes.iter().filter(|l| !l.input) {
             let data = &lane.data[h];
             let start = data.len() * lane.index;
-            dst[start..start + data.len()].copy_from_slice(data);
+            let output = &mut dst[start..start + data.len()];
+            if LOCAL {
+                for (out, sample) in output.iter_mut().zip(data) {
+                    *out += *sample + 0.;
+                }
+            } else {
+                output.copy_from_slice(data);
+            }
         }
+        true
     }
+}
+#[test]
+fn embedded_sparse_buffers_match_ipc() {
+    thread_local! {static LANES: std::cell::Cell<[[*mut f64;2];2]> = const {std::cell::Cell::new([[null_mut();2];2])};}
+    unsafe extern "system" fn copy(h: i32, _: i32) {
+        let [src, dst] = LANES.get();
+        std::ptr::copy_nonoverlapping(src[h as usize], dst[h as usize], 4);
+    }
+    let clock = ClockState {
+        now: Mutex::new((0, 0)),
+        latency: Mutex::new([0, 0]),
+        run: AtomicBool::new(true),
+    };
+    let mut b = Buffers {
+        rate: None,
+        message: None,
+        plain: Some(copy),
+        timed: None,
+        lanes: vec![
+            Lane {
+                input: true,
+                index: 1,
+                data: [vec![0.; 4], vec![0.; 4]],
+            },
+            Lane {
+                input: false,
+                index: 0,
+                data: [vec![0.; 4], vec![0.; 4]],
+            },
+        ],
+    };
+    let ptrs = |lane: &mut Lane| lane.data.each_mut().map(|v| v.as_mut_ptr());
+    LANES.set([ptrs(&mut b.lanes[0]), ptrs(&mut b.lanes[1])]);
+    for half in [0, 1] {
+        let block = Block {
+            sequence: 1,
+            half,
+            reset: false,
+            direct: 1,
+            timestamp: 123,
+            position: 456,
+        };
+        let src = [0.; 4]
+            .into_iter()
+            .chain([-0., 0.5, -1., half as f64])
+            .collect::<Vec<_>>();
+        let mut ipc = [0.; 8];
+        let mut dst = [0.25; 8];
+        unsafe {
+            assert!(b.process::<false>(block, &src, &mut ipc, 48000., &clock));
+            assert!(b.process::<true>(block, &src, &mut dst, 48000., &clock));
+        }
+        assert_eq!(dst, ipc.map(|x| 0.25 + x));
+        assert_eq!(b.lanes[0].data[half as usize][0].to_bits(), 0);
+        assert_eq!(*clock.now.lock().unwrap(), (456, 123));
+    }
+    LANES.set([[null_mut(); 2]; 2]);
 }
 unsafe fn device<'a>(p: This) -> &'a Device {
     (*p).peer.as_ref().unwrap()
@@ -398,7 +470,7 @@ unsafe extern "system" fn create(
         x.halves = l.data.each_mut().map(|b| b.as_mut_ptr().cast())
     }
     *d.active.lock().unwrap() = lanes.iter().map(|l| (l.input, l.index)).collect();
-    d.work.lock().unwrap().buffers = Some(Buffers {
+    d.work.lock().unwrap().buffers = Some(Arc::new(Mutex::new(Buffers {
         rate: if (*c).rate.is_null() {
             None
         } else {
@@ -414,7 +486,7 @@ unsafe extern "system" fn create(
         lanes,
         plain,
         timed,
-    });
+    })));
     0
 }
 unsafe extern "system" fn start(p: This) -> i32 {
@@ -423,6 +495,7 @@ unsafe extern "system" fn start(p: This) -> i32 {
     if thread.is_some() {
         return if d.clock.run.load(SeqCst) { 0 } else { -997 };
     }
+    let embedded = (*p).primary && daw::running();
     let work = d.work.clone();
     let clock = d.clock.clone();
     let hz = d.rate;
@@ -440,47 +513,68 @@ unsafe extern "system" fn start(p: This) -> i32 {
         .spawn(move || {
             let mut w = work.lock().unwrap();
             let Work { remote, buffers } = &mut *w;
-            let b = buffers.as_mut().unwrap();
-            let _task = AudioTask::register();
+            let buffers = buffers.as_ref().unwrap();
+            let local = embedded
+                && remote.bind_embedded({
+                    let audio = buffers.clone();
+                    let clock = clock.clone();
+                    move |block, src, dst| {
+                        // Never wait on a control notification from the hardware thread.
+                        audio
+                            .try_lock()
+                            .is_ok_and(|mut b| b.process::<true>(block, src, dst, hz, &clock))
+                    }
+                });
+            let mut ipc = (!local).then(|| buffers.lock().unwrap());
+            let _task = (!local).then(AudioTask::register);
             // Announce the first block only after the callback thread exists.
             let enabled = remote.enable().is_ok();
             if ready.send(enabled).is_err() || !enabled {
+                remote.pause();
                 clock.run.store(false, SeqCst);
                 return;
             }
             while clock.run.load(SeqCst) {
                 let (flags, rate, frames) = remote.take_events();
-                if flags & asio_link_host::multi::DRIVER_NOTICE != 0 {
-                    remote.answer_driver(|| {
-                        b.message
-                            .is_some_and(|cb| cb(3, 0, null_mut(), null_mut()) == 1)
-                    });
-                }
-                if rate != 0 {
-                    if let Some(changed) = b.rate {
-                        changed(rate as f64);
+                if flags != 0 || rate != 0 || frames != 0 {
+                    let control = local.then(|| buffers.lock().unwrap());
+                    let b = control.as_deref().or(ipc.as_deref()).unwrap();
+                    if flags & asio_link_host::multi::DRIVER_NOTICE != 0 {
+                        remote.answer_driver(|| {
+                            b.message
+                                .is_some_and(|cb| cb(3, 0, null_mut(), null_mut()) == 1)
+                        });
                     }
-                }
-                if flags & (1 << 6) != 0 {
-                    *clock.latency.lock().unwrap() = remote.latency();
-                }
-                if let Some(message) = b.message {
-                    // A host that handles kAsioBufferSizeChange rebuilds its
-                    // buffers itself. Otherwise request a full reset.
-                    let handled = frames > 0 && message(4, frames, null_mut(), null_mut()) == 1;
-                    for selector in [6, 5, 3] {
-                        if selector == 3 && handled {
-                            continue;
+                    if rate != 0 {
+                        if let Some(changed) = b.rate {
+                            changed(rate as f64);
                         }
-                        if flags & (1 << selector) != 0 {
-                            message(selector, 0, null_mut(), null_mut());
+                    }
+                    if flags & (1 << 6) != 0 {
+                        *clock.latency.lock().unwrap() = remote.latency();
+                    }
+                    if let Some(message) = b.message {
+                        // A host that handles kAsioBufferSizeChange rebuilds its
+                        // buffers itself. Otherwise request a full reset.
+                        let handled = frames > 0 && message(4, frames, null_mut(), null_mut()) == 1;
+                        for selector in [6, 5, 3] {
+                            if selector == 3 && handled {
+                                continue;
+                            }
+                            if flags & (1 << selector) != 0 {
+                                message(selector, 0, null_mut(), null_mut());
+                            }
                         }
                     }
                 }
                 if remote
                     .process_until(
                         || !clock.run.load(SeqCst),
-                        |block, src, dst| b.process(block, src, dst, hz, &clock),
+                        |block, src, dst| {
+                            if let Some(b) = ipc.as_deref_mut() {
+                                b.process::<false>(block, src, dst, hz, &clock);
+                            }
+                        },
                     )
                     .is_err()
                 {

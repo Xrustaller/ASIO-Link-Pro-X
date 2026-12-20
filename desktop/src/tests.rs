@@ -460,6 +460,8 @@ fn desktop_roundtrip() {
             assert_eq!(live.stream().latency(), Some([0, 0]));
             live.pulse(32);
             live.pulse(96 - 1);
+            live.check_busy_report();
+            live::check_fast_read(&mut live);
             a.live = Some(live);
         });
         let mut host = App::example();

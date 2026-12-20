@@ -160,7 +160,7 @@ pub unsafe extern "system" fn DllGetClassObject(
 }
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> i32 {
-    (LIVE.load(SeqCst) != 0 || LOCKS.load(SeqCst) != 0) as i32
+    (LIVE.load(SeqCst) != 0 || LOCKS.load(SeqCst) != 0 || daw::running()) as i32
 }
 unsafe extern "system" fn query(p: This, iid: *const Guid, out: *mut Ptr) -> i32 {
     if iid.is_null() || out.is_null() {
@@ -224,7 +224,7 @@ unsafe extern "system" fn create_instance(
         let inv = match asio_link_host::invite::Invite::current() {
             Ok(inv) => inv,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Enumeration is side-effect free. Start the companion only at IASIO::init.
+                // Enumeration is side-effect free. Start the engine only at IASIO::init.
                 let rc = make(false, &CLASS, out);
                 if rc == 0 {
                     let obj = &mut *(*out as This);

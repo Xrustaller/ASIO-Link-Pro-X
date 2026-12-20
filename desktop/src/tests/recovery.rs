@@ -387,6 +387,7 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
         l.simulate_missing_blocks();
         assert!(l.tick(&a.profile));
         assert_eq!(l.activity.daw_progress, Some((1, 0)));
+        l.check_daw_timeout();
         old.pause();
         l.simulate_missing_blocks();
         assert!(l.tick(&a.profile));

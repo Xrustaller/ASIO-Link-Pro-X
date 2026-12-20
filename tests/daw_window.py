@@ -34,6 +34,17 @@ def shared_settings(daw_pid):
     def click(win,item):
         u.SendDlgItemMessageW(win,item,0xf5,0,0)
     def about(settings,language):
+        before=checked(settings,33)
+        assert u.PostMessageW(P(u.GetDlgItem(settings,58)),0xf5,0,0)
+        title=('Режимы движка','Engine modes')[language]
+        info=P(wait_for(lambda:u.FindWindowW("#32770",title)))
+        body=c.create_unicode_buffer(512)
+        u.GetDlgItemTextW(info,100,body,len(body))
+        assert ('Отдельный процесс','Separate process')[language] in body.value
+        assert body.value.count('+')==body.value.count('−')==2
+        click(info,1)
+        wait_for(lambda:not u.IsWindow(info) and u.IsWindowEnabled(settings))
+        assert checked(settings,33)==before
         assert u.PostMessageW(P(u.GetDlgItem(settings,56)),0xf5,0,0)
         title=('О программе','About')[language]
         win=P(wait_for(lambda:u.FindWindowW("#32770",title)))
@@ -60,6 +71,13 @@ def shared_settings(daw_pid):
     try:
         main=P(wait_for(lambda:u.FindWindowW("AsioRustDesktopX64",None)))
         other=wait_for(lambda:dialog(proc.pid))
+        embedded=daw_pid==os.getpid()
+        assert checked(daw,33)==checked(other,33)==embedded
+        click(other,33)
+        wait_for(lambda:checked(daw,33)!=embedded)
+        click(daw,33)
+        wait_for(lambda:checked(other,33)==embedded)
+        assert (Path.cwd()/"AsioLinkRust"/"Engine.txt").read_bytes()==(b"1" if embedded else b"0")
         assert not checked(other,31)
         if online:
             assert ' · ' not in status(other) and 'GitHub' not in status(other,57)
@@ -109,9 +127,9 @@ def shared_settings(daw_pid):
 
 def worker():
     if os.environ.get("ASIO_TEST_RESUME_EXE"):
-        result=subprocess.run([os.environ["ASIO_TEST_RESUME_EXE"],"--exact","tests::resume_after_cancel","--nocapture"],
+        result=subprocess.run([os.environ["ASIO_TEST_RESUME_EXE"],"--exact","tests::recovery::resume_after_cancel","--nocapture"],
             cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=25)
-        assert not result.returncode,(result.stdout,result.stderr)
+        assert not result.returncode and b"1 passed" in result.stdout,(result.stdout,result.stderr)
         return
     def guid(s):
         return (c.c_uint8*16).from_buffer_copy(uuid.UUID(s).bytes_le)
@@ -160,12 +178,19 @@ def worker():
     # Closing the independent configuration window must still work.
     pid=w.DWORD()
     u.GetWindowThreadProcessId(hwnd,c.byref(pid))
+    embedded=sys.argv[-1]=='embedded'
+    assert (pid.value==os.getpid())==embedded
     shared_settings(pid.value)
-    k.OpenProcess.restype=P
-    child=P(k.OpenProcess(0x100000,False,pid.value))
-    assert child.value and u.PostMessageW(hwnd,16,0,0)
-    assert k.WaitForSingleObject(child,5000)==0
-    k.CloseHandle(child)
+    # Wait for the engine thread, never the test's own process.
+    if embedded:
+        k.OpenThread.restype=P
+        owner=P(k.OpenThread(0x100000,False,u.GetWindowThreadProcessId(hwnd,None)))
+    else:
+        k.OpenProcess.restype=P
+        owner=P(k.OpenProcess(0x100000,False,pid.value))
+    assert owner.value and u.PostMessageW(hwnd,16,0,0)
+    assert k.WaitForSingleObject(owner,5000)==0
+    k.CloseHandle(owner)
     until=time.monotonic()+5
     while find() and time.monotonic()<until:time.sleep(.025)
     assert not find()
@@ -178,15 +203,17 @@ class Startup(c.Structure):
 class Process(c.Structure):
     _fields_=[('handle',P),('thread',P),('pid',w.DWORD),('tid',w.DWORD)]
 
-def main():
+def main(mode='external'):
     release=Path(os.environ['CARGO_TARGET_DIR'])/'release'
     with tempfile.TemporaryDirectory(prefix='asio-window-') as name:
         d=Path(name)
         shutil.copy(release/'asio-desktop.exe',d/'ASIO Link Pro X.exe')
         shutil.copy(release/'asio_link_driver.dll',d/'asio_link_driver.dll')
         os.environ['LOCALAPPDATA']=name
+        (d/'AsioLinkRust').mkdir()
+        if mode=='embedded':
+            (d/'AsioLinkRust'/'Engine.txt').write_bytes(b'1')
         if os.environ.get('ASIO_TEST_GITHUB')!='1':
-            (d/'AsioLinkRust').mkdir()
             (d/'AsioLinkRust'/'Updates.txt').write_bytes(b"0")
         desktop='ASIO-test-'+uuid.uuid4().hex
         u.CreateDesktopW.restype=P
@@ -197,7 +224,7 @@ def main():
             si.cb=c.sizeof(si)
             si.desktop=desktop
             pi=Process()
-            args=c.create_unicode_buffer(subprocess.list2cmdline([sys.executable,'-B',str(Path(__file__).resolve()),'worker']))
+            args=c.create_unicode_buffer(subprocess.list2cmdline([sys.executable,'-B',str(Path(__file__).resolve()),'worker',mode]))
             if not k.CreateProcessW(sys.executable,args,None,None,False,0x08000000,None,name,c.byref(si),c.byref(pi)):
                 raise c.WinError(c.get_last_error())
             k.CloseHandle(P(pi.thread))
@@ -222,4 +249,7 @@ if __name__=="__main__":
             import traceback
             Path("error.txt").write_text(traceback.format_exc())
             raise
-    else:main()
+    else:
+        main()
+        if not os.environ.get("ASIO_TEST_RESUME_EXE"):
+            main('embedded')

@@ -1,6 +1,7 @@
 mod layout;
 mod render;
 pub use render::draw;
+pub(crate) use render::{draw_meters, meter_cells};
 
 use crate::model::*;
 pub(crate) mod about;
@@ -108,6 +109,8 @@ struct Canvas {
     fonts: [HFONT; 5],
     saved: i32,
     text: Vec<u16>,
+    selected_font: Option<usize>,
+    text_color: Option<u32>,
 }
 impl Drop for Canvas {
     fn drop(&mut self) {
@@ -149,6 +152,8 @@ impl Canvas {
             fonts,
             saved,
             text: Vec::with_capacity(128),
+            selected_font: None,
+            text_color: None,
         }
     }
     fn wide(&mut self, text: &str) -> &mut [u16] {
@@ -179,13 +184,37 @@ impl Canvas {
             BG,
         );
     }
-    unsafe fn label(&mut self, (l, t, r, b): Area, txt: &str, fg: u32, font: usize, center: bool) {
+    unsafe fn select_font(&mut self, font: usize) {
+        if self.selected_font != Some(font)
+            && !SelectObject(self.dc, self.fonts[font].into()).0.is_null()
+        {
+            self.selected_font = Some(font);
+        }
+    }
+
+    unsafe fn label(&mut self, area: Area, txt: &str, fg: u32, font: usize, center: bool) {
         // Some user32 builds read the first UTF-16 unit even for a zero count.
         if txt.is_empty() {
             return;
         }
-        let _ = SelectObject(self.dc, self.fonts[font].into());
-        let _ = SetTextColor(self.dc, color(fg));
+        self.wide(txt);
+        self.draw_text(area, fg, font, center);
+    }
+
+    unsafe fn channel_number(&mut self, area: Area, num: u8, fg: u32, font: usize) {
+        self.text.clear();
+        if num >= 10 {
+            self.text.push(u16::from(b'0' + num / 10));
+        }
+        self.text.push(u16::from(b'0' + num % 10));
+        self.draw_text(area, fg, font, true);
+    }
+
+    unsafe fn draw_text(&mut self, (l, t, r, b): Area, fg: u32, font: usize, center: bool) {
+        self.select_font(font);
+        if self.text_color != Some(fg) && SetTextColor(self.dc, color(fg)).0 != u32::MAX {
+            self.text_color = Some(fg);
+        }
         let mut area = RECT {
             left: l,
             top: t,
@@ -194,7 +223,7 @@ impl Canvas {
         };
         DrawTextW(
             self.dc,
-            self.wide(txt),
+            &mut self.text,
             &mut area,
             DT_NOPREFIX
                 | DT_SINGLELINE

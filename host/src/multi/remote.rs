@@ -33,6 +33,8 @@ impl Remote {
             && inputs[1].is_empty()
             && speakers.iter().chain(&capture).all(Matrix::is_empty);
         let mut remote = Self {
+            key,
+            local: false,
             claimed: false,
             pipe,
             passthrough,
@@ -152,7 +154,7 @@ impl Remote {
         ]
     }
     pub fn set_looper(&mut self, profile: &Profile) -> Result<()> {
-        if self.pipe.get(CLAIM) != 3 {
+        if self.local || self.pipe.get(CLAIM) != 3 {
             return Err(Error::Busy);
         }
         self.looper = Some(Loop::new(profile, self.pipe.frames)?);
@@ -169,6 +171,43 @@ impl Remote {
             0
         }
     }
+    // A matching peer can only be found in the same loaded host library.
+    // GRAPH serializes installation/removal against hardware callbacks.
+    fn swap_render(&self, render: Option<LocalRender>) -> bool {
+        let mut graph = crate::GRAPH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peer) = graph
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .and_then(|c| {
+                c.peers
+                    .iter_mut()
+                    .find(|p| p.key == self.key && p.primary && !p.to_input)
+            })
+        else {
+            return false;
+        };
+        peer.local = render;
+        true
+    }
+
+    pub fn bind_embedded(
+        &mut self,
+        render: impl FnMut(Block, &[f64], &mut [f64]) -> bool + Send + 'static,
+    ) -> bool {
+        if !self.passthrough || self.local || self.pipe.get(CLAIM) != 3 {
+            return false;
+        }
+        self.local = self.swap_render(Some(Box::new(render)));
+        self.local
+    }
+
+    fn detach(&mut self) {
+        if self.local {
+            self.swap_render(None);
+            self.local = false;
+        }
+    }
+
     pub fn enable(&mut self) -> Result<()> {
         if self.pipe.get(CLOSED) != 0 {
             return Err(Error::Init);
@@ -189,6 +228,7 @@ impl Remote {
     }
     pub fn pause(&mut self) {
         self.pipe.put(CLAIM, 3);
+        self.detach();
         signal(&self.pipe.done)
     }
     pub fn process(&mut self, process: impl FnOnce(Block, &[f64], &mut [f64])) -> Result<bool> {
@@ -299,6 +339,7 @@ impl Remote {
 }
 impl Drop for Remote {
     fn drop(&mut self) {
+        self.detach();
         if self.claimed {
             self.pipe.put(CLAIM, 2);
             signal(&self.pipe.done)

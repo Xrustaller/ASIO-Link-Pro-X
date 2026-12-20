@@ -147,7 +147,10 @@ impl Graph {
         if let (Some(start), Some(client)) = (output_start, &mut self.client) {
             client.timing.output = start.elapsed().as_micros() as u64;
         }
-        self.processed = self.processed.wrapping_add(1)
+        self.processed = self.processed.wrapping_add(1);
+        if let Some(client) = &mut self.client {
+            client.publish_meters(self.processed);
+        }
     }
 }
 // ASIO callbacks have no user-data argument. Never redirect a live stream

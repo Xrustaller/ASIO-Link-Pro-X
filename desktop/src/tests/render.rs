@@ -12,7 +12,11 @@ pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
     };
     let screen = GetDC(Some(win));
     let dc = CreateCompatibleDC(Some(screen));
-    let bitmap = CreateCompatibleBitmap(screen, w, h);
+    let bitmap = if is_dialog {
+        CreateCompatibleBitmap(screen, w, h)
+    } else {
+        Surface::main_bitmap(screen, w, h)
+    };
     let old = SelectObject(dc, bitmap.into());
     if is_dialog {
         SendMessageW(
@@ -270,6 +274,9 @@ fn measure_gdi() {
                 paint(win);
             }
             let _ = GdiFlush();
+            if let Some(dir) = std::env::var_os("ASIO_GDI_SNAPSHOTS") {
+                capture(win, PathBuf::from(dir).join(format!("{case}.bmp")), false);
+            }
             let before = handles();
             let mut times = [0; 5];
             let mut paints = 0;

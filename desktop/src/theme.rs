@@ -10,12 +10,13 @@ use windows::Win32::{
 const PANEL: u32 = 0x151d29;
 const FIELD: u32 = 0x1d2a39;
 const ACTIVE: u32 = 0x21483f;
+pub const INFO_BUTTON: u16 = 58;
 
 pub unsafe fn icon(px: i32) -> HICON {
     tray_icon(px, false)
 }
 pub unsafe fn tray_icon(px: i32, running: bool) -> HICON {
-    let Ok(module) = GetModuleHandleW(None) else {
+    let Ok(module) = own_module() else {
         return HICON::default();
     };
     LoadImageW(
@@ -129,6 +130,7 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
     let dc = d.hDC;
     let saved = SaveDC(dc);
     let button = d.CtlType == ODT_BUTTON;
+    let info = button && d.CtlID == u32::from(INFO_BUTTON);
     let menu = d.CtlType == ODT_MENU;
     let font = if menu {
         menu_font(w)
@@ -138,6 +140,8 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
     let _ = SelectObject(dc, font.into());
     let mut text = if menu {
         menu_text(d.itemID)
+    } else if info {
+        vec![b'i' as u16]
     } else if button {
         let mut b = [0u16; 256];
         let n = GetWindowTextW(d.hwndItem, &mut b);
@@ -176,7 +180,7 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
         0x8190a4
     } else if primary {
         BG
-    } else if active {
+    } else if active || info {
         MINT
     } else {
         TEXT
@@ -192,13 +196,22 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
             dc,
             color(if focus {
                 TEXT
-            } else if primary {
+            } else if primary || info {
                 MINT
             } else {
                 0x35485c
             }),
         );
-        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 7, 7);
+        if info {
+            let size = (r.right - r.left).min(r.bottom - r.top) - scale(w, 4);
+            r.left += (r.right - r.left - size) / 2;
+            r.top += (r.bottom - r.top - size) / 2;
+            r.right = r.left + size;
+            r.bottom = r.top + size;
+            let _ = Ellipse(dc, r.left, r.top, r.right, r.bottom);
+        } else {
+            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 7, 7);
+        }
     } else {
         r.left += scale(w, if menu { 12 } else { 5 });
         r.right -= scale(w, 4);

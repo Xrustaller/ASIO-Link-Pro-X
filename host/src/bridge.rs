@@ -104,13 +104,14 @@ pub(super) struct Client {
     frames: usize,
     pub(super) callbacks: ClientCallbacks,
     endpoint: Option<Endpoint>,
-    peers: Vec<multi::Peer>,
+    pub(super) peers: Vec<multi::Peer>,
     sample_position: u64,
     clock: CallbackClock,
     pub(crate) ports: Option<media::Ports>,
     pub(crate) timing: Timing,
     pub(super) period: Option<Duration>,
     activity: Option<Box<[Meter; 8]>>,
+    meter_feed: Option<Arc<meter_feed::Feed>>,
     tool: Option<ToolSignal>,
 }
 mod callback;
@@ -417,6 +418,7 @@ impl Bridge {
             timing: Timing::default(),
             period: None,
             activity: None,
+            meter_feed: None,
             tool: None,
         };
         let output = matrix(1)?;
@@ -497,6 +499,7 @@ impl Drop for Bridge {
 }
 
 mod activity;
+mod meter_feed;
 pub(crate) use activity::active;
 pub use activity::{Activity, Meter, ResetReason, Timing};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -552,6 +555,7 @@ impl ToolSignal {
     }
 }
 pub struct Standalone {
+    meter_feed: Arc<meter_feed::Feed>,
     pub pcm_bits: u16,
     bridge: Bridge,
     pub(super) buffers: Vec<Buffer>,

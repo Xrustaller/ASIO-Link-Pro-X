@@ -112,7 +112,7 @@ impl Client {
                     self.timing.missed = self.timing.missed.saturating_add(1);
                 }
             }
-            for peer in self.peers.iter_mut().filter(|p| p.primary) {
+            for peer in self.peers.iter_mut().filter(|p| p.primary && !p.is_local()) {
                 peer.publish(&self.mix, None, callback, None);
             }
         }
@@ -170,12 +170,17 @@ impl Client {
                 .filter(|_| ready)
                 .map(|e| e.capture.as_mut_slice());
             for peer in self.peers.iter_mut().filter(|p| !p.to_input) {
-                if peer.collect(
-                    callback_start,
-                    output,
-                    capture.as_deref_mut(),
-                    looper.as_deref_mut(),
-                ) {
+                let missed = if peer.is_local() {
+                    peer.render_local(callback, &self.mix, output)
+                } else {
+                    peer.collect(
+                        callback_start,
+                        output,
+                        capture.as_deref_mut(),
+                        looper.as_deref_mut(),
+                    )
+                };
+                if missed {
                     self.timing.missed = self.timing.missed.saturating_add(1);
                 }
             }

@@ -1,4 +1,4 @@
-//! Separate process for the primary ASIO host. All device/UI work stays off the DAW's callbacks.
+//! Primary ASIO session in either engine mode. All device/UI work stays off the DAW's callbacks.
 use super::*;
 use asio_link_core::oas::{Document, Route};
 use asio_link_host::invite::{profile_key, Invite};

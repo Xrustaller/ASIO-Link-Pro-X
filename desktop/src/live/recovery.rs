@@ -4,6 +4,7 @@ use super::*;
 // Keep WASAPI streams alive. Only resume already enabled network endpoints,
 // using the approved address rather than re-reading potentially edited profiles.
 pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
+    meters::stop(win);
     let _ = KillTimer(Some(win), TIMER);
     let (mut old, profile, id, channels) = app(|a| {
         a.switching = true;

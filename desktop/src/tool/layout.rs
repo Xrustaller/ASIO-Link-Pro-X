@@ -2,7 +2,7 @@ use super::*;
 pub(super) fn layout(update: Option<HWND>) -> Vec<u32> {
     let mut b = crate::dialog_template::DialogTemplate::new(
         "ASIO Link Pro X",
-        [354, 419],
+        [354, 438],
         9,
         WS_MINIMIZEBOX.0,
         WS_EX_COMPOSITED.0,
@@ -243,13 +243,36 @@ pub(super) fn layout(update: Option<HWND>) -> Vec<u32> {
         ),
     );
     item(0x80, 57, 211, 365, 134, 19, tab, "");
+    item(
+        0x80,
+        33,
+        16,
+        390,
+        302,
+        13,
+        cb,
+        asio_link_host::tr!(
+            "Запускать движок внутри DAW (после перезапуска DAW)",
+            "Run engine inside DAW (restart DAW to apply)"
+        ),
+    );
+    item(
+        0x80,
+        theme::INFO_BUTTON,
+        323,
+        387,
+        22,
+        19,
+        WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+        asio_link_host::tr!("Режимы движка", "Engine modes"),
+    );
     for (id, x, w, label) in [
         (55, 10, 89, asio_link_host::tr!("Сбросить", "Reset")),
         (56, 104, 68, asio_link_host::tr!("О программе", "About")),
         (1, 178, 82, asio_link_host::tr!("Применить", "Apply")),
         (2, 265, 80, asio_link_host::tr!("Закрыть", "Close")),
     ] {
-        item(0x80, id, x, 392, w, 19, tab | u32::from(id == 1), label)
+        item(0x80, id, x, 411, w, 19, tab | u32::from(id == 1), label)
     }
     b.finish()
 }

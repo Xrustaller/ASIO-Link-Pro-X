@@ -9,7 +9,20 @@ impl Default for Meter {
 impl Meter {
     pub(crate) fn record(&mut self, samples: &[f64], frames: usize) {
         for (peak, channel) in self.0.iter_mut().zip(samples.chunks_exact(frames)) {
-            let value = channel.iter().fold(0.0_f64, |p, x| p.max(x.abs()));
+            // Independent maxima avoid a sample-by-sample dependency chain.
+            // An unordered comparison leaves the previous maximum intact.
+            let (groups, tail) = channel.as_chunks::<4>();
+            let mut maxima = [0.0_f64; 4];
+            for group in groups {
+                for i in 0..4 {
+                    let x = group[i].abs();
+                    if x > maxima[i] {
+                        maxima[i] = x;
+                    }
+                }
+            }
+            let value = maxima.into_iter().fold(0.0_f64, f64::max);
+            let value = tail.iter().fold(value, |p, x| p.max(x.abs()));
             *peak = peak.max(value as f32);
         }
     }
@@ -76,4 +89,57 @@ pub enum ResetReason {
     Driver,
     Rate,
     Buffer,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peaks_match_scalar_across_blocks_and_channel_boundaries() {
+        for frames in [1, 3, 4, 7, 8, 15, 63, 64, 127, 256, 511] {
+            let mut meter = Meter::default();
+            let mut expected = [0.0_f32; 64];
+            for block in 0..4 {
+                let mut samples = vec![0.; 64 * frames];
+                for (i, ch) in samples.chunks_exact_mut(frames).enumerate() {
+                    ch[(i + block) % frames] = match (i + block) % 9 {
+                        0 => f64::NAN,
+                        1 => f64::NEG_INFINITY,
+                        2 => -0.,
+                        3 => f64::from_bits(1),
+                        4 => 1.25,
+                        _ => -(i as f64) / 64.,
+                    };
+                    let peak = ch.iter().fold(0.0_f64, |p, x| p.max(x.abs()));
+                    expected[i] = expected[i].max(peak as f32);
+                }
+                meter.record(&samples, frames);
+                assert_eq!(meter.0.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "local timing without audio devices"]
+    fn measure_meters() {
+        use std::{hint::black_box, time::Instant};
+        for frames in [64, 256, 511] {
+            let mut meter = Meter::default();
+            let samples: Vec<_> = (0..64 * frames)
+                .map(|i| (i % 113) as f64 / 55. - 1.)
+                .collect();
+            let mut times = [0; 9];
+            for ns in &mut times {
+                let start = Instant::now();
+                for _ in 0..512 {
+                    meter.record(black_box(&samples), frames);
+                    black_box(&meter);
+                }
+                *ns = start.elapsed().as_nanos() / 512;
+            }
+            times.sort_unstable();
+            println!("METER 64 {frames} {}", times[4]);
+        }
+    }
 }

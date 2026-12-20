@@ -97,6 +97,10 @@ pub(super) fn stopped_message(why: &str, recording: bool) -> String {
 }
 
 pub unsafe fn tick(win: HWND, id: usize) {
+    if id == meters::TIMER {
+        meters::frame(win);
+        return;
+    }
     if id != TIMER {
         return;
     }
@@ -197,5 +201,7 @@ pub unsafe fn tick(win: HWND, id: usize) {
                 .is_some_and(|l| l.started && l.waiting().is_none())
         }),
     );
-    let _ = InvalidateRect(Some(win), None, false);
+    if sync_timer(win) {
+        let _ = InvalidateRect(Some(win), None, false);
+    }
 }

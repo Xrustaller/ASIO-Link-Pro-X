@@ -60,6 +60,12 @@ fn idle_and_paused_channels_are_not_lost() {
     assert!(wdm_lost(1, true));
 }
 pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
+    draw_frame(dc, l, a, false)
+}
+pub(crate) unsafe fn draw_meters(dc: HDC, l: Layout, a: &App) {
+    draw_frame(dc, l, a, true)
+}
+unsafe fn draw_frame(dc: HDC, l: Layout, a: &App, meters_only: bool) {
     let now = std::time::Instant::now();
     let saved = SaveDC(dc);
     if saved == 0 {
@@ -70,11 +76,15 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         saved,
         [(12, 400), (13, 600), (14, 600), (20, 700), (11, 500)],
     );
-    let recorder = recording(a);
-    draw_header(&mut d, l, a);
-    draw_channels(&mut d, l, a, now);
-    draw_controls(&mut d, l, a, recorder);
-    draw_footer(&mut d, l, a, recorder);
+    if !meters_only {
+        draw_header(&mut d, l, a);
+    }
+    draw_channels(&mut d, l, a, now, meters_only);
+    if !meters_only {
+        let recorder = recording(a);
+        draw_controls(&mut d, l, a, recorder);
+        draw_footer(&mut d, l, a, recorder);
+    }
     // Keep routes and the drag preview above all labels and controls.
     draw_routes(&mut d, l, a);
     draw_endpoint_hint(&mut d, l, a);
@@ -131,9 +141,34 @@ unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
         }
     }
 }
-unsafe fn draw_channels(d: &mut Canvas, l: Layout, a: &App, now: std::time::Instant) {
+fn meter_row(a: &App, g: u32) -> usize {
+    match (a.preview, g) {
+        (Some(rack @ (6 | 8)), 4 | 5) => 8 + (rack - 6) as usize + (g - 4) as usize,
+        _ => g as usize,
+    }
+}
+pub(crate) fn meter_cells(a: &App, l: Layout, dirty: [u64; 12], mut mark: impl FnMut(Area)) {
+    for g in Layout::rows(a) {
+        let mut bits = dirty[meter_row(a, g)];
+        while bits != 0 {
+            let i = bits.trailing_zeros() as u8;
+            if i >= a.count(g) {
+                break;
+            }
+            mark(l.cell(Pin(g, i), a));
+            bits &= bits - 1;
+        }
+    }
+}
+unsafe fn draw_channels(
+    d: &mut Canvas,
+    l: Layout,
+    a: &App,
+    now: std::time::Instant,
+    meters_only: bool,
+) {
     let (dc, w) = (d.dc, l.w);
-    let mut labels = Vec::new();
+    let mut labels = Vec::with_capacity(Layout::rows(a).map(|g| usize::from(a.count(g))).sum());
     for g in Layout::rows(a) {
         let (y, z) = l.row(g, a);
         let c = if matches!(g, 4 | 5) {
@@ -160,10 +195,7 @@ unsafe fn draw_channels(d: &mut Canvas, l: Layout, a: &App, now: std::time::Inst
             };
             d.label((l.x(16) + 18, y + 25, w - 165, z - 6), &note, DIM, 0, false);
         }
-        let row = match (a.preview, g) {
-            (Some(rack @ (6 | 8)), 4 | 5) => 8 + (rack - 6) as usize + (g - 4) as usize,
-            _ => g as usize,
-        };
+        let row = meter_row(a, g);
         let row_lost = match &a.live {
             Some(l) => l.lost_row(row, now),
             None => a
@@ -173,6 +205,20 @@ unsafe fn draw_channels(d: &mut Canvas, l: Layout, a: &App, now: std::time::Inst
         for i in 0..a.count(g) {
             let p = Pin(g, i);
             let area = l.cell(p, a);
+            if meters_only
+                && !RectVisible(
+                    dc,
+                    &RECT {
+                        left: area.0,
+                        top: area.1,
+                        right: area.2,
+                        bottom: area.3,
+                    },
+                )
+                .as_bool()
+            {
+                continue;
+            }
             let highlighted = a.selected.is_some_and(|r| ends(r).contains(&p))
                 || a.drag.is_some_and(|t| t.origin == p);
             let lost = row_lost
@@ -194,12 +240,7 @@ unsafe fn draw_channels(d: &mut Canvas, l: Layout, a: &App, now: std::time::Inst
             let peak = if lost {
                 0.
             } else if let Some(live) = &a.live {
-                let meter = if row >= 8 {
-                    &live.activity.aux_peaks[row - 8]
-                } else {
-                    &live.activity.peaks[row]
-                };
-                meter.0[i as usize]
+                live.level(row, i as usize)
             } else if a.rack == 6 && matches!(g, 4 | 5) {
                 u8::from(a.loop_signal & (1u64 << p.1) != 0) as f32
             } else if p.1 < 32 {
@@ -267,12 +308,20 @@ unsafe fn draw_channels(d: &mut Canvas, l: Layout, a: &App, now: std::time::Inst
         let (y, _) = l.row(g, a);
         d.label((29, y, 390, y + 24), name(g, a.tab()), TEXT, 1, false);
     }
+    let mut background = None;
+    let mut transparent = false;
     for (area, num, bright, signal, bg, lost) in labels {
-        let _ = SetBkMode(dc, if signal { TRANSPARENT } else { OPAQUE });
-        let _ = SetBkColor(dc, color(bg));
-        d.label(
+        if transparent != signal {
+            let _ = SetBkMode(dc, if signal { TRANSPARENT } else { OPAQUE });
+            transparent = signal;
+        }
+        if background != Some(bg) {
+            let _ = SetBkColor(dc, color(bg));
+            background = Some(bg);
+        }
+        d.channel_number(
             area,
-            &num.to_string(),
+            num,
             if lost {
                 DIM
             } else if bright {
@@ -281,7 +330,6 @@ unsafe fn draw_channels(d: &mut Canvas, l: Layout, a: &App, now: std::time::Inst
                 TEXT
             },
             if area.2 - area.0 < 20 { 4 } else { 2 },
-            true,
         );
         if lost {
             let (left, top, right, bottom) = area;
@@ -613,7 +661,7 @@ unsafe fn draw_endpoint_hint(d: &mut Canvas, l: Layout, a: &App) {
     if let (Some(pin), Some(text)) = (a.endpoints.pin, a.endpoints.label(a.wdm_width())) {
         let (left, top, right, _) = l.cell(pin, a);
         let mut size = windows::Win32::Foundation::SIZE::default();
-        let _ = SelectObject(dc, d.fonts[1].into());
+        d.select_font(1);
         let _ = GetTextExtentPoint32W(dc, d.wide(&text), &mut size);
         let width = (size.cx + 26).clamp(100, w - 32);
         let x = ((left + right - width) / 2).clamp(16, w - 16 - width);

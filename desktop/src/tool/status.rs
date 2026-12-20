@@ -48,6 +48,15 @@ unsafe fn status(w: HWND, label: String) {
             "Выберите ASIO-драйвер.",
             "Select an ASIO driver."
         ))
+    } else if app(|a| {
+        a.daw
+            .as_ref()
+            .is_some_and(|d| (d.pid == std::process::id()) != checked(w, 33))
+    }) {
+        Some(asio_link_host::tr!(
+            "Режим движка изменится после перезапуска DAW.",
+            "Restart your DAW to switch engine modes."
+        ))
     } else if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, flag_id(i)) != flags[i])) {
         Some(if daw {
             asio_link_host::tr!(
