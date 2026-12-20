@@ -33,17 +33,18 @@ fn codec(bits: u16) -> io::Result<Channel> {
         stride: format.width(),
     })
 }
-fn header(size: u32, raw: u32, kind: u32, stamp: u64, seq: u64) -> Vec<u8> {
-    let mut b = Vec::with_capacity(32 + size as usize);
+fn header(b: &mut Vec<u8>, size: u32, raw: u32, kind: u32, stamp: u64, seq: u64) {
+    b.clear();
+    b.reserve(32 + size as usize);
     for v in [MAGIC, size, raw, kind] {
         b.extend(v.to_le_bytes())
     }
     b.extend(stamp.to_le_bytes());
     b.extend(seq.to_le_bytes());
-    b
 }
 fn format(rate: u32, f: usize, bits: u16, stamp: u64, delay_ms: u32) -> Vec<u8> {
-    let mut b = header(28, 0, 1, stamp, 0);
+    let mut b = Vec::new();
+    header(&mut b, 28, 0, 1, stamp, 0);
     let align = bits * 2;
     b.extend(1u16.to_le_bytes());
     b.extend(16u16.to_le_bytes());
@@ -56,13 +57,21 @@ fn format(rate: u32, f: usize, bits: u16, stamp: u64, delay_ms: u32) -> Vec<u8> 
     b.extend(delay_ms.to_le_bytes());
     b
 }
-fn packet(samples: &[f64], c: Channel, f: usize, stamp: u64, seq: u64) -> io::Result<Vec<u8>> {
+fn packet(
+    b: &mut Vec<u8>,
+    samples: &[f64],
+    c: Channel,
+    f: usize,
+    stamp: u64,
+    seq: u64,
+) -> io::Result<()> {
     let mut mask = bridge::active(samples, f) as u32;
     if mask == 0 {
         mask = 0x8000
     }
     let bytes = f * c.stride;
-    let mut b = header(
+    header(
+        b,
         4 + mask.count_ones() * bytes as u32,
         (bytes * 16) as u32,
         0,
@@ -79,7 +88,7 @@ fn packet(samples: &[f64], c: Channel, f: usize, stamp: u64, seq: u64) -> io::Re
         c.encode(lane, &mut b[start..], 256, None)
             .map_err(|_| bad())?
     }
-    Ok(b)
+    Ok(())
 }
 fn read_header(s: &mut impl Read, kind: u32) -> io::Result<[u8; 32]> {
     let mut h = [0; 32];
@@ -111,29 +120,39 @@ fn read_format(s: &mut impl Read) -> io::Result<(Channel, usize, u32, usize)> {
     }
     Ok((c, n, rate, frames))
 }
-fn read_block(s: &mut impl Read, c: Channel, n: usize) -> io::Result<Vec<f64>> {
-    let h = read_header(s, 0)?;
-    let raw = word(&h, 8) as usize;
-    let f = raw / (n * c.stride);
-    if !(1..=65535).contains(&f) || f * n * c.stride != raw {
-        return Err(bad());
-    }
-    let mut m = [0; 4];
-    s.read_exact(&mut m)?;
-    let mask = u32::from_le_bytes(m);
-    if mask >> n != 0 || word(&h, 4) as usize != 4 + mask.count_ones() as usize * f * c.stride {
-        return Err(bad());
-    }
-    let mut samples = vec![0.; 16 * f];
-    let mut bytes = vec![0; f * c.stride];
-    for i in 0..n {
-        if mask & (1 << i) != 0 {
-            s.read_exact(&mut bytes)?;
-            c.decode(&bytes, &mut samples[i * f..(i + 1) * f], 256, false, None)
-                .map_err(|_| bad())?
+#[derive(Default)]
+struct BlockReader {
+    samples: Vec<f64>,
+    bytes: Vec<u8>,
+}
+impl BlockReader {
+    fn read(&mut self, s: &mut impl Read, c: Channel, n: usize) -> io::Result<&[f64]> {
+        let h = read_header(s, 0)?;
+        let raw = word(&h, 8) as usize;
+        let f = raw / (n * c.stride);
+        if !(1..=65535).contains(&f) || f * n * c.stride != raw {
+            return Err(bad());
         }
+        let mut m = [0; 4];
+        s.read_exact(&mut m)?;
+        let mask = u32::from_le_bytes(m);
+        if mask >> n != 0 || word(&h, 4) as usize != 4 + mask.count_ones() as usize * f * c.stride {
+            return Err(bad());
+        }
+        self.samples.resize(16 * f, 0.);
+        self.bytes.resize(f * c.stride, 0);
+        // Plane boundaries move with f. Overwrite every lane, including absent ones.
+        for (i, lane) in self.samples.chunks_exact_mut(f).enumerate() {
+            if mask & (1 << i) == 0 {
+                lane.fill(0.);
+            } else {
+                s.read_exact(&mut self.bytes)?;
+                c.decode(&self.bytes, lane, 256, false, None)
+                    .map_err(|_| bad())?;
+            }
+        }
+        Ok(&self.samples)
     }
-    Ok(samples)
 }
 // Local shutdown interrupts socket I/O. Report a disconnect only if the
 // worker failed independently of the user's stop request.
@@ -187,10 +206,11 @@ fn accept(
     let mut data = Vec::new();
     state.store(1, Ordering::Release);
     let mut buf = vec![0.; f * 16];
+    let mut reader = BlockReader::default();
     let mut cursor = 0;
 
     while !stop.requested() {
-        let raw = read_block(&mut stream, c, n)?;
+        let raw = reader.read(&mut stream, c, n)?;
         // Change queues at a packet boundary. Never reuse samples from a partial block.
         if let Ok((next, skip)) = replacements.try_recv() {
             advance = skip;
@@ -198,7 +218,7 @@ fn accept(
             cursor = 0;
         }
         let local = clock.load(Ordering::Relaxed);
-        bank.process(&raw, &mut data)?;
+        bank.process(raw, &mut data)?;
         if sync {
             bank.tune(tracker.observe(local, data.len() / 16))?;
         }
@@ -335,6 +355,7 @@ impl Standalone {
             let start = unsafe { bridge::timeGetTime() } as u64 * 1_000_000;
             s.write_all(&format(rate, scaled, bits, start, bank.delay_ms))?;
             state.store(1, Ordering::Release);
+            let mut encoded = Vec::new();
             let mut seq = 1u64;
             while !stop.requested() {
                 match rx.ready.recv_timeout(Duration::from_millis(25)) {
@@ -349,7 +370,8 @@ impl Standalone {
                         bank.process(&b, &mut data)?;
                         let _ = rx.free.try_send(b);
                         if !data.is_empty() {
-                            s.write_all(&packet(&data, c, data.len() / 16, stamp, seq)?)?;
+                            packet(&mut encoded, &data, c, data.len() / 16, stamp, seq)?;
+                            s.write_all(&encoded)?;
                             seq += 1;
                         }
                     }
@@ -373,6 +395,108 @@ impl Standalone {
 mod tests {
     use super::*;
     #[test]
+    fn reuse_buffers_across_resampled_packet_sizes() {
+        let mut encoded = Vec::new();
+        let mut reader = BlockReader::default();
+        let mut data = Vec::new();
+        let mut sizes = std::collections::BTreeSet::new();
+        for (rate, bits) in [(44100, 16), (96000, 32), (48000, 24)] {
+            let c = codec(bits).unwrap();
+            let mut bank = resample::Bank::new(48000, rate, bits, 256, false, false).unwrap();
+            let mut capacity = None;
+            let mut received = 0;
+            for seq in 0..64 {
+                let mut src = vec![0.; 16 * 256];
+                src[..256].fill(0.25);
+                bank.process(&src, &mut data).unwrap();
+                if data.is_empty() {
+                    continue;
+                }
+                let f = data.len() / 16;
+                sizes.insert(f);
+                packet(&mut encoded, &data, c, f, 0, seq).unwrap();
+                let mut wire = &encoded[..];
+                let samples = reader.read(&mut wire, c, 16).unwrap();
+                assert!(wire.is_empty());
+                assert_eq!(samples.len(), data.len());
+                assert!(samples
+                    .iter()
+                    .zip(&data)
+                    .all(|(a, b)| (a - b).abs() < 0.00004));
+                received += 1;
+                if seq >= 32 {
+                    let current = (
+                        encoded.capacity(),
+                        reader.bytes.capacity(),
+                        reader.samples.capacity(),
+                    );
+                    assert_eq!(*capacity.get_or_insert(current), current);
+                }
+            }
+            assert!(received > 32);
+        }
+        assert!(sizes.len() >= 3);
+    }
+
+    #[test]
+    fn variable_packets_over_tcp() {
+        for (rate, bits) in [(44100, 16), (48000, 24), (96000, 32)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = pool(16 * 64, 8);
+            let lost = tx.lost.clone();
+            let (_change, replacements) = sync_channel(1);
+            let worker = thread::spawn(move || {
+                accept(
+                    listener,
+                    tx,
+                    replacements,
+                    0,
+                    &Stop::default(),
+                    &AtomicU8::new(0),
+                    rate,
+                    64,
+                    &AtomicU64::default(),
+                    false,
+                )
+            });
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket.set_nodelay(true).unwrap();
+            socket.write_all(&format(rate, 128, bits, 0, 0)).unwrap();
+            let c = codec(bits).unwrap();
+            let mut p = Vec::new();
+            let mut seq = 1;
+            for _ in 0..64 {
+                // Three packets span four output blocks. Quiet channels follow loud ones.
+                for (frames, active) in [(128, 16), (32, 0), (96, 1)] {
+                    let mut src = vec![0.; 16 * frames];
+                    src[..active * frames].fill(0.5);
+                    packet(&mut p, &src, c, frames, 0, seq).unwrap();
+                    socket.write_all(&p).unwrap();
+                    seq += 1;
+                }
+                for block in 0..4 {
+                    let data = rx.ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                    for (i, &sample) in data.iter().enumerate() {
+                        let signal = block < 2 || (i < 64 && (block == 3 || i >= 32));
+                        if signal {
+                            assert!((sample - 0.5).abs() < 0.00004);
+                        } else {
+                            assert_eq!(sample, 0.);
+                        }
+                    }
+                    rx.free.send(data).unwrap();
+                }
+            }
+            drop(socket);
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(lost.load(Ordering::Relaxed), 0);
+        }
+    }
+    #[test]
     fn sparse() {
         for bits in [16, 24, 32] {
             let fmt = format(48000, 64, bits, 1000, 3);
@@ -382,13 +506,15 @@ mod tests {
             let mut b = [0.; 1024];
             b[0] = 0.5;
             b[1023] = -0.5;
-            let mut p = packet(&b, c, 64, 1000, 1).unwrap();
+            let mut p = Vec::new();
+            let mut reader = BlockReader::default();
+            packet(&mut p, &b, c, 64, 1000, 1).unwrap();
             assert_eq!(word(&p, 32), 0x8001);
-            let d = read_block(&mut &p[..], c, n).unwrap();
+            let d = reader.read(&mut &p[..], c, n).unwrap();
             assert!(b.iter().zip(d).all(|(a, b)| (a - b).abs() < 0.00004));
             p[4..8].fill(255);
-            assert!(read_block(&mut &p[..], c, n).is_err());
-            assert!(read_block(&mut &p[..20], c, n).is_err());
+            assert!(reader.read(&mut &p[..], c, n).is_err());
+            assert!(reader.read(&mut &p[..20], c, n).is_err());
         }
     }
     #[test]
@@ -445,9 +571,9 @@ mod tests {
         socket.write_all(&format(48000, 128, 24, 0, 0)).unwrap();
         let mut b = vec![0.; 128 * 16];
         b[127] = 1.;
-        socket
-            .write_all(&packet(&b, codec(24).unwrap(), 128, 0, 1).unwrap())
-            .unwrap();
+        let mut p = Vec::new();
+        packet(&mut p, &b, codec(24).unwrap(), 128, 0, 1).unwrap();
+        socket.write_all(&p).unwrap();
 
         assert!(rx
             .ready
@@ -458,9 +584,8 @@ mod tests {
         assert!(rx.ready.recv_timeout(Duration::from_secs(2)).unwrap()[63] > 0.99);
         let (tx2, rx2) = pool(16 * 64, 8);
         change.send((tx2, 64)).unwrap();
-        socket
-            .write_all(&packet(&b, codec(24).unwrap(), 128, 0, 2).unwrap())
-            .unwrap();
+        packet(&mut p, &b, codec(24).unwrap(), 128, 0, 2).unwrap();
+        socket.write_all(&p).unwrap();
         drop(socket);
         // Advancing by 64 samples moves the impulse into the first block.
         assert!(rx2.ready.recv_timeout(Duration::from_secs(2)).unwrap()[63] > 0.99);
