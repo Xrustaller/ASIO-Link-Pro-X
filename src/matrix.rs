@@ -65,7 +65,16 @@ impl Matrix {
             idle_gain,
         })
     }
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Exactly one unity connection per channel, with no other routes.
+    pub fn is_identity(&self, channels: usize) -> bool {
+        self.connections.len() == channels
+            && self
+                .connections
+                .iter()
+                .enumerate()
+                .all(|(i, &route)| route == (i, i, 1.))
+    }
+    pub fn is_empty(&self) -> bool {
         self.connections.is_empty()
     }
     // OAS has 64 sources. Keep the public Matrix API valid for arbitrary

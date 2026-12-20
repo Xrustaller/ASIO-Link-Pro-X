@@ -333,6 +333,7 @@ pub(crate) struct Peer {
     last_completed: u64,
     pending: bool,
     skipped: bool,
+    speakers_silent: bool,
     return_wait: ReturnWait,
 }
 impl Peer {
@@ -353,6 +354,7 @@ impl Peer {
             last_completed: 0,
             pending: false,
             skipped: false,
+            speakers_silent: false,
             return_wait: match timeout_ms {
                 Some(ms) => ReturnWait::Fixed(Duration::from_millis(ms as u64)),
                 None => ReturnWait::Realtime {
@@ -515,11 +517,14 @@ impl Peer {
         }
         p.send(BASE, physical);
         if let Some(data) = speakers {
-            p.send(BASE + p.n(), data)
-        } else {
+            p.send(BASE + p.n(), data);
+            self.speakers_silent = false;
+        } else if !self.speakers_silent {
+            // Only the server writes this bank. Clear once on transition to silence.
             for i in BASE + p.n()..p.output() {
                 p.word(i).store(0, Relaxed)
             }
+            self.speakers_silent = true;
         }
         if let Some(data) = looper.filter(|_| flags & HAS_LOOPER != 0) {
             p.send(p.loop_in(), data);
@@ -580,6 +585,7 @@ impl Drop for Peer {
 pub struct Remote {
     claimed: bool,
     pipe: Pipe,
+    passthrough: bool,
     inputs: [Matrix; 2],
     speakers: [Matrix; 2],
     capture: [Matrix; 2],
@@ -624,15 +630,22 @@ impl Remote {
         let input = |k| Matrix::shared_input(profile, 1, k).map_err(|_| Error::InvalidConfig);
         let speaker =
             |k| Matrix::from_profile(profile, 2, k, false).map_err(|_| Error::InvalidConfig);
+        let inputs = [input(0)?, input(1)?];
+        let speakers = [speaker(0)?, speaker(1)?];
+        let capture = [
+            Matrix::from_profile(profile, 3, 0, true).map_err(|_| Error::InvalidConfig)?,
+            Matrix::from_profile(profile, 3, 1, true).map_err(|_| Error::InvalidConfig)?,
+        ];
+        let passthrough = inputs[0].is_identity(channels)
+            && inputs[1].is_empty()
+            && speakers.iter().chain(&capture).all(Matrix::is_empty);
         let mut remote = Self {
             claimed: false,
             pipe,
-            inputs: [input(0)?, input(1)?],
-            speakers: [speaker(0)?, speaker(1)?],
-            capture: [
-                Matrix::from_profile(profile, 3, 0, true).map_err(|_| Error::InvalidConfig)?,
-                Matrix::from_profile(profile, 3, 1, true).map_err(|_| Error::InvalidConfig)?,
-            ],
+            passthrough,
+            inputs,
+            speakers,
+            capture,
             physical: zeros(n)?,
             wdm: zeros(32 * frames)?,
             scratch: zeros(n.max(32 * frames))?,
@@ -749,6 +762,7 @@ impl Remote {
             return Err(Error::Busy);
         }
         self.looper = Some(Loop::new(profile, self.pipe.frames)?);
+        self.passthrough = false;
         Ok(())
     }
     pub fn wake_handle(&self) -> Wake {
@@ -812,17 +826,25 @@ impl Remote {
                 return Ok(false);
             }
         };
-        p.receive(BASE, &mut self.physical, false);
-        p.receive(BASE + p.n(), &mut self.wdm, false);
-        for (k, dst) in [&mut self.mix, &mut self.direct].into_iter().enumerate() {
-            self.inputs[k]
-                .render(p.frames, &self.physical, dst)
-                .map_err(|_| Error::BadBuffers)?;
-            self.speakers[k]
-                .render(p.frames, &self.wdm, &mut self.scratch[..p.n()])
-                .map_err(|_| Error::BadBuffers)?;
-            for (x, y) in dst.iter_mut().zip(&self.scratch) {
-                *x += *y
+        if self.passthrough {
+            p.receive(BASE, &mut self.mix, false);
+            // Preserve the routed path's addition of positive zero, including -0.0.
+            for sample in &mut self.mix {
+                *sample += 0.;
+            }
+        } else {
+            p.receive(BASE, &mut self.physical, false);
+            p.receive(BASE + p.n(), &mut self.wdm, false);
+            for (k, dst) in [&mut self.mix, &mut self.direct].into_iter().enumerate() {
+                self.inputs[k]
+                    .render(p.frames, &self.physical, dst)
+                    .map_err(|_| Error::BadBuffers)?;
+                self.speakers[k]
+                    .render(p.frames, &self.wdm, &mut self.scratch[..p.n()])
+                    .map_err(|_| Error::BadBuffers)?;
+                for (x, y) in dst.iter_mut().zip(&self.scratch) {
+                    *x += *y
+                }
             }
         }
         let looping = p.get(LOOP_ACTIVE) == 1;
@@ -846,17 +868,24 @@ impl Remote {
         if p.get(CLOSED) != 0 {
             return Err(Error::Init);
         }
-        for (x, y) in self.output.iter_mut().zip(&self.direct) {
-            *x += *y
-        }
-        self.capture[0]
-            .render(p.frames, &self.mix, &mut self.wdm)
-            .map_err(|_| Error::BadBuffers)?;
-        self.capture[1]
-            .render(p.frames, &self.output, &mut self.scratch[..32 * p.frames])
-            .map_err(|_| Error::BadBuffers)?;
-        for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
-            *x += *y
+        if self.passthrough {
+            // The zero-initialized WDM return still goes to the host on every block.
+            for sample in &mut self.output {
+                *sample += 0.;
+            }
+        } else {
+            for (x, y) in self.output.iter_mut().zip(&self.direct) {
+                *x += *y
+            }
+            self.capture[0]
+                .render(p.frames, &self.mix, &mut self.wdm)
+                .map_err(|_| Error::BadBuffers)?;
+            self.capture[1]
+                .render(p.frames, &self.output, &mut self.scratch[..32 * p.frames])
+                .map_err(|_| Error::BadBuffers)?;
+            for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
+                *x += *y
+            }
         }
         if let Some(l) = self.looper.as_mut().filter(|_| looping) {
             l.render(p.frames, &self.mix, &self.output);
@@ -882,7 +911,7 @@ impl Drop for Remote {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
-    fn return_profile() -> Profile {
+    fn empty_profile() -> Profile {
         let mut raw = vec![0xff; 5 * 0x8128];
         for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
             for (dst, val) in b
@@ -892,7 +921,10 @@ mod configuration_tests {
                 dst.copy_from_slice(&val.to_le_bytes());
             }
         }
-        let mut profile = Profile::parse(raw).unwrap();
+        Profile::parse(raw).unwrap()
+    }
+    fn return_profile() -> Profile {
+        let mut profile = empty_profile();
         for group in [3, 5] {
             profile
                 .set(asio_link_core::oas::Route {
@@ -905,6 +937,229 @@ mod configuration_tests {
                 .unwrap();
         }
         profile
+    }
+
+    fn direct_profile(channels: usize) -> Profile {
+        use asio_link_core::oas::Route;
+        let mut profile = empty_profile();
+        for i in 0..channels as u8 {
+            profile
+                .set(Route {
+                    group: 1,
+                    bank: 0,
+                    row: i,
+                    column: i,
+                    level: 256,
+                })
+                .unwrap();
+        }
+        profile
+    }
+
+    #[test]
+    #[ignore = "local timing, no audio devices"]
+    fn measure_direct_roundtrip() {
+        for (channels, frames) in [(32, 64), (32, 256), (64, 256)] {
+            let mut peer = Peer::new(channels, frames, 48000., Some(0)).unwrap();
+            peer.primary = true;
+            let mut remote = Remote::open(
+                peer.key,
+                channels,
+                frames,
+                48000.,
+                &direct_profile(channels),
+            )
+            .unwrap();
+            let input = vec![0.25; channels * frames];
+            let mut output = vec![0.; input.len()];
+            let mut capture = vec![0.; 32 * frames];
+            let mut times = [0; 9];
+            let mut split = [[0u128; 9]; 3];
+            for (j, time) in times.iter_mut().enumerate() {
+                let start = Instant::now();
+                for i in 0..512 {
+                    let t0 = Instant::now();
+                    peer.publish(&input, None, i % 2, 1, 0, 0, None);
+                    let t1 = Instant::now();
+                    assert!(remote
+                        .process(|_, src, dst| dst.copy_from_slice(src))
+                        .unwrap());
+                    let t2 = Instant::now();
+                    assert!(!peer.collect(start, &mut output, Some(&mut capture), None));
+                    let t3 = Instant::now();
+                    split[0][j] += (t1 - t0).as_nanos();
+                    split[1][j] += (t2 - t1).as_nanos();
+                    split[2][j] += (t3 - t2).as_nanos();
+                }
+                *time = start.elapsed().as_nanos() / 512;
+            }
+            assert!(output.iter().all(|&x| x == 0.25 * 512. * 9.));
+            assert!(capture.iter().all(|&x| x == 0.));
+            times.sort_unstable();
+            println!(
+                "{channels} channels x {frames}: {} ns/block [publish, process, collect] {:?}",
+                times[4],
+                split.map(|mut a| {
+                    a.sort();
+                    a[4] / 512
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn passthrough_requires_exact_routes_and_no_looper() {
+        use asio_link_core::oas::Route;
+        let peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
+        let reserve = |p: &Profile| Remote::reserve(peer.key, 2, 64, 48000., p).unwrap();
+        for (group, bank, level) in [
+            (1, 0, 128),
+            (1, 0, -1),
+            (1, 1, 256),
+            (2, 0, 256),
+            (2, 1, 256),
+            (3, 0, 256),
+            (3, 1, 256),
+        ] {
+            let mut profile = direct_profile(2);
+            profile
+                .set(Route {
+                    group,
+                    bank,
+                    row: 0,
+                    column: 0,
+                    level,
+                })
+                .unwrap();
+            assert!(!reserve(&profile).passthrough);
+        }
+        let mut remote = reserve(&direct_profile(2));
+        assert!(remote.passthrough);
+        remote.set_looper(&return_profile()).unwrap();
+        assert!(!remote.passthrough);
+    }
+
+    #[test]
+    fn passthrough_matches_full_mix_bit_for_bit() {
+        for channels in [2, 32, 64] {
+            let frames = 64;
+            let input: Vec<_> = (0..channels * frames)
+                .map(|i| {
+                    [
+                        -0.,
+                        0.,
+                        -1.5,
+                        0.125,
+                        f64::from_bits(1),
+                        f64::INFINITY,
+                        f64::NAN,
+                    ][i % 7]
+                })
+                .collect();
+            let run = |fast| {
+                let mut peer = Peer::new(channels, frames, 48000., Some(0)).unwrap();
+                let mut remote = Remote::open(
+                    peer.key,
+                    channels,
+                    frames,
+                    48000.,
+                    &direct_profile(channels),
+                )
+                .unwrap();
+                assert!(remote.passthrough);
+                remote.passthrough = fast;
+                let mut bits = Vec::new();
+                let speakers = vec![0.75; 32 * frames];
+                for half in 0..2 {
+                    peer.publish(&input, Some(&speakers), half, 1, 0, 0, None);
+                    assert!(remote
+                        .process(|_, src, dst| {
+                            bits.extend(src.iter().map(|x| x.to_bits()));
+                            dst.copy_from_slice(&input);
+                        })
+                        .unwrap());
+                    let p = &peer.pipe;
+                    bits.extend((p.output()..p.loop_in()).map(|i| p.get(i)));
+                }
+                bits
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+
+    #[test]
+    fn direct_and_routed_returns_share_no_stale_audio() {
+        use asio_link_core::oas::Route;
+        const F: usize = 64;
+        let mut peer = Peer::new(32, F, 48000., Some(0)).unwrap();
+        let input: Vec<_> = (0..32 * F)
+            .map(|i| [-0., 0.125, -0.75, 1.5][i % 4])
+            .collect();
+        let speakers = vec![0.25; 32 * F];
+        let loop_in = vec![0.5; LOOP_CHANNELS * F];
+        let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for routed in [true, false, true] {
+            let mut profile = direct_profile(32);
+            let mut route = |group, bank| {
+                profile
+                    .set(Route {
+                        group,
+                        bank,
+                        row: 0,
+                        column: 0,
+                        level: 256,
+                    })
+                    .unwrap()
+            };
+            if routed {
+                route(2, 0);
+                route(3, 1);
+                route(4, 0);
+                route(5, 1);
+            }
+            let mut remote = Remote::reserve(peer.key, 32, F, 48000., &profile).unwrap();
+            if routed {
+                remote.set_looper(&profile).unwrap();
+            }
+            remote.enable().unwrap();
+            for half in 0..2 {
+                let wdm = (routed && half == 0).then_some(speakers.as_slice());
+                peer.publish(&input, wdm, half, 1, 0, 0, Some(&loop_in));
+                let mut expected = input.clone();
+                for (i, x) in expected.iter_mut().enumerate() {
+                    *x += if i < F && wdm.is_some() { 0.25 } else { 0. };
+                    if routed && i < F {
+                        *x += 0.5;
+                    }
+                }
+                assert!(remote
+                    .process(|_, src, dst| {
+                        assert_eq!(bits(src), bits(&expected));
+                        dst.copy_from_slice(src);
+                        dst[1] = -0.;
+                    })
+                    .unwrap());
+                expected[1] = 0.;
+                let mut output = vec![0.; 32 * F];
+                peer.pipe.receive(peer.pipe.output(), &mut output, false);
+                assert_eq!(bits(&output), bits(&expected));
+                output.fill(0.125);
+                let mut capture = vec![0.125; 32 * F];
+                let mut feedback = vec![0.; LOOP_CHANNELS * F];
+                assert!(!peer.collect(
+                    Instant::now(),
+                    &mut output,
+                    Some(&mut capture),
+                    Some(&mut feedback)
+                ));
+                for i in 0..32 * F {
+                    assert_eq!(output[i].to_bits(), (0.125 + expected[i]).to_bits());
+                    let sample = if routed && i < F { expected[i] } else { 0. };
+                    assert_eq!(capture[i].to_bits(), (0.125 + sample).to_bits());
+                    assert_eq!(feedback[i].to_bits(), sample.to_bits());
+                }
+            }
+        }
     }
 
     #[test]
