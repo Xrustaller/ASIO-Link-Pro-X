@@ -33,6 +33,11 @@ pub enum Action {
     Map(u32, u8),
     List,
 }
+impl Action {
+    pub fn is_reset(self) -> bool {
+        matches!(self, Self::ResetAsio | Self::ResetNetwork)
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub w: i32,
@@ -184,7 +189,7 @@ impl Layout {
         let w = self.w;
         let h = self.h;
         let idle = a.live.is_none() && !a.switching;
-        let primary = a.live.as_ref().is_some_and(|l| l.primary.is_some());
+        let primary = a.live.as_ref().filter(|l| l.primary.is_some());
         let mut c = vec![
             (
                 (58, 10, 180, 43),
@@ -248,8 +253,12 @@ impl Layout {
                 !a.switching,
             ));
         }
-        if primary {
-            c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), true));
+        if let Some(live) = primary {
+            let ready = live.started
+                && !a.switching
+                && live.requested_driver().is_none()
+                && matches!(live.activity.daw_progress, Some((1, _)));
+            c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), ready));
         }
         let y = self.row(4).0;
         let mut counts = [0usize; 3];
@@ -319,7 +328,7 @@ impl Layout {
                         (w - 340, y + 2, w - 308, y + 23),
                         ResetNetwork,
                         "R".into(),
-                        job.is_some(),
+                        !a.switching && delay.is_finite() && job.is_some_and(|j| j.status() == 1),
                     ));
                 }
                 let label = match job {
@@ -885,6 +894,15 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
     for (area, action, label, enabled) in l.controls(a) {
         use Action::*;
         let (bg, edge, fg, font) = match action {
+            ResetAsio | ResetNetwork if !enabled => (0x141d29, 0x283545, 0x65768b, 1),
+            ResetAsio | ResetNetwork if a.hover == Some(action) => {
+                if a.pressed_reset == Some(action) {
+                    (MINT, MINT, 0x092a24, 1)
+                } else {
+                    (0x205249, MINT, 0xe9fff9, 1)
+                }
+            }
+            ResetAsio | ResetNetwork => (0x173833, 0x42967f, MINT, 1),
             Profiles => (0x192735, 0x35485c, MINT, 1),
             Save if enabled => (MINT, MINT, 0x092a24, 1),
             Delay(g, _) => (0x111923, 0x111923, tone(g), 4),

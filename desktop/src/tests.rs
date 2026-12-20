@@ -66,29 +66,34 @@ pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
     let _ = DeleteDC(dc);
     ReleaseDC(Some(win), screen);
 }
-unsafe fn channel_indicators(win: HWND) {
-    let layout = Layout { w: 1180, h: 704 };
+unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(HDC)) {
     let screen = GetDC(Some(win));
     let dc = CreateCompatibleDC(Some(screen));
     let bitmap = CreateCompatibleBitmap(screen, layout.w, layout.h);
     let old = SelectObject(dc, bitmap.into());
-    app(|a| {
-        a.live.as_mut().unwrap().simulate_indicators();
-        draw(dc, layout, a);
-        let contains = |pin, ink| {
-            let (x, y, r, b) = layout.cell(pin, a);
-            (y..b).any(|j| (x..r).any(|i| GetPixel(dc, i, j) == view::color(ink)))
-        };
-        assert!(contains(Pin(7, 0), 0xff394d));
-        assert!(!contains(Pin(7, 1), 0xff394d));
-        assert!(contains(Pin(2, a.wdm_width()), 0xff5264));
-        assert!(contains(Pin(2, a.wdm_width() + 1), 0xff5264));
-        assert!(!contains(Pin(2, 0), 0xff5264));
-    });
+    check(dc);
     let _ = SelectObject(dc, old);
     let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(dc);
     ReleaseDC(Some(win), screen);
+}
+unsafe fn channel_indicators(win: HWND) {
+    let layout = Layout { w: 1180, h: 704 };
+    with_canvas(win, layout, |dc| {
+        app(|a| {
+            a.live.as_mut().unwrap().simulate_indicators();
+            draw(dc, layout, a);
+            let contains = |pin, ink| {
+                let (x, y, r, b) = layout.cell(pin, a);
+                (y..b).any(|j| (x..r).any(|i| GetPixel(dc, i, j) == view::color(ink)))
+            };
+            assert!(contains(Pin(7, 0), 0xff394d));
+            assert!(!contains(Pin(7, 1), 0xff394d));
+            assert!(contains(Pin(2, a.wdm_width()), 0xff5264));
+            assert!(contains(Pin(2, a.wdm_width() + 1), 0xff5264));
+            assert!(!contains(Pin(2, 0), 0xff5264));
+        })
+    });
     if let Some(path) = std::env::var_os("ASIO_INDICATORS") {
         preview(win, path.into());
     }
@@ -1019,6 +1024,44 @@ unsafe fn recording_stall(win: HWND) {
     }
 }
 
+unsafe fn click_reset(win: HWND, action: Action, enabled: bool) {
+    let (layout, w, h) = layout(win);
+    let (area, _, label, ready) = app(|a| {
+        layout
+            .controls(a)
+            .into_iter()
+            .find(|c| c.1 == action)
+            .unwrap()
+    });
+    assert_eq!(ready, enabled);
+    assert_eq!(label, "R");
+    let x = (area.0 + area.2) * w / (2 * layout.w);
+    let y = (area.1 + area.3) * h / (2 * layout.h);
+    let point = LPARAM(((y << 16) | x) as isize);
+    with_canvas(win, layout, |dc| {
+        let background = || {
+            app(|a| draw(dc, layout, a));
+            GetPixel(dc, area.0 + 5, (area.1 + area.3) / 2)
+        };
+        proc(win, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+        let idle = background();
+        proc(win, WM_MOUSEMOVE, WPARAM(0), point);
+        assert_eq!(app(|a| a.hover), Some(action));
+        let hover = background();
+        proc(win, WM_LBUTTONDOWN, WPARAM(1), point);
+        assert_eq!(app(|a| a.pressed_reset), enabled.then_some(action));
+        let pressed = background();
+        assert_eq!(idle != hover, enabled);
+        assert_eq!(hover != pressed, enabled);
+        assert_eq!(pressed == view::color(MINT), enabled);
+    });
+    proc(win, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+    assert_eq!(app(|a| a.pressed_reset), None);
+    proc(win, WM_LBUTTONDOWN, WPARAM(1), point);
+    proc(win, WM_LBUTTONUP, WPARAM(0), point);
+    assert_eq!(app(|a| a.pressed_reset), None);
+}
+
 #[inline(never)]
 unsafe fn network_stall(win: HWND) {
     use live::{
@@ -1076,7 +1119,7 @@ unsafe fn network_stall(win: HWND) {
             l.stream().secondary(Some(&aux)).unwrap();
             l.secondary_profile = Some(aux);
             let first = address();
-            l.start_network(false, Input(first, 0., false)).unwrap();
+            l.start_network(false, Input(first, 10., false)).unwrap();
             let second = address();
             l.start_network(true, Input(second, 0., false)).unwrap();
             if cross {
@@ -1090,11 +1133,20 @@ unsafe fn network_stall(win: HWND) {
             let mut expected = l.network_settings();
             if cross {
                 expected[0] = None;
+            } else {
+                expected[0] = Some(Input(first, 0., false));
             }
             a.live = Some(l);
             a.note.clear();
             (old, expected)
         });
+        click_reset(win, Action::ResetNetwork, !cross);
+        if !cross {
+            assert_eq!(
+                app(|a| a.live.as_ref().unwrap().network_settings()),
+                settings
+            );
+        }
         live::tick(win, 71);
         std::thread::sleep(Duration::from_secs(3));
         live::tick(win, 71);
@@ -1395,6 +1447,7 @@ unsafe fn recovery_edges(win: HWND) {
         assert!(l.tick(&a.profile));
         assert_eq!(l.activity.daw_progress, Some((0, 0)));
     });
+    click_reset(win, Action::ResetAsio, false);
     let mut old = client();
     app(|a| {
         let l = a.live.as_mut().unwrap();
@@ -1429,11 +1482,11 @@ unsafe fn recovery_edges(win: HWND) {
         assert_eq!(s.driver_reply(key, true).unwrap().0, DriverReply::Timeout);
         old.release_driver();
         assert_eq!(s.peer_status(key), Some(1));
-        l.stream()
-            .request_daw_reset(l.primary.as_ref().unwrap().key)
-            .unwrap();
-        assert_eq!(old.take_notices(), 8); // No audio callback was needed.
-        assert!(l.mock().request_buffer_change());
+    });
+    click_reset(win, Action::ResetAsio, true);
+    assert_eq!(old.take_notices(), 8); // No audio callback was needed.
+    app(|a| {
+        assert!(a.live.as_mut().unwrap().mock().request_buffer_change());
     });
     live::tick(win, 71);
     assert_eq!(old.take_events(), (8, 0, 512));

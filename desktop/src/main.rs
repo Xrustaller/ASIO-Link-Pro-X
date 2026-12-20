@@ -309,7 +309,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
         || (msg == WM_KEYDOWN && wp.0 != 27)
     {
-        if app(|a| a.knob.is_some()) {
+        if app(|a| a.knob.is_some() || a.pressed_reset.is_some()) {
             return LRESULT(0);
         }
     }
@@ -346,11 +346,23 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             app(|a| a.endpoints.select(win, None));
             redraw();
             let button = app(|a| {
-                l.controls(a)
-                    .into_iter()
-                    .find(|(area, _, _, enabled)| *enabled && inside(xy, *area))
+                l.controls(a).into_iter().find(|(area, act, _, enabled)| {
+                    (*enabled || act.is_reset()) && inside(xy, *area)
+                })
             });
-            if let Some((area, act, _, _)) = button {
+            if let Some((area, act, _, enabled)) = button {
+                if act.is_reset() {
+                    if enabled && msg == WM_LBUTTONDOWN {
+                        app(|a| {
+                            a.pressed_reset = Some(act);
+                            a.hover = Some(act);
+                        });
+                        if IsWindowVisible(win).as_bool() {
+                            let _ = SetCapture(win);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if let Action::Delay(group, _) | Action::Master(group) = act {
                     if let Action::Delay(_, i) = act {
                         if msg == WM_RBUTTONDOWN {
@@ -446,11 +458,16 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     d.xy = xy;
                     true
                 } else {
-                    let hit = l
-                        .controls(a)
-                        .into_iter()
-                        .find(|c| inside(xy, c.0))
-                        .map(|c| c.1);
+                    let control = l.controls(a).into_iter().find(|c| inside(xy, c.0));
+                    let hand = control.as_ref().is_some_and(|c| c.1.is_reset() && c.3);
+                    if (hand || a.pressed_reset.is_some()) && IsWindowVisible(win).as_bool() {
+                        if let Ok(cursor) =
+                            LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW })
+                        {
+                            let _ = SetCursor(Some(cursor));
+                        }
+                    }
+                    let hit = control.map(|c| c.1);
                     let pin = if hit.is_none() { l.pin(xy, a) } else { None };
                     let bus = pin.filter(|p| a.flow && p.bus());
                     let wdm = pin.filter(|p| matches!(p.0, 2 | 3));
@@ -477,21 +494,33 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_LBUTTONUP => {
             let (l, xy) = mouse();
-            app(|a| {
+            let clicked = app(|a| {
+                if let Some(pressed) = a.pressed_reset.take() {
+                    let hit = l.controls(a).into_iter().any(|(area, act, _, enabled)| {
+                        act == pressed && enabled && inside(xy, area)
+                    });
+                    a.hover = hit.then_some(pressed);
+                    return a.hover;
+                }
                 if a.knob.is_some() {
                     a.turn(xy.1);
                     a.finish_turn(false);
                 } else if a.drag.is_some() {
                     a.drop_at(l.pin(xy, a))
                 }
+                None
             });
             if IsWindowVisible(win).as_bool() {
                 let _ = ReleaseCapture();
+            }
+            if let Some(act) = clicked {
+                action(win, act);
             }
             redraw()
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             app(|a| {
+                a.pressed_reset = None;
                 a.drag = None;
                 a.finish_turn(true);
             });
@@ -510,6 +539,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 (_, 46) => action(win, Action::Delete),
                 (_, 27) => {
                     app(|a| {
+                        a.pressed_reset = None;
                         a.drag = None;
                         a.finish_turn(true);
                         a.selected = None;
