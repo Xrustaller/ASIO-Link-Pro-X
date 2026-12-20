@@ -17,6 +17,123 @@ pub enum Network {
 const FIRST_BLOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESTARTS: u8 = 5;
+const STABLE_AUDIO: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct RestartLimit {
+    attempts: u8,
+    stable: Option<StableAudio>,
+}
+
+struct StableAudio {
+    since: Instant,
+    last: Instant,
+    blocks: u64,
+}
+
+impl RestartLimit {
+    fn observe(
+        &mut self,
+        now: Instant,
+        period: Duration,
+        managed: bool,
+        prev: &Activity,
+        current: &Activity,
+    ) {
+        let wdm_failed = current.wdm.as_ref().is_some_and(|m| {
+            let previous = prev.wdm.as_ref();
+            m.failed_reads > previous.map_or(0, |p| p.failed_reads)
+                || m.failed_writes > previous.map_or(0, |p| p.failed_writes)
+        });
+        let daw_ok = !managed
+            || current.daw_progress.is_some_and(|(state, done)| {
+                state == 1
+                    && (current.blocks == prev.blocks
+                        || done > prev.daw_progress.map_or(0, |(_, n)| n))
+            });
+        if current.reset || wdm_failed || !daw_ok {
+            self.stable = None;
+            return;
+        }
+
+        // Allow several missed UI polls, and slow devices with long periods.
+        let max_gap = Duration::from_millis(500).max(period.saturating_mul(2));
+        if self
+            .stable
+            .as_ref()
+            .is_some_and(|s| now.duration_since(s.last) > max_gap)
+        {
+            self.stable = None;
+        }
+        if current.blocks <= prev.blocks {
+            return;
+        }
+        let stable = self.stable.get_or_insert(StableAudio {
+            since: now,
+            last: now,
+            blocks: current.blocks,
+        });
+        stable.last = now;
+        // Require both elapsed time and actual rendered audio. A burst after
+        // a long pause or a trickle of isolated callbacks cannot clear the limit.
+        let elapsed = now.duration_since(stable.since);
+        let blocks = current.blocks.saturating_sub(stable.blocks);
+        let audio = period.saturating_mul(u32::try_from(blocks).unwrap_or(u32::MAX));
+        if elapsed.abs_diff(audio) > max_gap {
+            self.stable = None;
+        } else if elapsed >= STABLE_AUDIO && audio >= STABLE_AUDIO {
+            *self = Self::default();
+        }
+    }
+}
+
+#[test]
+fn restart_limit_requires_sustained_audio() {
+    // At 48 kHz with 480 frames, ten blocks account for one 100 ms poll.
+    for managed in [false, true] {
+        let mut limit = RestartLimit {
+            attempts: MAX_RESTARTS,
+            stable: None,
+        };
+        let mut previous = Activity::default();
+        let mut now = Instant::now();
+        let mut poll = |blocks: u64, reply: bool, reset: bool| {
+            now += Duration::from_millis(100);
+            let mut current = Activity::default();
+            current.blocks = previous.blocks + blocks;
+            current.reset = reset;
+            if managed {
+                let done = previous.daw_progress.map_or(0, |(_, n)| n);
+                current.daw_progress = Some((1, if reply { current.blocks } else { done }));
+            }
+            limit.observe(now, Duration::from_millis(10), managed, &previous, &current);
+            previous = current;
+            limit.attempts
+        };
+        // Repeated failures over more than 15 seconds never restore the budget.
+        for ticks in [10, 12, 20].into_iter().cycle().take(15) {
+            for _ in 1..ticks {
+                assert_eq!(poll(10, true, false), MAX_RESTARTS);
+            }
+            assert_eq!(poll(10, true, true), MAX_RESTARTS);
+        }
+        // Sparse callbacks eventually total three seconds, but cannot sustain playback.
+        for _ in 0..350 {
+            assert_eq!(poll(1, true, false), MAX_RESTARTS);
+        }
+        if managed {
+            for _ in 0..40 {
+                assert_eq!(poll(10, false, false), MAX_RESTARTS);
+            }
+        }
+        assert_eq!(poll(0, false, true), MAX_RESTARTS);
+        for _ in 0..30 {
+            assert_eq!(poll(10, true, false), MAX_RESTARTS);
+        }
+        assert_eq!(poll(10, true, false), 0);
+    }
+}
+
 const PEAK_HOLD: Duration = Duration::from_millis(700);
 struct Peaks([[Option<Instant>; 64]; 12]);
 impl Peaks {
@@ -70,8 +187,7 @@ pub struct Live {
 
     recovered: bool,
     restarted_at: Option<Instant>,
-    restart_window: Option<(Instant, u8)>,
-    first_block_retries: u8,
+    restarts: RestartLimit,
     previous: Option<asio_link_host::DawReset>,
     last_progress: Instant,
     last_hardware: Instant,
@@ -106,8 +222,7 @@ impl Live {
             recover: true,
             recovered: false,
             restarted_at: None,
-            restart_window: None,
-            first_block_retries: 0,
+            restarts: RestartLimit::default(),
             previous: None,
             last_progress: Instant::now(),
             last_hardware: Instant::now(),
@@ -290,15 +405,16 @@ impl Live {
                 if !self.expecting_blocks() || a.blocks != self.activity.blocks {
                     self.last_hardware = Instant::now();
                 }
-                if a.blocks != self.activity.blocks {
-                    self.first_block_retries = 0;
-                    if !a.reset
-                        && self
-                            .restarted_at
-                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
-                    {
-                        self.restart_window = None;
-                    }
+                if self.restarts.attempts > 0 {
+                    let stream = self.stream();
+                    let period = Duration::from_secs_f64(stream.frames() as f64 / stream.rate());
+                    self.restarts.observe(
+                        Instant::now(),
+                        period,
+                        self.primary.is_some(),
+                        &self.activity,
+                        &a,
+                    );
                 }
                 if a.daw_progress != self.activity.daw_progress
                     || matches!(a.daw_progress, Some((3, _)))
@@ -336,21 +452,12 @@ impl Live {
         self.started
             && (self.recover || self.primary.is_some())
             && !self.rejected
-            // Slow device starts can outlast the sliding restart window.
-            && !(self.activity.reset_reason == Some(ResetReason::Stalled)
-                && self.first_block_retries >= MAX_RESTARTS)
+            && self.restarts.attempts < MAX_RESTARTS
             && (self.activity.reset || self.jobs.iter().all(Option::is_none))
-            && !self
-                .restart_window
-                .is_some_and(|(since, n)| n >= MAX_RESTARTS && since.elapsed() < Duration::from_secs(15))
     }
     #[cfg(test)]
     pub(crate) fn simulate_missing_blocks(&mut self) {
-        let gap = Duration::from_secs(4);
-        self.last_hardware = Instant::now() - gap;
-        if let Some((since, _)) = &mut self.restart_window {
-            *since -= gap;
-        }
+        self.last_hardware = Instant::now() - Duration::from_secs(4);
     }
     #[cfg(test)]
     pub(crate) fn simulate_indicators(&mut self) {
@@ -912,11 +1019,6 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     // TCP reads can time out before the ASIO watchdog fires. Resume only
     // endpoints that were still connected when the audio blocks stopped.
     let stalled = old.activity.reset_reason == Some(ResetReason::Stalled);
-    let first_block_retries = if stalled && old.activity.blocks == 0 {
-        old.first_block_retries.saturating_add(1)
-    } else {
-        0
-    };
     // Snapshot both directions before closing either end of a local pair.
     let mut interrupted = [false; 5];
     for (i, spec) in network.iter_mut().enumerate() {
@@ -943,7 +1045,7 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         tone,
         through,
         wave,
-        restart_window,
+        restarts,
         warm,
         owner,
         wdm,
@@ -1089,11 +1191,12 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             }
             let now = Instant::now();
             next.restarted_at = Some(now);
-            next.first_block_retries = first_block_retries;
-            next.restart_window = Some(match restart_window {
-                Some((at, n)) if at.elapsed() < Duration::from_secs(15) => (at, n + 1),
-                _ => (now, 1),
-            });
+            // Manual driver selection is not an automatic recovery attempt.
+            next.restarts.attempts = if target.is_none() {
+                restarts.attempts.saturating_add(1)
+            } else {
+                restarts.attempts
+            };
             if target.is_some() && !switched {
                 next.driver_error = Some(
                     asio_link_host::tr!(

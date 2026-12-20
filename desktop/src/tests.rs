@@ -958,6 +958,7 @@ fn desktop_roundtrip() {
         recording_stall(win);
         network_stall(win);
         first_block_timeout(win);
+        unstable_restarts(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
             hardware_reset(win, std::path::Path::new(&exe), false);
             hardware_reset(win, std::path::Path::new(&exe), true);
@@ -1207,6 +1208,32 @@ unsafe fn first_block_timeout(win: HWND) {
     }
     app(|a| {
         assert!(a.note.contains("нет блоков ASIO"), "{}", a.note);
+        a.probe = None;
+    });
+}
+
+#[inline(never)]
+unsafe fn unstable_restarts(win: HWND) {
+    app(|a| a.live = Some(live::Live::simulated(daw::direct(32).main)));
+    for _ in 0..5 {
+        app(|a| assert!(a.live.as_mut().unwrap().mock().request_reset()));
+        live::tick(win, 71);
+    }
+    assert!(!app(|a| a.live.as_ref().unwrap().can_recover()));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    app(|a| {
+        a.live.as_mut().unwrap().pulse(0);
+    });
+    live::tick(win, 71);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.activity.blocks, 1);
+        assert!(!l.can_recover(), "one late block cleared the restart limit");
+        assert!(l.mock().request_reset());
+    });
+    live::tick(win, 71);
+    app(|a| {
+        assert!(a.live.is_none());
         a.probe = None;
     });
 }
