@@ -36,7 +36,10 @@ const DIRECT: usize = 9;
 const STAMP: usize = 10;
 const POSITION: usize = 11;
 const LATENCY: usize = 12;
-const LOOP_CAPABLE: usize = 14;
+// The client publishes the return status before releasing the slot via FINISHED.
+const CLIENT_FLAGS: usize = 14;
+const HAS_LOOPER: u64 = 1;
+const CANCELLED: u64 = 2;
 const LOOP_ACTIVE: usize = 15;
 const NOTICES: usize = 16;
 const WIDTHS: usize = 17;
@@ -278,6 +281,7 @@ pub(crate) struct Peer {
     pub key: Key,
     pipe: Pipe,
     seq: u64,
+    last_completed: u64,
     pending: bool,
     skipped: bool,
     timeout: Duration,
@@ -297,6 +301,7 @@ impl Peer {
             to_input: false,
             pipe: Pipe::open(key, channels, frames, rate, true)?,
             seq: 0,
+            last_completed: 0,
             pending: false,
             skipped: false,
             timeout: Duration::from_millis(timeout_ms as u64),
@@ -374,7 +379,14 @@ impl Peer {
             .put(WIDTHS, ((input as u64) << 32) | output as u64);
     }
     pub fn completed(&self) -> u64 {
-        self.pipe.get(FINISHED)
+        if self.has_return() {
+            self.seq
+        } else {
+            self.last_completed
+        }
+    }
+    fn has_return(&self) -> bool {
+        self.pipe.get(FINISHED) == self.seq && self.pipe.get(CLIENT_FLAGS) & CANCELLED == 0
     }
     // A replacement is published only once per pipe. Retain the reset bit for
     // older clients and pack the new format into unused high bits atomically.
@@ -427,6 +439,10 @@ impl Peer {
             self.skipped = true;
             return;
         }
+        let flags = p.get(CLIENT_FLAGS);
+        if flags & CANCELLED == 0 {
+            self.last_completed = self.seq;
+        }
         p.send(BASE, physical);
         if let Some(data) = speakers {
             p.send(BASE + p.n(), data)
@@ -435,7 +451,7 @@ impl Peer {
                 p.word(i).store(0, Relaxed)
             }
         }
-        if let Some(data) = looper.filter(|_| p.get(LOOP_CAPABLE) == 1) {
+        if let Some(data) = looper.filter(|_| flags & HAS_LOOPER != 0) {
             p.send(p.loop_in(), data);
             p.put(LOOP_ACTIVE, 1);
         } else {
@@ -470,7 +486,7 @@ impl Peer {
         }
         // A late block is discarded. Its slot cannot be reused until the
         // client has finished, so an old signal never enters a newer block.
-        if p.get(FINISHED) == self.seq {
+        if self.has_return() {
             p.receive(p.output(), output, true);
             if let Some(dst) = looper.filter(|_| p.get(LOOP_ACTIVE) == 1) {
                 p.receive(p.loop_out(), dst, true);
@@ -664,15 +680,29 @@ impl Remote {
     pub fn wake_handle(&self) -> Wake {
         Wake(self.pipe.request.clone())
     }
+    fn capability_flags(&self) -> u64 {
+        if self.looper.is_some() {
+            HAS_LOOPER
+        } else {
+            0
+        }
+    }
     pub fn enable(&mut self) -> Result<()> {
         if self.pipe.get(CLOSED) != 0 {
             return Err(Error::Init);
         }
-        self.pipe
-            .put(LOOP_CAPABLE, u64::from(self.looper.is_some()));
-        self.pipe.put(LOOP_ACTIVE, 0);
-        self.pipe.put(FINISHED, self.pipe.get(REQUEST));
-        self.pipe.put(CLAIM, 1);
+        let p = &self.pipe;
+        let request = p.get(REQUEST);
+        // Resuming can release an unprocessed request. Keep its cancellation
+        // across repeated pauses until a real return replaces it. LOOP_ACTIVE
+        // belongs to the host and may still describe a completed return.
+        let mut flags = self.capability_flags();
+        if request != p.get(FINISHED) || p.get(CLIENT_FLAGS) & CANCELLED != 0 {
+            flags |= CANCELLED;
+        }
+        p.put(CLIENT_FLAGS, flags);
+        p.put(FINISHED, request);
+        p.put(CLAIM, 1);
         Ok(())
     }
     pub fn pause(&mut self) {
@@ -760,6 +790,7 @@ impl Remote {
         }
         p.send(p.output(), &self.output);
         p.send(p.output() + p.n(), &self.wdm);
+        p.put(CLIENT_FLAGS, self.capability_flags());
         p.put(FINISHED, seq);
         signal(&p.done);
         Ok(true)
@@ -777,6 +808,87 @@ impl Drop for Remote {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    #[test]
+    fn pause_discards_only_unprocessed_returns() {
+        let mut raw = vec![0xff; 5 * 0x8128];
+        for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
+            for (dst, val) in b
+                .chunks_exact_mut(4)
+                .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
+            {
+                dst.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let mut profile = Profile::parse(raw).unwrap();
+        for group in [3, 5] {
+            profile
+                .set(asio_link_core::oas::Route {
+                    group,
+                    bank: 1,
+                    row: 0,
+                    column: 0,
+                    level: 256,
+                })
+                .unwrap();
+        }
+        for frames in [64, 128, 256] {
+            let mut peer = Peer::new(32, frames, 48000., 0).unwrap();
+            let key = peer.key;
+            let connect = || {
+                let mut r = Remote::reserve(key, 32, frames, 48000., &profile).unwrap();
+                r.set_looper(&profile).unwrap();
+                r.enable().unwrap();
+                r
+            };
+            let mut daw = connect();
+            let input = vec![0.; 32 * frames];
+            let loop_in = vec![0.; 64 * frames];
+            for (seq, sample, completed) in [
+                (1, Some(0.75), 1),
+                (2, None, 1),
+                (3, None, 1),
+                (4, Some(0.25), 4),
+                (5, Some(0.5), 5),
+            ] {
+                peer.publish(&input, None, 0, 0, 0, 0, Some(&loop_in));
+                if let Some(value) = sample {
+                    assert!(daw
+                        .process(|block, _, out| {
+                            assert_eq!(block.sequence, seq);
+                            out[0] = value
+                        })
+                        .unwrap());
+                }
+                match seq {
+                    2 | 4 => {
+                        for _ in 0..2 {
+                            daw.pause();
+                            daw.enable().unwrap();
+                        }
+                    }
+                    3 => {
+                        drop(daw);
+                        daw = connect();
+                    }
+                    _ => {}
+                }
+                // The destination already contains another client's contribution.
+                let mut out = vec![0.125; input.len()];
+                let mut mix = out.clone();
+                let mut looping = vec![0.125; loop_in.len()];
+                let missed =
+                    peer.collect(Instant::now(), &mut out, Some(&mut mix), Some(&mut looping));
+                assert_eq!(
+                    [out[0], mix[0], looping[0]],
+                    [0.125 + sample.unwrap_or(0.); 3],
+                    "block {seq}"
+                );
+                assert_eq!(missed, sample.is_none());
+                assert_eq!(peer.completed(), completed);
+            }
+        }
+    }
+
     #[test]
     fn supported_sizes_and_rates() {
         let mut c = Capabilities {
