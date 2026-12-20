@@ -26,6 +26,7 @@ pub struct Prefs {
     pub login: bool,
     pub minimized: bool,
     pub focus: bool,
+    pub network: bool,
     pub looper: bool,
     pub net2: bool,
     pub strict: bool,
@@ -45,6 +46,7 @@ impl Default for Prefs {
             login: false,
             minimized: false,
             focus: false,
+            network: true,
             looper: false,
             net2: false,
             strict: false,
@@ -54,7 +56,32 @@ impl Default for Prefs {
         }
     }
 }
+fn flag_id(index: usize) -> i32 {
+    // 31 is the startup update check, stored separately.
+    if index == 11 {
+        32
+    } else {
+        20 + index as i32
+    }
+}
 impl Prefs {
+    pub fn tabs(&self) -> impl Iterator<Item = (u8, &'static str)> {
+        [
+            (4, "NETWORK", self.network),
+            (6, "LOOPER", self.looper),
+            (8, "NETWORK 2", self.net2),
+        ]
+        .into_iter()
+        .filter_map(|(id, label, on)| on.then_some((id, label)))
+    }
+    // Preserve the 45-byte header and the profile offset. Old files have
+    // only bit 0 (NETWORK 2) set here, so NETWORK remains visible.
+    fn stored_flags(&self) -> [u8; 11] {
+        let flags = self.flags();
+        let mut bytes = std::array::from_fn(|i| u8::from(flags[i]));
+        bytes[6] |= u8::from(!self.network) << 1;
+        bytes
+    }
     pub fn config(&self, width: usize) -> ToolConfig {
         let same = self.inputs.max(self.outputs) == width;
         ToolConfig {
@@ -66,7 +93,7 @@ impl Prefs {
             allow32: self.allow32,
         }
     }
-    pub(crate) fn flags(&self) -> [bool; 11] {
+    pub(crate) fn flags(&self) -> [bool; 12] {
         [
             self.wdm,
             self.auto,
@@ -79,23 +106,24 @@ impl Prefs {
             self.format,
             self.default_audio,
             self.allow32,
+            self.network,
         ]
     }
     // Driver, ASIO channel layout and WDM enablement belong to the session.
-    // Flags 21..30 are per Windows user, even when restored from a DAW.
+    // Flags 21..30 and 32 are per Windows user, even when restored from a DAW.
     pub fn use_shared(&mut self, shared: &Self) {
         let local = (self.hz, self.frames, self.inputs, self.outputs, self.wdm);
         self.clone_from(shared);
         (self.hz, self.frames, self.inputs, self.outputs, self.wdm) = local;
     }
-    fn parse(hz: u32, frames: i32, inputs: usize, outputs: usize, b: [bool; 11]) -> Option<Self> {
+    fn parse(hz: u32, frames: i32, inputs: usize, outputs: usize, b: [bool; 12]) -> Option<Self> {
         if !RATES.contains(&hz)
             || !sizes().contains(&frames)
             || !(1..=64).contains(&inputs.max(outputs))
         {
             return None;
         }
-        let [wdm, auto, login, minimized, focus, looper, net2, strict, format, default_audio, allow32] =
+        let [wdm, auto, login, minimized, focus, looper, net2, strict, format, default_audio, allow32, network] =
             b;
         Some(Self {
             hz,
@@ -107,6 +135,7 @@ impl Prefs {
             login,
             minimized,
             focus,
+            network,
             looper,
             net2,
             strict,
@@ -120,7 +149,7 @@ impl Prefs {
         b.extend(self.hz.to_le_bytes());
         b.extend(self.frames.to_le_bytes());
         b.extend([self.inputs as u8, self.outputs as u8]);
-        b.extend(self.flags().map(u8::from));
+        b.extend(self.stored_flags());
         b.extend(id.unwrap_or_default().to_u128().to_le_bytes());
         if self.auto {
             b.extend(profile)
@@ -128,7 +157,13 @@ impl Prefs {
         b
     }
     pub(crate) fn decode(b: &[u8]) -> Option<(Self, Option<GUID>)> {
-        if b.len() < 45 || &b[..8] != b"ALTOOL01" || b[18..29].iter().any(|&v| v > 1) {
+        if b.len() < 45
+            || &b[..8] != b"ALTOOL01"
+            || b[18..29]
+                .iter()
+                .enumerate()
+                .any(|(i, &v)| v > if i == 6 { 3 } else { 1 })
+        {
             return None;
         }
         let cfg = Self::parse(
@@ -136,7 +171,13 @@ impl Prefs {
             i32::from_le_bytes(b[12..16].try_into().ok()?),
             b[16] as usize,
             b[17] as usize,
-            std::array::from_fn(|i| b[18 + i] != 0),
+            std::array::from_fn(|i| {
+                if i == 11 {
+                    b[24] & 2 == 0
+                } else {
+                    b[18 + i] & 1 != 0
+                }
+            }),
         )?;
         let guid = GUID::from_u128(u128::from_le_bytes(b[29..45].try_into().ok()?));
         let id = (guid != GUID::zeroed()).then_some(guid);
@@ -259,11 +300,12 @@ pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
         let old = app(|a| {
             let old = a.prefs.flags();
             a.prefs.use_shared(&shared);
+            a.sync_tabs();
             old
         });
         if !w.0.is_null() {
             for (i, on) in shared.flags().into_iter().enumerate().skip(1) {
-                let id = 20 + i as i32;
+                let id = flag_id(i);
                 // Keep pending edits in other open settings windows.
                 if checked(w, id) == old[i] {
                     check(w, id, on);
@@ -515,18 +557,29 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
                 "Bring to front on startup"
             ),
         ),
+    ] {
+        item(0x80, id, x, y, 161, 13, cb, s)
+    }
+    for (id, x, label) in [
+        (
+            32,
+            16,
+            asio_link_host::tr!("Включить NETWORK", "Enable NETWORK"),
+        ),
         (
             25,
-            16,
-            192,
-            asio_link_host::tr!("Разрешить вкладку LOOPER", "Enable LOOPER tab"),
+            126,
+            asio_link_host::tr!("Включить LOOPER", "Enable LOOPER"),
         ),
         (
             26,
-            183,
-            192,
-            asio_link_host::tr!("Разрешить вкладку NETWORK 2", "Enable NETWORK 2 tab"),
+            232,
+            asio_link_host::tr!("Включить NETWORK 2", "Enable NETWORK 2"),
         ),
+    ] {
+        item(0x80, id, x, 192, 112, 13, cb, label);
+    }
+    for (id, x, y, s) in [
         (
             27,
             16,
@@ -706,7 +759,7 @@ unsafe fn fill(w: HWND, p: Prefs) {
         combo(w, id, (0..=64).map(|x| x.to_string()).collect(), n)
     }
     for (i, on) in p.flags().into_iter().enumerate() {
-        check(w, 20 + i as i32, on)
+        check(w, flag_id(i), on)
     }
     refresh(w)
 }
@@ -722,7 +775,7 @@ unsafe fn read(w: HWND) -> Result<Prefs, String> {
         f,
         selected(w, 13),
         selected(w, 14),
-        std::array::from_fn(|i| checked(w, 20 + i as i32)),
+        std::array::from_fn(|i| checked(w, flag_id(i))),
     )
     .ok_or(
         asio_link_host::tr!(
@@ -774,7 +827,7 @@ unsafe fn status(w: HWND, label: String) {
             "Выберите ASIO-драйвер.",
             "Select an ASIO driver."
         ))
-    } else if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, 20 + i as i32) != flags[i])) {
+    } else if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, flag_id(i)) != flags[i])) {
         Some(if daw {
             asio_link_host::tr!(
                 "Изменения вступят в силу после перезапуска ASIO в DAW.",
@@ -797,7 +850,7 @@ unsafe fn status(w: HWND, label: String) {
         ))
     } else if [1, 3, 4]
         .into_iter()
-        .any(|i| checked(w, 20 + i as i32) != saved[i])
+        .any(|i| checked(w, flag_id(i)) != saved[i])
     {
         Some(asio_link_host::tr!(
             "Изменения вступят в силу при следующем запуске.",
@@ -847,6 +900,7 @@ unsafe fn refresh(w: HWND) {
     }
     for id in (10..=14)
         .chain(20..=30)
+        .chain([32])
         .chain(40..=42)
         .chain(50..=55)
         .chain([1])
@@ -854,7 +908,7 @@ unsafe fn refresh(w: HWND) {
         let enable = match id {
             10 => !active || (managed && !pending),
             1 => !pending,
-            22..=30 => true,
+            22..=30 | 32 => true,
             21 => !active && app(|a| a.daw.is_none()),
             40..=42 => running && !managed,
             50 => !running,
@@ -908,7 +962,7 @@ fn common_bytes(base: Option<&[u8]>, prefs: &Prefs) -> Vec<u8> {
     let mut bytes = base
         .map(Vec::from)
         .unwrap_or_else(|| Prefs::default().bytes(None, &[]));
-    bytes[20..29].copy_from_slice(&prefs.flags().map(u8::from)[2..]);
+    bytes[20..29].copy_from_slice(&prefs.stored_flags()[2..]);
     bytes
 }
 unsafe fn apply(w: HWND) -> Result<(), String> {
@@ -1043,6 +1097,7 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
     app(|a| {
         if active {
             a.prefs.use_shared(&p);
+            a.sync_tabs();
             return;
         }
         if let Some(selected) = id.filter(|_| a.daw.is_some() && a.driver != id && !a.dirty()) {
@@ -1050,10 +1105,8 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
         }
         a.driver = id;
         a.channels = p.inputs.max(p.outputs);
-        if (a.rack == 6 && !p.looper) || (a.rack == 8 && !p.net2) {
-            let _ = a.show_pair(4);
-        }
         a.prefs = p;
+        a.sync_tabs();
     });
     Ok(())
 }
@@ -1071,7 +1124,7 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
             if active {
                 let flags = app(|a| a.prefs.flags());
                 for (i, on) in flags.into_iter().enumerate().skip(1) {
-                    check(w, 20 + i as i32, on);
+                    check(w, flag_id(i), on);
                 }
                 let _ = InvalidateRect(Some(main), None, false);
                 return Ok(());
@@ -1220,7 +1273,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 }
                 return 1;
             }
-            if (20..=30).contains(&id) {
+            if (20..=30).contains(&id) || id == 32 {
                 refresh(w);
                 return 1;
             }
@@ -1347,7 +1400,7 @@ pub unsafe fn managed_dialog_test(main: HWND) {
         assert!(!enabled(id), "control {id}");
     }
     for id in [
-        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 53, 54, 56, 57,
+        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 53, 54, 56, 57,
     ] {
         assert!(enabled(id), "control {id}");
     }
@@ -1436,6 +1489,7 @@ pub fn dialog_roundtrip() {
             hz: 384000,
             strict: true,
             allow32: true,
+            network: false,
             net2: true,
             looper: true,
             auto: true,

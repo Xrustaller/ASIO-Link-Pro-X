@@ -178,6 +178,7 @@ impl App {
     }
     pub fn restore_tool(&mut self, bytes: &[u8]) {
         self.show_document(bytes.to_vec(), 4);
+        self.sync_tabs();
         self.saved = bytes.to_vec();
     }
     pub fn label(&self) -> String {
@@ -300,6 +301,7 @@ impl App {
         self.undo.clear();
         self.preview = None;
         self.refresh_controls();
+        self.sync_tabs();
         if self.live.is_none() {
             self.measure();
         }
@@ -503,6 +505,30 @@ impl App {
         let i = self.delay_offset(g, pair);
         f64::from_le_bytes(self.profile.bytes()[i..i + 8].try_into().unwrap())
     }
+    pub fn tab_visible(&self, id: u8) -> bool {
+        self.prefs.tabs().any(|(tab, _)| tab == id)
+    }
+    pub fn sync_tabs(&mut self) {
+        if self.tab_visible(self.tab()) {
+            return;
+        }
+        // Never create a rack just because its tab became visible.
+        let next = self
+            .prefs
+            .tabs()
+            .map(|(id, _)| id)
+            .find(|&id| self.has_pair(id))
+            .unwrap_or(4);
+        self.drag = None;
+        self.knob = None;
+        self.selected = None;
+        self.hover_bus = None;
+        if self.tab() != next {
+            let note = std::mem::take(&mut self.note);
+            let _ = self.show_pair(next);
+            self.note = note;
+        }
+    }
     pub fn tab(&self) -> u8 {
         self.preview.unwrap_or(self.rack)
     }
@@ -642,6 +668,7 @@ impl App {
         if self.live.is_none() {
             if let Some((rack, bytes)) = self.undo.pop() {
                 self.show_document(bytes, rack);
+                self.sync_tabs();
             }
             return;
         }
@@ -667,6 +694,7 @@ impl App {
         self.extra = doc.extra;
         self.rack = 4;
         self.refresh_controls();
+        self.sync_tabs();
     }
     pub fn reset_delay(&mut self, group: u32, pair: usize) {
         let k = Knob {

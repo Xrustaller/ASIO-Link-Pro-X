@@ -81,9 +81,11 @@ def shared_settings(daw_pid):
         about(daw,1-lang)
         assert checked(other,25)
         # A local edit must survive an incoming update.
+        assert checked(daw,32) and checked(other,32)
+        click(daw,32)
         click(daw,27)
         click(daw,1)
-        wait_for(lambda:checked(other,27))
+        wait_for(lambda:checked(other,27) and not checked(other,32))
         assert checked(other,25)
         u.PostMessageW(P(u.FindWindowW("AsioLinkProX-"+str(os.getpid()),None)),0x100,115,0)
         restored=wait_for(lambda:dialog(daw_pid))
@@ -94,6 +96,7 @@ def shared_settings(daw_pid):
         assert checked(restored,25) and checked(restored,27)
         saved=(Path.cwd()/"AsioLinkRust"/"Tool.bin").read_bytes()
         assert saved[23]==saved[25]==1
+        assert not checked(restored,32) and saved[24]==2
         assert u.PostMessageW(main,16,0,0)
         assert proc.wait(timeout=5)==0
     finally:

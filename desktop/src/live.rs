@@ -203,7 +203,7 @@ pub struct Live {
     owner: Owner,
     policy: Option<asio_link_host::warm::PolicySession>,
     pub wdm: bool,
-    pub initial_flags: [bool; 11],
+    pub initial_flags: [bool; 12],
     pub activity: Box<Activity>,
     pending: bool,
     pub rejected: bool,
@@ -618,6 +618,7 @@ pub unsafe fn stop(win: HWND) {
     }
     app(|a| {
         a.switching = false;
+        a.sync_tabs();
         a.measure()
     });
     if let Some(msg) = issue {
@@ -929,7 +930,8 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
             app(|a| {
                 a.note.clear();
                 a.failed_stream = None;
-                a.live = Some(live)
+                a.live = Some(live);
+                a.sync_tabs()
             });
             tray::set_running(win, start);
         }

@@ -552,8 +552,9 @@ pub unsafe fn handle(win: HWND, act: Action) {
                 }
             });
             let offline = app(|a| a.live.is_none());
+            let tabs = app(|a| a.prefs.tabs().collect::<Vec<_>>());
             if offline {
-                for (id, label) in [(4, "NETWORK"), (6, "LOOPER"), (8, "NETWORK 2")] {
+                for &(id, label) in &tabs {
                     let action = app(|a| {
                         if a.rack == id {
                             asio_link_host::tr!("открыто", "open")
@@ -591,7 +592,9 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     action(win, Action::Source);
                     Ok(())
                 }
-                Some(i @ 1..=3) if offline => app(|a| a.show_pair([4, 6, 8][i - 1])),
+                Some(i @ 1..=3) if offline && i <= tabs.len() => {
+                    app(|a| a.show_pair(tabs[i - 1].0))
+                }
                 Some(0) => sound_panel(),
                 Some(1) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),
                 Some(2) => clients(win),

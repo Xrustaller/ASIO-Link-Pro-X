@@ -96,19 +96,32 @@ impl Layout {
     pub fn route_menu(self, xy: Pt, a: &App) -> bool {
         a.preview.is_none()
             && !a.routes.is_empty()
-            && inside(xy, (14, self.top(0), self.w - 14, self.top(7)))
+            && inside(xy, (14, self.top(0, a), self.w - 14, self.top(7, a)))
             && self.pin(xy, a).is_none()
             && self.wire(xy, a).is_none()
             && !self.controls(a).iter().any(|c| inside(xy, c.0))
     }
-    fn top(self, i: i32) -> i32 {
-        99 + (self.h - 209) * i / 7
+    fn top(self, i: i32, a: &App) -> i32 {
+        let expanded = a.tab_visible(a.tab());
+        let rows = if expanded { 7 } else { 5 };
+        let bar = if a.prefs.tabs().next().is_some() {
+            40
+        } else {
+            0
+        };
+        let i = i.min(rows);
+        99 + (self.h - 169 - bar) * i / rows
             + 13 * (i32::from(i > 0) + i32::from(i > 4))
-            + 40 * i32::from(i >= 5)
+            + bar * i32::from(i >= 5)
     }
-    fn row(self, g: u32) -> (i32, i32) {
+    fn row(self, g: u32, a: &App) -> (i32, i32) {
         let i = ROWS.iter().position(|&x| x == g).unwrap() as i32;
-        (self.top(i), self.top(i + 1) - 40 * i32::from(i == 4))
+        let strip = i == 4 && a.prefs.tabs().next().is_some();
+        (self.top(i, a), self.top(i + 1, a) - 40 * i32::from(strip))
+    }
+    fn rows(a: &App) -> impl Iterator<Item = u32> {
+        ROWS.into_iter()
+            .take(if a.tab_visible(a.tab()) { 7 } else { 5 })
     }
     fn x(self, i: i32) -> i32 {
         16 + (self.w - 32) * i / 32
@@ -122,7 +135,7 @@ impl Layout {
             _ => a.count(p.0).max(8),
         };
         let x = |k| 16 + (self.w - 32) * k / i32::from(n);
-        let (y, z) = self.row(p.0);
+        let (y, z) = self.row(p.0, a);
         (
             x(i) + 1,
             y + 25,
@@ -142,7 +155,7 @@ impl Layout {
         )
     }
     pub fn pin(self, xy: Pt, a: &App) -> Option<Pin> {
-        for g in ROWS {
+        for g in Layout::rows(a) {
             if a.preview.is_some() && matches!(g, 4 | 5) {
                 continue;
             }
@@ -157,7 +170,7 @@ impl Layout {
     }
     fn shown(self, r: Route, a: &App) -> bool {
         a.flow
-            && !(a.preview.is_some() && matches!(r.group, 4 | 5))
+            && !((a.preview.is_some() || !a.tab_visible(a.tab())) && matches!(r.group, 4 | 5))
             && ends(r).iter().all(|p| p.1 < a.count(p.0))
     }
     pub fn wire(self, xy: Pt, a: &App) -> Option<(Route, Pin)> {
@@ -260,21 +273,14 @@ impl Layout {
                 && matches!(live.activity.daw_progress, Some((1, _)));
             c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), ready));
         }
-        let y = self.row(4).0;
+        let y = self.row(4, a).0;
         let mut counts = [0usize; 3];
         for (id, _) in a.tab_routes() {
             counts[usize::from((id - 4) / 2)] += 1;
         }
-        for (i, (id, label, enabled)) in [
-            (4, "NETWORK", true),
-            (6, "LOOPER", a.prefs.looper),
-            (8, "NETWORK 2", a.prefs.net2),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, (id, label)) in a.prefs.tabs().enumerate() {
             let x = 16 + i as i32 * 156;
-            let n = counts[i];
+            let n = counts[usize::from((id - 4) / 2)];
             c.push((
                 (x, y - 33, x + 150, y - 4),
                 Rack(id),
@@ -283,11 +289,11 @@ impl Layout {
                 } else {
                     format!("{label}   ·   {n}")
                 },
-                !a.switching && a.tab() != id && (a.has_pair(id) || (idle && enabled)),
+                !a.switching && a.tab() != id && (a.has_pair(id) || idle),
             ));
         }
-        for g in 1..=5 {
-            let (y, z) = self.row(g);
+        for g in 1..=if a.tab_visible(a.tab()) { 5 } else { 3 } {
+            let (y, z) = self.row(g, a);
             if matches!(g, 4 | 5) && a.preview.is_some() {
                 continue;
             }
@@ -544,11 +550,6 @@ fn hint(act: Action, a: &App) -> String {
         Rack(id) if !a.has_pair(id) && a.live.is_some() => {
             tr!("Нет в профиле", "Missing from profile")
         }
-        Rack(id)
-            if !a.has_pair(id) && ((id == 6 && !a.prefs.looper) || (id == 8 && !a.prefs.net2)) =>
-        {
-            tr!("Включите в настройках · F4", "Enable in settings · F4")
-        }
         Rack(_) => tr!("Показать пару шин", "Show rack pair"),
         Profiles | Create | Open => tr!(
             "Выбрать профиль, создать или открыть файл",
@@ -714,21 +715,23 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         0,
         true,
     );
-    let split = l.row(4).0;
-    d.rect((10, split - 40, w - 10, split), 0x111c2a, 0x111c2a, 0);
-    d.line((10, split - 40), (w - 10, split - 40), 0x486076);
-    if a.preview.is_some() {
-        d.label(
-            (493, split - 33, w - 26, split - 4),
-            asio_link_host::tr!("Маршруты профиля · просмотр", "Profile routes · read only"),
-            DIM,
-            0,
-            false,
-        );
+    if a.prefs.tabs().next().is_some() {
+        let split = l.row(4, a).0;
+        d.rect((10, split - 40, w - 10, split), 0x111c2a, 0x111c2a, 0);
+        d.line((10, split - 40), (w - 10, split - 40), 0x486076);
+        if a.preview.is_some() {
+            d.label(
+                (493, split - 33, w - 26, split - 4),
+                asio_link_host::tr!("Маршруты профиля · просмотр", "Profile routes · read only"),
+                DIM,
+                0,
+                false,
+            );
+        }
     }
     let mut labels = Vec::new();
-    for g in ROWS {
-        let (y, z) = l.row(g);
+    for g in Layout::rows(a) {
+        let (y, z) = l.row(g, a);
         let c = if matches!(g, 4 | 5) {
             tab_color(a.tab())
         } else {
@@ -856,8 +859,8 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
     }
     let _ = SetBkMode(dc, OPAQUE);
     let _ = SetBkColor(dc, color(0x111923));
-    for g in ROWS {
-        let (y, _) = l.row(g);
+    for g in Layout::rows(a) {
+        let (y, _) = l.row(g, a);
         d.label((29, y, 390, y + 24), name(g, a.tab()), TEXT, 1, false);
     }
     for (area, num, bright, signal, bg, lost) in labels {
@@ -1046,7 +1049,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
         .filter(|_| a.flow)
         .map(|p| {
             a.tab_routes()
-                .filter(|(id, r)| *id != a.tab() && ends(*r)[1] == p)
+                .filter(|(id, r)| a.tab_visible(*id) && *id != a.tab() && ends(*r)[1] == p)
                 .map(|(id, r)| route_text(r, id))
                 .take(4)
                 .collect::<Vec<_>>()
@@ -1099,7 +1102,7 @@ pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
     if a.flow {
         // Keep the bus end of every hidden cable visible, keyed to its tab.
         let mut marks = [[0u8; 64]; 2];
-        for (id, r) in a.tab_routes() {
+        for (id, r) in a.tab_routes().filter(|(id, _)| a.tab_visible(*id)) {
             let [p, q] = ends(r);
             if q.1 >= a.count(q.0) {
                 continue;

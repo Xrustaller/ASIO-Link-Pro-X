@@ -77,6 +77,66 @@ unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(HDC)) {
     let _ = DeleteDC(dc);
     ReleaseDC(Some(win), screen);
 }
+#[test]
+fn rack_visibility() {
+    let mut a = App::new();
+    let layout = Layout { w: 1180, h: 704 };
+    let mut tabs = layout
+        .controls(&a)
+        .into_iter()
+        .filter(|c| matches!(c.1, Action::Rack(_)));
+    assert!(tabs.next().unwrap().1 == Action::Rack(4));
+    assert!(tabs.next().is_none());
+    a.prefs.network = false;
+    a.prefs.looper = true;
+    a.sync_tabs();
+    assert!(!a.has_pair(6));
+    assert!(layout
+        .controls(&a)
+        .iter()
+        .any(|c| c.1 == Action::Rack(6) && c.3));
+    a.show_pair(6).unwrap();
+    a.show_pair(8).unwrap();
+    let bytes = a.encode(false).unwrap();
+    for mask in 0..8 {
+        a.prefs.network = mask & 1 != 0;
+        a.prefs.looper = mask & 2 != 0;
+        a.prefs.net2 = mask & 4 != 0;
+        a.sync_tabs();
+        let controls = layout.controls(&a);
+        let tabs = controls
+            .iter()
+            .filter_map(|c| match c.1 {
+                Action::Rack(id) => Some((id, c.0 .0)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected = [4, 6, 8]
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(tabs.iter().map(|t| t.0).collect::<Vec<_>>(), expected);
+        for (i, (_, x)) in tabs.iter().enumerate() {
+            assert_eq!(*x, 16 + i as i32 * 156);
+        }
+        assert_eq!(a.tab_visible(a.tab()), mask != 0);
+        let bottom = layout.cell(Pin(3, 0), &a).3;
+        assert_eq!(bottom == layout.h - 44 - 32, mask == 0);
+        if mask == 0 {
+            assert!(!controls.iter().any(|c| matches!(
+                c.1,
+                Action::Net(_)
+                    | Action::ResetNetwork
+                    | Action::Master(4 | 5)
+                    | Action::Map(4 | 5, _)
+            )));
+            assert!(layout.pin((24, bottom - 5), &a) == Some(Pin(3, 0)));
+        }
+        assert_eq!(a.encode(false).unwrap(), bytes);
+    }
+}
 unsafe fn channel_indicators(win: HWND) {
     let layout = Layout { w: 1180, h: 704 };
     with_canvas(win, layout, |dc| {
@@ -93,6 +153,7 @@ unsafe fn channel_indicators(win: HWND) {
             assert!(contains(a, Pin(2, a.wdm_width() + 1), 0xff5264));
             assert!(!contains(a, Pin(2, 0), 0xff5264));
             let preview = a.preview;
+            let net2 = std::mem::replace(&mut a.prefs.net2, true);
             for (tab, hot) in [(None, 0), (Some(8), 1)] {
                 a.preview = tab;
                 draw(dc, layout, a);
@@ -100,6 +161,7 @@ unsafe fn channel_indicators(win: HWND) {
                 assert!(!contains(a, Pin(5, 1 - hot), 0xff394d));
             }
             a.preview = preview;
+            a.prefs.net2 = net2;
         })
     });
     if let Some(path) = std::env::var_os("ASIO_INDICATORS") {
@@ -312,6 +374,8 @@ fn desktop_roundtrip() {
             assert!(a.routes.contains(&route));
         });
         let base = app(|a| {
+            a.prefs.looper = true;
+            a.prefs.net2 = true;
             let base = a.encode(false).unwrap();
             a.show_pair(8).unwrap();
             a.network(5, "127.0.0.1:5051", 96000, 32, 0.);
@@ -502,7 +566,21 @@ fn desktop_roundtrip() {
             }
         });
         if let Some(p) = std::env::var_os("ASIO_PREVIEW") {
-            preview(win, p.into())
+            let path = PathBuf::from(p);
+            preview(win, path.clone());
+            let prefs = app(|a| {
+                let prefs = a.prefs.clone();
+                a.prefs.network = false;
+                a.prefs.looper = false;
+                a.prefs.net2 = false;
+                a.sync_tabs();
+                prefs
+            });
+            preview(win, path.with_file_name("no-tabs.bmp"));
+            app(|a| {
+                a.prefs = prefs;
+                a.sync_tabs();
+            });
         }
         app(|a| {
             let file = std::env::temp_dir().join(format!(
