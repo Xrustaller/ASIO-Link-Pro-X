@@ -12,6 +12,7 @@ const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), "    /    Windows 
 const BODY: u16 = 301;
 const PROJECT: u16 = 302;
 const LICENSES: u16 = 303;
+const DONATE: u16 = 304;
 const PANEL: u32 = 0x151d29;
 
 fn credits(driver: &str) -> [(&'static str, &str); 4] {
@@ -36,9 +37,10 @@ fn template(driver: &str) -> Vec<u32> {
     }
     for (id, x, y, width, h, label) in [
         (BODY, 0, 0, 300, 146, body.as_str()),
-        (PROJECT, 12, 154, 70, 19, "GitHub"),
-        (LICENSES, 87, 154, 82, 19, tr!("Лицензии", "Licenses")),
-        (1, 212, 154, 76, 19, tr!("Закрыть", "Close")),
+        (PROJECT, 12, 154, 53, 19, "GitHub"),
+        (LICENSES, 70, 154, 63, 19, tr!("Лицензии", "Licenses")),
+        (DONATE, 138, 154, 79, 19, tr!("Поддержать", "Donate")),
+        (1, 225, 154, 63, 19, tr!("Закрыть", "Close")),
     ] {
         let (class, flags) = if id == BODY {
             (0x82, 0x0d) // SS_OWNERDRAW
@@ -148,6 +150,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                     let _ = EndDialog(w, 1);
                 }
                 PROJECT => updates::open_github(w, ""),
+                DONATE => updates::open_donation(w),
                 LICENSES => updates::open_github(w, "blob/HEAD/THIRD_PARTY.md"),
                 _ => return 0,
             }
@@ -193,7 +196,7 @@ unsafe fn preview() {
         LPARAM(version as isize),
     )
     .unwrap();
-    for id in [BODY, PROJECT, LICENSES, 1] {
+    for id in [BODY, PROJECT, LICENSES, DONATE, 1] {
         assert!(GetDlgItem(Some(win), id as i32).is_ok());
     }
     assert_eq!(SendMessageW(win, DM_GETDEFID, None, None).0 & 65535, 1);

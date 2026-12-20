@@ -37,7 +37,10 @@ def shared_settings(daw_pid):
         assert u.PostMessageW(P(u.GetDlgItem(settings,56)),0xf5,0,0)
         title=('О программе','About')[language]
         win=P(wait_for(lambda:u.FindWindowW("#32770",title)))
-        assert all(u.GetDlgItem(win,item) for item in (301,302,303,1))
+        assert all(u.GetDlgItem(win,item) for item in (301,302,303,304,1))
+        label=c.create_unicode_buffer(32)
+        u.GetDlgItemTextW(win,304,label,len(label))
+        assert label.value==('Поддержать','Donate')[language]
         click(win,1)
         wait_for(lambda:not u.IsWindow(win) and u.IsWindowEnabled(settings))
     daw=wait_for(lambda:dialog(daw_pid))

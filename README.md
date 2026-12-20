@@ -3,7 +3,7 @@
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Русский](README.ru.md) · [Releases](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues)
+[Русский](README.ru.md) · [Releases](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
 
 **ASIO Link Pro X** is an independent Rust port of ASIO Link Pro for Windows 10 and 11 x64. Route audio between your ASIO interface, Windows applications and a DAW using a native Win32 patchbay.
 
@@ -12,15 +12,15 @@
 
 **Xrustaller** developed the Rust port with assistance from **GPT-6.3 Astra**. The original ASIO Link Pro was developed by John Shield / O Deus Audio.
 
-![ASIO Link Pro X routing matrix](docs/routing.png)
-*Example routing with LOOPER enabled. A new profile starts with no connections.*
+![ASIO Link Pro X with 32 channels and the NETWORK tab open](docs/routing.png)
+*Example routes in v0.3.0. New profiles start with no connections.*
 
 ## Features
 
 - Up to 64 ASIO inputs and 64 outputs, with independent channel counts.
 - ASIOVADPRO virtual devices in 16 × 2 and 4 × 8 layouts. Hover over a channel to see its Windows device name.
-- OAS profiles, automatic restoration of the last selected profile and separate settings for each DAW.
-- Level meters, FLAC recording, multiple clients, LOOPER and two pairs of network racks.
+- OAS routing profiles and ALP sessions. The app remembers the last profile and restores DAW settings for the selected driver.
+- Fixed-scale level meters, FLAC recording, multiple ASIO clients, LOOPER and two independent network connections.
 - Native Win32 interface in English and Russian.
 
 ## Getting started
@@ -29,7 +29,33 @@
 2. Open Settings (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **ASIO + ASIOVADPRO**.
 3. Choose the input and output channel counts and select **Apply**.
 4. For standalone use, select **Start**. To use a DAW, select **ASIO Link Pro X** in its audio settings. The DAW then controls when ASIO starts and stops.
-5. Open an OAS profile or drag between channels to create routes. Double-click a cable to remove it. Drag a knob vertically to adjust latency.
+5. Use the profile menu to create or open a profile. Drag between channels to connect them. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
+
+## ASIOVADPRO and upgrades
+
+If the installer includes both driver versions, **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.
+
+**Reset ASIO Link Pro X settings** is optional. It backs up preferences under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and resets startup settings and DAW selections. Profile files and recordings are kept.
+
+## Mixer and monitoring
+
+- A red border marks a peak above 0 dBFS. A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Devices → WDM diagnostics**.
+- In **Settings → Monitoring**, check processing times, period overruns and missed client blocks. If you hear crackling with a small buffer, try a larger buffer in the ASIO control panel.
+- Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately in Settings. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
+
+<details>
+<summary>LOOPER routing example</summary>
+
+![LOOPER connections and all three tabs](docs/looper.png)
+
+</details>
+
+<details>
+<summary>Mixer with all three tabs disabled</summary>
+
+![Expanded mixer without the lower panel](docs/mixer.png)
+
+</details>
 
 ## Settings and updates
 
@@ -56,8 +82,6 @@ By default, the app checks GitHub for updates at startup. In Settings, you can c
 | Settings and language | F4 |
 | New / open profile | Ctrl+N / Ctrl+O |
 | Save / save as | Ctrl+S / Ctrl+Shift+S |
-| Undo | Ctrl+Z |
-
-Compatibility with your audio interface and DAW depends on the driver. While ASIO is running, the LOOPER and NETWORK 2 tabs show profile routes in read-only mode. Stop ASIO to edit them.
+| Undo (up to 20 changes) | Ctrl+Z |
 
 [Build and release guide](BUILD.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)

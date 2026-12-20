@@ -207,9 +207,18 @@ pub unsafe fn open(w: HWND) {
     open_github(w, &format!("releases/tag/{tag}"));
 }
 pub(crate) unsafe fn open_github(w: HWND, path: &str) {
-    let url = HSTRING::from(format!(
-        "https://github.com/Xrustaller/ASIO-Link-Pro-X/{path}"
-    ));
+    open_link(
+        w,
+        &format!("https://github.com/Xrustaller/ASIO-Link-Pro-X/{path}"),
+    );
+}
+
+pub(crate) unsafe fn open_donation(w: HWND) {
+    open_link(w, "https://dalink.to/xrustaller");
+}
+
+unsafe fn open_link(w: HWND, url: &str) {
+    let url = HSTRING::from(url);
     if ShellExecuteW(
         Some(w),
         w!("open"),
@@ -223,7 +232,7 @@ pub(crate) unsafe fn open_github(w: HWND, path: &str) {
     {
         alert(
             w,
-            asio_link_host::tr!("Не удалось открыть GitHub.", "Could not open GitHub."),
+            asio_link_host::tr!("Не удалось открыть ссылку.", "Could not open the link."),
         );
     }
 }
