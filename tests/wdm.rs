@@ -129,6 +129,158 @@ fn empty_profile() -> asio_link_core::oas::Profile {
     }
     asio_link_core::oas::Profile::parse(raw).unwrap()
 }
+
+// Synthetic driver reply. Every active endpoint exposes interleaved PCM16.
+fn pcm_reply(packet: &mut [u8], devices: usize, active: usize) -> Option<usize> {
+    let channels = 32 / devices;
+    for i in 0..devices {
+        let running = u8::from(i < active);
+        packet[0x188 + 4 * i] = running;
+        for (base, flags) in [(0x24c, 0x48c), (0x36c, 0x4cc)] {
+            packet[flags + 4 * i] = running;
+            let pos = base + 18 * i;
+            let fmt = &mut packet[pos..pos + 18];
+            fmt[0] = 1;
+            fmt[2] = channels as u8;
+            fmt[4..8].copy_from_slice(&48000u32.to_le_bytes());
+            fmt[8..12].copy_from_slice(&(96000 * channels as u32).to_le_bytes());
+            fmt[12] = (2 * channels) as u8;
+            fmt[14] = 16;
+        }
+    }
+    Some(RESPONSE)
+}
+
+#[test]
+fn inactive_endpoints_resume_on_the_first_negotiated_block() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let mut bus = mic_bus_for(true, layout);
+        bus.shared_speakers(true);
+        let mut shared = [0.; 128];
+        shared[0] = -1.5;
+        shared[124] = 0.75;
+        for (block, active) in [devices, 1, 0, 0, 1, devices].into_iter().enumerate() {
+            let mut host = [0.; 128];
+            let mut driver = [0.; 128];
+            driver[16] = 0.5;
+            let result = bus
+                .read(&mut host, &mut driver, block as u64, |b| {
+                    b[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
+                    pcm_reply(b, devices, active)
+                })
+                .unwrap();
+            assert_eq!(result, Outcome::Complete);
+            assert_eq!(host[0], if active == 0 { 0. } else { 1. });
+            assert_eq!(bus.speaker_samples()[0], host[0]);
+            let result = bus
+                .write_shared(&host, &driver, Some(&shared), block as u64, |b| {
+                    let end = HEADER + active * (32 / devices) * 4 * 4;
+                    assert!(b[end..].iter().all(|&x| x == 0));
+                    if active > 0 {
+                        assert_eq!(&b[HEADER..HEADER + 2], &(-32767i16).to_le_bytes());
+                    }
+                    pcm_reply(b, devices, active)
+                })
+                .unwrap();
+            assert_eq!(result, Outcome::Complete);
+            assert_eq!(bus.capture_peaks()[0], if active > 0 { 1.5 } else { 0. });
+            assert_eq!(bus.capture_samples()[0], if active > 0 { -1. } else { 0. });
+            assert_eq!(
+                bus.capture_samples()[8],
+                if active * (32 / devices) > 2 { 0.5 } else { 0. }
+            );
+            assert_eq!(
+                bus.capture_samples()[124],
+                if active == devices { 0.75 } else { 0. }
+            );
+            assert_eq!(
+                bus.capture_peaks()[31],
+                if active == devices { 0.75 } else { 0. }
+            );
+        }
+        assert_eq!(bus.monitor().runs[0].starts, 2);
+        assert_eq!(bus.monitor().runs[0].first, Some(0));
+    }
+}
+
+#[test]
+fn failed_partial_mix_preserves_samples_and_resumes_without_stale_audio() {
+    let mut bus = mic_bus(true);
+    let mut host = [0.; 128];
+    let mut driver = [0.; 128];
+    let mut shared = [0.; 128];
+    shared[0] = 0.125;
+    shared[8] = 0.25;
+    shared[124] = -1.5;
+    driver[16] = 0.5;
+    bus.read(&mut host, &mut driver, 0, |b| pcm_reply(b, 16, 1))
+        .unwrap();
+    assert_eq!(
+        bus.write_shared(&host, &driver, Some(&shared), 0, |_| None)
+            .unwrap(),
+        Outcome::Failed
+    );
+    assert_eq!(bus.capture_samples()[0], 0.125);
+    assert_eq!(bus.capture_samples()[8], 0.75);
+    assert_eq!(bus.capture_samples()[124], -1.);
+    assert_eq!(bus.capture_peaks(), &[0.; 32]);
+    bus.read(&mut host, &mut driver, 1, |b| pcm_reply(b, 16, 16))
+        .unwrap();
+    driver[16] = -0.5;
+    bus.write(&host, &driver, 1, |b| {
+        assert_eq!(&b[HEADER + 32..HEADER + 34], &(-16383i16).to_le_bytes());
+        assert!(b[HEADER + 34..].iter().all(|&x| x == 0));
+        pcm_reply(b, 16, 16)
+    })
+    .unwrap();
+    assert_eq!(bus.capture_samples()[8], -0.5);
+    assert_eq!(bus.capture_samples()[124], 0.);
+    assert_eq!(bus.capture_peaks()[2], 0.5);
+}
+
+#[test]
+#[ignore = "local WDM timing with synthetic packets"]
+fn measure_wdm_activity() {
+    use std::{hint::black_box, time::Instant};
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        for frames in [64, 256] {
+            let mut bus = Bus::new(layout, &empty_profile(), frames, 48000, 32).unwrap();
+            bus.use_native_packets();
+            bus.shared_speakers(true);
+            let mut host = vec![0.; 32 * frames];
+            let mut driver = host.clone();
+            let shared = vec![0.25; 32 * frames];
+            for active in [0, 1, devices] {
+                let mut times = [0; 9];
+                for t in &mut times {
+                    let start = Instant::now();
+                    for block in 0..128 {
+                        bus.read(&mut host, &mut driver, block, |b| {
+                            pcm_reply(b, devices, active)
+                        })
+                        .unwrap();
+                        bus.write_shared(&host, &driver, Some(&shared), block, |b| {
+                            pcm_reply(black_box(b), devices, active)
+                        })
+                        .unwrap();
+                        black_box(&bus);
+                    }
+                    *t = start.elapsed().as_nanos() / 128;
+                }
+                times.sort_unstable();
+                println!("WDM {devices} {frames} {active} {}", times[4]);
+            }
+        }
+    }
+}
 #[test]
 fn delay_update_requires_unchanged_routes_and_record_order() {
     use asio_link_core::oas::Profile;

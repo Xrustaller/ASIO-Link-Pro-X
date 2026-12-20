@@ -324,6 +324,13 @@ impl Bus {
                 .scratch
                 .get_mut(..dst.len())
                 .ok_or("Invalid channel count")?;
+            if plan.is_empty() && dst.len().is_multiple_of(f) {
+                // Preserve the addition of positive zero, including for -0.0.
+                for x in dst {
+                    *x += 0.;
+                }
+                continue;
+            }
             plan.render(f, &self.speakers, tmp)?;
             for (x, y) in dst.iter_mut().zip(tmp) {
                 *x += *y;
@@ -392,28 +399,28 @@ impl Bus {
         self.routing
             .from_driver
             .render(f, driver, &mut self.scratch[..32 * f])?;
-        for (ch, lane) in self.capture.chunks_exact_mut(f).enumerate() {
-            let start = ch * f;
-            let mut peak = 0.0_f64;
-            for (i, (x, y)) in lane.iter_mut().zip(&self.scratch[start..]).enumerate() {
-                let mixed = *x + *y;
-                let sample = shared.map_or(mixed, |s| mixed + s[start + i]);
-                peak = peak.max(sample.abs());
-                *x = sample.clamp(-1., 1.);
-            }
-            self.capture_peaks[ch] = peak as f32;
-        }
+        // The native driver can only consume channels with a negotiated format.
+        // Keep sending packets even when every endpoint is idle.
+        let mut prepared = [0; 16];
         self.packet.audio().fill(0);
-        for i in 0..count {
-            let format = &self.mix_formats[i];
-            let Some(d) = DeviceFormat::parse(format, self.rate, count) else {
+        for (i, channels) in prepared[..count].iter_mut().enumerate() {
+            let format = self.mix_formats[i];
+            let device = DeviceFormat::parse(&format, self.rate, count);
+            *channels = if self.native {
+                device.as_ref().map_or(0, |d| d.channels)
+            } else {
+                per
+            };
+            let first = i * per;
+            self.mix_capture(first..first + *channels, shared);
+            let Some(d) = device else {
                 self.packet.set_mix_format(i, &[0; FORMAT_BYTES]);
-                if DeviceFormat::rate(format) != 0 {
+                if DeviceFormat::rate(&format) != 0 {
                     self.monitor.invalid_formats += 1;
                 }
                 continue;
             };
-            self.packet.set_mix_format(i, format);
+            self.packet.set_mix_format(i, &format);
             for c in 0..d.channels {
                 let src = (i * per + c) * f;
                 let start = i * per * f * 4 + c * d.codec.format.width();
@@ -427,18 +434,41 @@ impl Bus {
         }
         let outcome = self.request(true, timestamp, send)?;
         if outcome != Outcome::Complete {
+            // On errors the API still exposes this block's full mix, with no peaks.
+            for (i, &channels) in prepared[..count].iter().enumerate() {
+                self.mix_capture(i * per + channels..(i + 1) * per, shared);
+            }
             self.capture_peaks.fill(0.);
             self.monitor.failed_writes += 1;
         } else if self.native {
-            for i in 0..count {
+            for (i, &channels) in prepared[..count].iter().enumerate() {
                 let delivered = self
                     .packet
                     .delivered_channels(i, &self.mix_formats[i], self.rate);
+                if delivered > channels {
+                    self.mix_capture(i * per + channels..i * per + delivered, shared);
+                }
                 self.capture_peaks[i * per + delivered..(i + 1) * per].fill(0.);
                 self.capture[(i * per + delivered) * f..(i + 1) * per * f].fill(0.);
             }
         }
         Ok(outcome)
+    }
+
+    fn mix_capture(&mut self, channels: std::ops::Range<usize>, shared: Option<&[f64]>) {
+        let f = self.frames;
+        for ch in channels {
+            let start = ch * f;
+            let lane = &mut self.capture[start..start + f];
+            let mut peak = 0.0_f64;
+            for (i, (x, y)) in lane.iter_mut().zip(&self.scratch[start..]).enumerate() {
+                let mixed = *x + *y;
+                let sample = shared.map_or(mixed, |s| mixed + s[start + i]);
+                peak = peak.max(sample.abs());
+                *x = sample.clamp(-1., 1.);
+            }
+            self.capture_peaks[ch] = peak as f32;
+        }
     }
 }
 
