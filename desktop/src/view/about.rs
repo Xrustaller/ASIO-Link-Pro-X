@@ -27,28 +27,8 @@ fn credits(driver: &str) -> [(&'static str, &str); 4] {
 }
 
 fn template(driver: &str) -> Vec<u32> {
-    fn text(dst: &mut Vec<u16>, s: &str) {
-        dst.extend(s.encode_utf16());
-        dst.push(0);
-    }
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
-    let mut b = vec![
-        style as u16,
-        (style >> 16) as u16,
-        0,
-        0,
-        4,
-        0,
-        0,
-        300,
-        184,
-        0,
-        0,
-    ];
-    text(&mut b, tr!("О программе", "About"));
-    b.push(9);
-    text(&mut b, "Segoe UI");
+    let mut b =
+        crate::dialog_template::DialogTemplate::modal(tr!("О программе", "About"), 300, 184, 9);
     // Give the static control a textual equivalent for accessibility tools.
     let mut body = format!("ASIO Link Pro X  {VERSION}");
     for (name, value) in credits(driver) {
@@ -60,37 +40,14 @@ fn template(driver: &str) -> Vec<u32> {
         (LICENSES, 87, 154, 82, 19, tr!("Лицензии", "Licenses")),
         (1, 212, 154, 76, 19, tr!("Закрыть", "Close")),
     ] {
-        if b.len() % 2 == 1 {
-            b.push(0);
-        }
         let (class, flags) = if id == BODY {
             (0x82, 0x0d) // SS_OWNERDRAW
         } else {
             (0x80, WS_TABSTOP.0 | BS_OWNERDRAW as u32)
         };
-        let style = (WS_CHILD | WS_VISIBLE).0 | flags;
-        b.extend([
-            style as u16,
-            (style >> 16) as u16,
-            0,
-            0,
-            x,
-            y,
-            width,
-            h,
-            id,
-            65535,
-            class,
-        ]);
-        text(&mut b, label);
-        b.push(0);
+        b.control(class, id, [x, y, width, h], flags, label);
     }
-    b.push(0);
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
-        .collect()
+    b.finish()
 }
 
 unsafe fn paint(item: &DRAWITEMSTRUCT, driver: &str) {

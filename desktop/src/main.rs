@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod daw;
 mod devices;
+mod dialog_template;
 mod endpoint_names;
 mod live;
 mod model;

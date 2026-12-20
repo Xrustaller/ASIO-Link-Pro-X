@@ -68,63 +68,25 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
     1
 }
-fn string(b: &mut Vec<u16>, s: &str) {
-    b.extend(s.encode_utf16());
-    b.push(0)
-}
-// Standard DLGTEMPLATE, followed by DWORD-aligned DLGITEMTEMPLATE controls.
 fn template(timing: bool, initial: f64) -> Vec<u32> {
     layout_template(timing, &initial.to_string(), None)
 }
 fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) -> Vec<u32> {
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
-    let mut b = vec![
-        style as u16,
-        (style >> 16) as u16,
-        0,
-        0,
-        if timing { 5 } else { 4 },
-        0,
-        0,
+    let title = if let Some((title, _)) = custom {
+        title
+    } else if timing {
+        asio_link_host::tr!("Задержка WDM", "WDM latency")
+    } else {
+        asio_link_host::tr!("Уровень сигнала", "Signal level")
+    };
+    let mut b = crate::dialog_template::DialogTemplate::modal(
+        title,
         215,
         if timing { 100 } else { 81 },
-        0,
-        0,
-    ];
-    string(
-        &mut b,
-        if let Some((title, _)) = custom {
-            title
-        } else if timing {
-            asio_link_host::tr!("Задержка WDM", "WDM latency")
-        } else {
-            asio_link_host::tr!("Уровень сигнала", "Signal level")
-        },
+        10,
     );
-    b.push(10);
-    string(&mut b, "Segoe UI");
-    let mut item = |kind: u16, id: u16, x: u16, y: u16, w: u16, h: u16, flags: u32, label: &str| {
-        if b.len() % 2 == 1 {
-            b.push(0)
-        }
-        let s = flags | (WS_CHILD | WS_VISIBLE).0;
-        b.extend([
-            s as u16,
-            (s >> 16) as u16,
-            0,
-            0,
-            x,
-            y,
-            w,
-            h,
-            id,
-            65535,
-            kind,
-        ]);
-        string(&mut b, label);
-        b.push(0);
-    };
+    let mut item =
+        |kind, id, x, y, w, h, flags, label: &str| b.control(kind, id, [x, y, w, h], flags, label);
     item(
         0x82,
         100,
@@ -184,12 +146,7 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         WS_TABSTOP.0 | BS_OWNERDRAW as u32,
         asio_link_host::tr!("Отмена", "Cancel"),
     );
-    b.push(0);
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
-        .collect()
+    b.finish()
 }
 pub unsafe fn ask(win: HWND, act: Action) {
     let initial = app(|a| match act {
@@ -337,46 +294,9 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
         .map(|s| s.chars().count() / 39 + 1)
         .sum::<usize>();
     let height = lines.clamp(2, 15) as u16 * 13 + 8;
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
-    let mut b = vec![
-        style as u16,
-        (style >> 16) as u16,
-        0,
-        0,
-        if question { 3 } else { 2 },
-        0,
-        0,
-        276,
-        height + 50,
-        0,
-        0,
-    ];
-    string(&mut b, title);
-    b.push(10);
-    string(&mut b, "Segoe UI");
+    let mut b = crate::dialog_template::DialogTemplate::modal(title, 276, height + 50, 10);
     let mut add =
-        |kind: u16, id: u16, x: u16, y: u16, width: u16, h: u16, flags: u32, text: &str| {
-            if b.len() % 2 == 1 {
-                b.push(0)
-            }
-            let style = (WS_CHILD | WS_VISIBLE).0 | flags;
-            b.extend([
-                style as u16,
-                (style >> 16) as u16,
-                0,
-                0,
-                x,
-                y,
-                width,
-                h,
-                id,
-                65535,
-                kind,
-            ]);
-            string(&mut b, text);
-            b.push(0);
-        };
+        |kind, id, x, y, w, h, flags, label: &str| b.control(kind, id, [x, y, w, h], flags, label);
     add(
         0x81,
         100,
@@ -414,12 +334,7 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
             asio_link_host::tr!("ОК", "OK")
         },
     );
-    b.push(0);
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
-        .collect()
+    b.finish()
 }
 pub unsafe fn notice(w: HWND, title: &str, msg: &str, question: bool) -> bool {
     let b = notice_template(title, msg, question);

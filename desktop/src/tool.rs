@@ -334,10 +334,6 @@ pub unsafe fn close() {
         let _ = DestroyWindow(w);
     }
 }
-fn text(v: &mut Vec<u16>, s: &str) {
-    v.extend(s.encode_utf16());
-    v.push(0)
-}
 pub unsafe fn load_language() {
     // Per-user override takes precedence over the installer's machine default.
     let saved = file()
@@ -411,25 +407,13 @@ unsafe fn change_language(w: HWND, main: HWND, en: bool) -> io::Result<()> {
     Ok(())
 }
 fn layout(update: Option<HWND>) -> Vec<u32> {
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX).0 | (DS_CENTER | DS_SETFONT) as u32;
-    let mut b = vec![
-        style as u16,
-        (style >> 16) as u16,
-        // Present the dialog and its children together, including live statistics.
-        WS_EX_COMPOSITED.0 as u16,
-        (WS_EX_COMPOSITED.0 >> 16) as u16,
-        0,
-        0,
-        0,
-        354,
-        419,
-        0,
-        0,
-    ];
-    text(&mut b, "ASIO Link Pro X");
-    b.push(9);
-    text(&mut b, "Segoe UI");
+    let mut b = crate::dialog_template::DialogTemplate::new(
+        "ASIO Link Pro X",
+        [354, 419],
+        9,
+        WS_MINIMIZEBOX.0,
+        WS_EX_COMPOSITED.0,
+    );
     let mut item = |cls: u16, id: u16, x: u16, y: u16, w: u16, h: u16, style: u32, s: &str| {
         if let Some(win) = update {
             if !s.is_empty() && id != 92 {
@@ -444,19 +428,12 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
         } else {
             (cls, h, style)
         };
-        b[4] += 1;
-        if b.len() % 2 == 1 {
-            b.push(0)
-        }
         let style = if cls == 0x80 && matches!(id, 1 | 2 | 50..=57) {
             WS_TABSTOP.0 | BS_OWNERDRAW as u32
         } else {
             style
         };
-        let f = (WS_CHILD | WS_VISIBLE).0 | style;
-        b.extend([f as u16, (f >> 16) as u16, 0, 0, x, y, w, h, id, 65535, cls]);
-        text(&mut b, s);
-        b.push(0)
+        b.control(cls, id, [x, y, w, h], style, s)
     };
     let tab = WS_TABSTOP.0;
     let cb = tab | BS_AUTOCHECKBOX as u32;
@@ -681,12 +658,7 @@ fn layout(update: Option<HWND>) -> Vec<u32> {
     ] {
         item(0x80, id, x, 392, w, 19, tab | u32::from(id == 1), label)
     }
-    b.push(0);
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
-        .collect()
+    b.finish()
 }
 unsafe fn send(w: HWND, id: i32, msg: u32, x: usize, y: isize) -> isize {
     SendDlgItemMessageW(w, id, msg, WPARAM(x), LPARAM(y)).0
