@@ -30,20 +30,39 @@ unsafe fn companion() -> Option<PathBuf> {
         PathBuf::from(OsString::from_wide(&buf[..len])).with_file_name("ASIO Link Pro X.exe");
     path.is_file().then_some(path)
 }
+unsafe fn restore(win: windows::Win32::Foundation::HWND) {
+    let _ = ShowWindowAsync(win, SW_RESTORE);
+    let _ = SetForegroundWindow(win);
+}
 pub(super) unsafe fn show() -> bool {
     let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
     let Ok(w) = FindWindowW(&class, PCWSTR::null()) else {
         return false;
     };
-    let _ = ShowWindowAsync(w, SW_RESTORE);
-    let _ = SetForegroundWindow(w);
+    restore(w);
     true
 }
 unsafe fn wait_for_host() -> Option<Invite> {
     if let Ok(inv) = Invite::daw() {
         return Some(inv);
     }
-    let mut child = if show() {
+    let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
+    let mut child = if let Ok(win) = FindWindowW(&class, PCWSTR::null()) {
+        restore(win);
+        if !GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup"))
+            .0
+            .is_null()
+        {
+            return Invite::daw().ok();
+        }
+        // Keep the control panel side-effect free. Only IASIO::init asks
+        // a retained window to publish another primary invitation.
+        let _ = PostMessageW(
+            Some(win),
+            asio_link_host::invite::RESUME_DAW,
+            windows::Win32::Foundation::WPARAM(std::process::id() as usize),
+            windows::Win32::Foundation::LPARAM(0),
+        );
         None
     } else {
         let exe = companion()?;
@@ -58,7 +77,6 @@ unsafe fn wait_for_host() -> Option<Invite> {
     };
     // init often runs on the DAW's UI thread. Only wait for automatic
     // startup, without pumping the host's messages or re-entering its ASIO calls.
-    let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
         if let Ok(inv) = Invite::daw() {

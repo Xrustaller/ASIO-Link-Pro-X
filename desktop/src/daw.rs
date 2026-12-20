@@ -15,6 +15,7 @@ pub struct Session {
     exe: PathBuf,
     dir: PathBuf,
     released: Option<Instant>,
+    resume: bool,
 }
 impl Session {
     fn path(&self, id: GUID) -> PathBuf {
@@ -51,6 +52,7 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         exe,
         dir,
         released: None,
+        resume: false,
     });
     tool::load(a, false);
     profiles::startup(a, None, false);
@@ -239,11 +241,35 @@ pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     }
     Ok(())
 }
+pub unsafe fn resume(win: HWND, pid: usize) {
+    let restart = app(|a| {
+        let Some(d) = a.daw.as_mut() else {
+            return false;
+        };
+        if !d.resume
+            || d.pid as usize != pid
+            || a.switching
+            || a.live.is_some()
+            || WaitForSingleObject(HANDLE(d.owner.as_raw_handle()), 0) != WAIT_TIMEOUT
+        {
+            return false;
+        }
+        d.resume = false;
+        true
+    });
+    if restart {
+        live::launch(win, app(|a| a.prefs.wdm), true, true);
+        if app(|a| a.live.is_none()) {
+            needs_setup(win);
+        }
+    }
+}
+
 pub unsafe fn tick(win: HWND) {
     let end = app(|a| {
-        let Some(d) = &mut a.daw else { return false };
+        let d = a.daw.as_mut()?;
         if WaitForSingleObject(HANDLE(d.owner.as_raw_handle()), 0) == WAIT_OBJECT_0 {
-            return true;
+            return Some(true);
         }
         let state = a.live.as_ref().and_then(|l| {
             l.primary
@@ -251,21 +277,36 @@ pub unsafe fn tick(win: HWND) {
                 .and_then(|t| l.stream().peer_status(t.key))
         });
         if state == Some(2) {
-            return d.released.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2);
+            return (d.released.get_or_insert_with(Instant::now).elapsed()
+                >= Duration::from_secs(2))
+            .then_some(false);
         }
         d.released = None;
-        false
+        None
     });
-    if end {
-        let _ = KillTimer(Some(win), TIMER);
-        if app(|a| a.live.is_some()) {
-            live::stop(win)
-        }
+    let Some(exited) = end else { return };
+    let _ = KillTimer(Some(win), TIMER);
+    // Let init return promptly even while a modal confirmation is open.
+    needs_setup(win);
+    if app(|a| a.live.is_some()) {
+        live::stop(win)
+    }
+    if exited {
         app(|a| a.daw = None);
-        if app(|a| a.dirty()) {
-            let _ = ShowWindow(win, SW_RESTORE);
-        }
-        let _ = PostMessageW(Some(win), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    if app(|a| a.dirty()) {
+        let _ = ShowWindow(win, SW_RESTORE);
+    }
+    if !close_window(win) && !exited {
+        // Keep the unsaved document and process handle, not the hardware.
+        app(|a| {
+            if let Some(d) = a.daw.as_mut() {
+                d.released = None;
+                d.resume = true;
+            }
+        });
+        let _ = RemovePropW(win, w!("AsioLinkProX.NeedsSetup"));
+        let _ = SetTimer(Some(win), TIMER, 250, None);
     }
 }
 
@@ -285,6 +326,7 @@ fn restores_profile_by_driver() {
         exe: std::env::current_exe().unwrap(),
         dir: dir.clone(),
         released: None,
+        resume: false,
     });
     let ids = [GUID::new().unwrap(), GUID::new().unwrap()];
     for (i, id) in ids.into_iter().enumerate() {

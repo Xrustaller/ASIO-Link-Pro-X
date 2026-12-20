@@ -277,6 +277,22 @@ unsafe fn action(win: HWND, act: Action) {
     }
     let _ = InvalidateRect(Some(win), None, false);
 }
+unsafe fn close_window(win: HWND) -> bool {
+    if app(|a| a.dirty())
+        && !confirm(
+            win,
+            asio_link_host::tr!("Выйти без сохранения?", "Exit without saving?"),
+        )
+    {
+        return false;
+    }
+    if app(|a| a.live.is_some()) {
+        live::stop(win)
+    }
+    tool::close();
+    let _ = DestroyWindow(win);
+    true
+}
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if tool::sync(win, msg, wp) || tray::handle(win, msg, wp, lp) {
         return LRESULT(0);
@@ -559,19 +575,9 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             let _ = ShowWindow(win, SW_HIDE);
         }
         WM_CLOSE => {
-            if !app(|a| a.dirty())
-                || confirm(
-                    win,
-                    asio_link_host::tr!("Выйти без сохранения?", "Exit without saving?"),
-                )
-            {
-                if app(|a| a.live.is_some()) {
-                    live::stop(win)
-                }
-                tool::close();
-                let _ = DestroyWindow(win);
-            }
+            close_window(win);
         }
+        asio_link_host::invite::RESUME_DAW => daw::resume(win, wp.0),
         WM_DESTROY => {
             tray::remove(win);
             PostQuitMessage(0)

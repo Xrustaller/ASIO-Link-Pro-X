@@ -1047,8 +1047,8 @@ fn desktop_roundtrip() {
         first_block_timeout(win);
         unstable_restarts(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
-            hardware_reset(win, std::path::Path::new(&exe), false);
-            hardware_reset(win, std::path::Path::new(&exe), true);
+            hardware_reset(win, std::path::Path::new(&exe), "hardware");
+            hardware_reset(win, std::path::Path::new(&exe), "switch");
             recovery_edges(win);
         }
         DestroyWindow(win).unwrap();
@@ -1377,17 +1377,39 @@ unsafe fn unstable_restarts(win: HWND) {
     });
 }
 
+#[test]
+fn resume_after_cancel() {
+    let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") else {
+        return;
+    };
+    if std::env::var_os("ASIO_TEST_RESUME_EXE").is_none() {
+        // Run both the mock DAW and the modal desktop UI on a private desktop.
+        let status = std::process::Command::new(exe)
+            .current_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap(),
+            )
+            .args(["-B", "tests/daw_window.py"])
+            .env("ASIO_TEST_RESUME_EXE", std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    STATE.with(|s| *s.borrow_mut() = Some(App::new()));
+    unsafe {
+        hardware_reset(HWND::default(), std::path::Path::new(&exe), "resume");
+    }
+}
+
 #[inline(never)]
-unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, switch: bool) {
+unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str) {
     use std::time::{Duration, Instant};
     let marker =
         std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
     let mut child = std::process::Command::new(exe)
-        .args([
-            "-B",
-            "tests/client_com.py",
-            if switch { "switch" } else { "hardware" },
-        ])
+        .args(["-B", "tests/client_com.py", mode])
         .arg(&marker)
         .current_dir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1430,8 +1452,63 @@ unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, switch: bool) {
         daw::publish(a, &mut l, false).unwrap();
         a.live = Some(l);
     });
+    if mode == "resume" {
+        let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("resume.oas");
+        let (original, expected) = app(|a| {
+            a.drivers = vec![asio_link_host::catalog::Entry {
+                id: a.driver.unwrap(),
+                name: "ASIO resume probe".into(),
+            }];
+            a.save_copy(&path).unwrap();
+            let original = a.encode(false).unwrap();
+            a.selected = a
+                .profile
+                .routes()
+                .find(|r| r.group == 3 && r.bank == 1 && r.row == 2 && r.column == 7);
+            a.edit(128);
+            assert!(a.dirty());
+            (original, a.encode(false).unwrap())
+        });
+        let win = create_window().unwrap();
+        assert_ne!(SetTimer(Some(win), daw::TIMER, 250, None), 0);
+        std::fs::remove_file(marker).unwrap();
+        let mut keys = Vec::new();
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                assert_ne!(msg.message, WM_QUIT);
+                DispatchMessageW(&msg);
+            }
+            app(|a| {
+                let Some(l) = a.live.as_mut() else { return };
+                let key = l.primary.as_ref().unwrap().key;
+                if l.stream().peer_status(key) == Some(1) && !keys.contains(&key) {
+                    let result = l.pulse(2);
+                    assert_eq!(result[32 + 7], 0.5);
+                    assert!((result[64 + 2] - 0.25).abs() < 0.0001);
+                    keys.push(key);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(keys.len(), 2);
+        app(|a| {
+            assert_eq!(a.encode(false).unwrap(), expected);
+            assert!(a.dirty() && !a.undo.is_empty());
+            assert_eq!(a.daw.as_ref().unwrap().pid, child.id());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            a.undo();
+            assert_eq!(a.encode(false).unwrap(), original);
+            assert!(!a.dirty());
+            a.live = None;
+        });
+        DestroyWindow(win).unwrap();
+        return;
+    }
     std::fs::remove_file(marker).unwrap();
-    if switch {
+    if mode == "switch" {
         check_driver_switch(win, &mut child, deadline);
         return;
     }

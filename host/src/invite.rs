@@ -1,6 +1,8 @@
 //! Per-application session ticket. Windows deletes it on last close.
 //! No application is launched, and no existing profile is modified.
 use crate::multi::Key;
+/// WM_APP + 1. Only a previously released primary can re-open its own window.
+pub const RESUME_DAW: u32 = 0x8001;
 use asio_link_core::oas::Document;
 use std::{
     fs::{File, OpenOptions},

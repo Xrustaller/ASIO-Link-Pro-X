@@ -18,7 +18,7 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate','hardware','switch'):
+if sys.argv[1] in ('daw','negotiate','hardware','switch','resume'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
@@ -58,6 +58,42 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch'):
             return int(value==512)  # Reject 128 to exercise the reset fallback.
         return 1
     callbacks=(P*4)(c.cast(process,P),c.cast(rate_changed,P),c.cast(message,P),None)
+    if sys.argv[1]=='resume':
+        u=c.WinDLL("user32")
+        u.FindWindowExW.restype=P
+        u.GetLastActivePopup.restype=P
+        name="AsioLinkProX-"+str(os.getpid())
+        win=P(u.FindWindowExW(None,None,name,None))
+        assert win
+        for i in range(2):
+            assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)==0
+            assert call(device,7)()==0
+            until=time.monotonic()+4
+            while len(received)<=i and time.monotonic()<until:time.sleep(.005)
+            assert received==[1.]*(i+1),received
+            assert call(device,8)()==0 and call(device,20)()==0
+            assert call(device,2)()==0
+            if i:break
+            released=time.monotonic()
+            while time.monotonic()-released<6:
+                popup=u.GetLastActivePopup(win)
+                if popup and popup!=win.value and not u.IsWindowEnabled(win):break
+                time.sleep(.01)
+            else:raise AssertionError("missing close confirmation")
+            time.sleep(max(0,3-(time.monotonic()-released)))
+            assert u.PostMessageW(P(popup),0x111,2,0)
+            until=time.monotonic()+2
+            while not u.IsWindowEnabled(win) and time.monotonic()<until:time.sleep(.01)
+            assert u.IsWindowEnabled(win)
+            device=P()
+            assert call(factory,3,P,P,P)(None,cls,c.byref(device))==0
+            start=time.monotonic()
+            assert call(device,3,P)(None)==1
+            assert time.monotonic()-start<2
+            assert u.FindWindowExW(None,None,name,None)==win.value
+            assert not u.FindWindowExW(None,win,name,None)
+        assert call(factory,2)()==0
+        sys.exit(0)
     if sys.argv[1]=='switch':
         def wait_for(check):
             deadline=time.monotonic()+8

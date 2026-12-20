@@ -956,6 +956,10 @@ unsafe fn open(
     start: bool,
     settings: tool::Prefs,
 ) -> Result<Live, String> {
+    #[cfg(test)]
+    if name == "ASIO resume probe" {
+        return Ok(Live::simulated(preset.profile));
+    }
     let config = settings.config(preset.channels);
     let mut bridge = preset.activate().map_err(|e| {
         asio_link_host::local_format!(

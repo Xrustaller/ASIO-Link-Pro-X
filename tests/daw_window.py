@@ -105,6 +105,11 @@ def shared_settings(daw_pid):
             proc.wait()
 
 def worker():
+    if os.environ.get("ASIO_TEST_RESUME_EXE"):
+        result=subprocess.run([os.environ["ASIO_TEST_RESUME_EXE"],"--exact","tests::resume_after_cancel","--nocapture"],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=25)
+        assert not result.returncode,(result.stdout,result.stderr)
+        return
     def guid(s):
         return (c.c_uint8*16).from_buffer_copy(uuid.UUID(s).bytes_le)
     def call(obj,i,*args,ret=I):
@@ -200,6 +205,9 @@ def main():
             assert code.value==0,(d/'error.txt').read_text() if (d/'error.txt').exists() else code.value
         finally:
             u.CloseDesktop(P(desk))
+    if os.environ.get("ASIO_TEST_RESUME_EXE"):
+        print("PASS: DAW reconnected after cancelled close")
+        return
     print("PASS: DAW and standalone settings sync, pending edits and persistence")
     print("PASS: About opens and closes in both languages")
     print("PASS: startup update preference shared between DAW and standalone")
