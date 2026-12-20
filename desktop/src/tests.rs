@@ -951,6 +951,7 @@ fn desktop_roundtrip() {
             assert!(a.note.contains("частота"));
         });
         recording_stall(win);
+        network_stall(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
             hardware_reset(win, std::path::Path::new(&exe), false);
             hardware_reset(win, std::path::Path::new(&exe), true);
@@ -1014,6 +1015,100 @@ unsafe fn recording_stall(win: HWND) {
     );
     if dir.is_none() {
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[inline(never)]
+unsafe fn network_stall(win: HWND) {
+    use live::{
+        Live,
+        Network::{Input, Output},
+    };
+    use std::{
+        net::{SocketAddr, TcpListener},
+        time::Duration,
+    };
+    fn address() -> std::net::SocketAddrV4 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        addr
+    }
+    fn profile(source: u8, destination: u8) -> asio_link_core::oas::Profile {
+        let mut p = empty_profile();
+        for (group, bank, column) in [(5, 1, source), (4, 0, destination)] {
+            p.set(asio_link_core::oas::Route {
+                group,
+                bank,
+                row: 0,
+                column,
+                level: 256,
+            })
+            .unwrap();
+        }
+        p
+    }
+    fn verify(l: &mut Live, cross: bool) {
+        for (source, destination) in if cross {
+            vec![(64, 9)]
+        } else {
+            vec![(64, 8), (65, 9)]
+        } {
+            l.pulse(source);
+            assert!(
+                (0..100).any(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let data = l.mock().silence().unwrap();
+                    assert_eq!(data[17 - destination], 0.);
+                    data[destination] > 0.99
+                }),
+                "no TCP return on channel {destination}"
+            );
+        }
+    }
+    for cross in [false, true] {
+        let (original, settings) = app(|a| {
+            let old = std::mem::replace(&mut a.profile, profile(0, 8));
+            let mut l = Live::simulated(profile(0, 8));
+            let aux = profile(1, 9);
+            l.stream().secondary(Some(&aux)).unwrap();
+            l.secondary_profile = Some(aux);
+            let first = address();
+            l.start_network(false, Input(first, 0., false)).unwrap();
+            let second = address();
+            l.start_network(true, Input(second, 0., false)).unwrap();
+            if cross {
+                devices::finish(&mut l, 1).unwrap();
+                l.start_network(false, Output(second, 48000, 24)).unwrap();
+            } else {
+                l.start_network(false, Output(first, 48000, 16)).unwrap();
+                l.start_network(true, Output(second, 48000, 24)).unwrap();
+            }
+            verify(&mut l, cross);
+            let mut expected = l.network_settings();
+            if cross {
+                expected[0] = None;
+            }
+            a.live = Some(l);
+            a.note.clear();
+            (old, expected)
+        });
+        live::tick(win, 71);
+        std::thread::sleep(Duration::from_secs(3));
+        live::tick(win, 71);
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            assert_eq!(l.activity.blocks, 0, "stream not restarted");
+            assert_eq!(l.network_settings(), settings, "{}", a.note);
+            for (job, spec) in l.jobs[1..].iter().zip(settings) {
+                assert_eq!(job.is_some(), spec.is_some());
+            }
+            verify(l, cross);
+            assert!(a.note.is_empty(), "{}", a.note);
+            a.live = None;
+            a.profile = original;
+        });
     }
 }
 

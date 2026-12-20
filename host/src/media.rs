@@ -4,9 +4,12 @@ use asio_link_core::oas::Profile;
 use std::sync::{
     atomic::{AtomicU64, AtomicU8},
     mpsc::{sync_channel, Receiver, SyncSender},
-    Arc,
+    Arc, OnceLock,
 };
-use std::{io, thread, time::Duration};
+use std::{
+    io, thread,
+    time::{Duration, Instant},
+};
 mod flac;
 pub mod net;
 mod resample;
@@ -53,6 +56,7 @@ impl Sender {
     }
 }
 pub struct Job {
+    disconnected: Arc<OnceLock<Instant>>,
     state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
@@ -65,12 +69,29 @@ impl Job {
     ) -> io::Result<Self> {
         let state = Arc::new(AtomicU8::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let disconnected = Arc::new(OnceLock::new());
+        let lost_at = disconnected.clone();
         let (s, t) = (state.clone(), stop.clone());
         let worker = thread::Builder::new()
             .name("asio-media".into())
             .spawn(move || {
                 let result = work(&t, &s);
-                if result.is_err() {
+                if let Err(e) = &result {
+                    // Only established streams are eligible for recovery. A
+                    // failed handshake or invalid packet stays failed.
+                    if s.load(Ordering::Acquire) == 1
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::UnexpectedEof
+                        )
+                    {
+                        let _ = lost_at.set(Instant::now());
+                    }
                     s.store(3, Ordering::Release)
                 }
                 result
@@ -79,8 +100,12 @@ impl Job {
             state,
             stop,
             worker: Some(worker),
+            disconnected,
             lost,
         })
+    }
+    pub fn disconnected_since(&self, since: Instant) -> bool {
+        self.disconnected.get().is_some_and(|at| *at >= since)
     }
     pub fn status(&self) -> u8 {
         self.state.load(Ordering::Acquire)
@@ -364,5 +389,28 @@ impl Standalone {
         } else {
             drop(self.port(|p| p.output.take()))
         }
+    }
+}
+
+#[test]
+fn retry_only_established_connections_lost_during_the_stall() {
+    use io::ErrorKind::{InvalidData, TimedOut};
+    for (connected, kind, retry) in [
+        (false, TimedOut, false),
+        (true, InvalidData, false),
+        (true, TimedOut, true),
+    ] {
+        let before = Instant::now();
+        let mut job = Job::spawn(Arc::default(), move |_, state| {
+            if connected {
+                state.store(1, Ordering::Release);
+            }
+            Err(kind.into())
+        })
+        .unwrap();
+        assert_eq!(job.finish().unwrap_err().kind(), kind);
+        assert_eq!(job.status(), 3);
+        assert_eq!(job.disconnected_since(before), retry);
+        assert!(!job.disconnected_since(Instant::now() + Duration::from_secs(1)));
     }
 }

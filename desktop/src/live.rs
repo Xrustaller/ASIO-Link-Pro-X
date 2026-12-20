@@ -8,7 +8,7 @@ enum Owner {
     #[cfg(test)]
     Mock(Box<asio_link_host::probe::Probe>),
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Network {
     Input(std::net::SocketAddrV4, f64, bool),
     Output(std::net::SocketAddrV4, u32, u16),
@@ -184,6 +184,10 @@ impl Live {
         self.network[index] = Some(config);
         self.jobs[index + 1] = Some(job);
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn network_settings(&self) -> [Option<Network>; 4] {
+        self.network
     }
     pub fn network_delay(&mut self, ms: f64) -> std::io::Result<()> {
         self.stream().reset_network_input(false, ms)?;
@@ -874,14 +878,26 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     let mut warnings = Vec::new();
     let recording = old.jobs[0].is_some();
     let mut network = old.network;
-    for (spec, job) in network.iter_mut().zip(&old.jobs[1..]) {
-        if job.as_ref().is_none_or(|j| j.status() == 3) {
-            *spec = None;
+    // TCP reads can time out before the ASIO watchdog fires. Resume only
+    // endpoints that were still connected when the audio blocks stopped.
+    let stalled = old.activity.reset_reason == Some(ResetReason::Stalled);
+    // Snapshot both directions before closing either end of a local pair.
+    let mut interrupted = [false; 5];
+    for (i, spec) in network.iter_mut().enumerate() {
+        let slot = i + 1;
+        match &old.jobs[slot] {
+            Some(job) if job.status() != 3 => {}
+            Some(job) if stalled && spec.is_some() && job.disconnected_since(old.last_hardware) => {
+                interrupted[slot] = true;
+            }
+            _ => *spec = None,
         }
     }
-    for i in 0..5 {
+    for (i, retry) in interrupted.into_iter().enumerate() {
         if let Err(e) = devices::finish(&mut old, i) {
-            warnings.push(e);
+            if !retry {
+                warnings.push(e);
+            }
         }
     }
     let Live {
