@@ -1,0 +1,302 @@
+use super::*;
+impl Remote {
+    pub fn open(
+        key: Key,
+        channels: usize,
+        frames: usize,
+        rate: f64,
+        profile: &Profile,
+    ) -> Result<Self> {
+        let mut r = Self::reserve(key, channels, frames, rate, profile)?;
+        r.enable()?;
+        Ok(r)
+    }
+    pub fn reserve(
+        key: Key,
+        channels: usize,
+        frames: usize,
+        rate: f64,
+        profile: &Profile,
+    ) -> Result<Self> {
+        let pipe = Pipe::open(key, channels, frames, rate, false)?;
+        let n = pipe.n();
+        let input = |k| Matrix::shared_input(profile, 1, k).map_err(|_| Error::InvalidConfig);
+        let speaker =
+            |k| Matrix::from_profile(profile, 2, k, false).map_err(|_| Error::InvalidConfig);
+        let inputs = [input(0)?, input(1)?];
+        let speakers = [speaker(0)?, speaker(1)?];
+        let capture = [
+            Matrix::from_profile(profile, 3, 0, true).map_err(|_| Error::InvalidConfig)?,
+            Matrix::from_profile(profile, 3, 1, true).map_err(|_| Error::InvalidConfig)?,
+        ];
+        let passthrough = inputs[0].is_identity(channels)
+            && inputs[1].is_empty()
+            && speakers.iter().chain(&capture).all(Matrix::is_empty);
+        let mut remote = Self {
+            claimed: false,
+            pipe,
+            passthrough,
+            inputs,
+            speakers,
+            capture,
+            physical: zeros(n)?,
+            wdm: zeros(32 * frames)?,
+            scratch: zeros(n.max(32 * frames))?,
+            mix: zeros(n)?,
+            output: zeros(n)?,
+            direct: zeros(n)?,
+            looper: None,
+        };
+        remote
+            .pipe
+            .word(CLAIM)
+            .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |v| {
+                matches!(v, 0 | 2).then_some(3)
+            })
+            .map_err(|_| Error::Busy)?;
+        remote.claimed = true;
+        remote.pipe.put(NOTICES, 0);
+        Ok(remote)
+    }
+    pub fn capabilities(&self) -> Capabilities {
+        self.pipe.capabilities()
+    }
+    // Called only during serialized IASIO setup, never from a render callback.
+    pub fn request_change(&self, hz: u32, n: i32) -> bool {
+        if self.pipe.get(CLAIM) != 3 || self.pipe.get(CLOSED) != 0 {
+            return false;
+        }
+        let word = self.pipe.word(CHANGE);
+        let v = PENDING | ((hz as u64) << 32) | n as u32 as u64;
+        if word
+            .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |old| {
+                matches!(old, 0 | DECLINED).then_some(v)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && word.load(Acquire) == v {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        // Withdraw an unclaimed request so a delayed UI cannot reset a later session.
+        matches!(
+            word.compare_exchange(v, 0, std::sync::atomic::Ordering::AcqRel, Acquire),
+            Err(BUSY)
+        )
+    }
+    pub fn widths(&self) -> [i32; 2] {
+        let v = self.pipe.get(WIDTHS);
+        let counts = [v >> 32, v & 0xffffffff];
+        if v == 0 || counts.iter().any(|&n| n > self.pipe.channels as u64) {
+            return [self.pipe.channels as i32; 2];
+        }
+        counts.map(|n| n as i32)
+    }
+    pub fn answer_driver(&self, reset: impl FnOnce() -> bool) {
+        let slot = self.pipe.word(CHANGE);
+        let v = slot.load(Acquire);
+        if v >= DECLINED || v & 7 != ASK {
+            return;
+        }
+        let reply = if reset() { ACCEPTED } else { REFUSED };
+        let _ = slot.compare_exchange(
+            v,
+            (v & !7) | reply,
+            std::sync::atomic::Ordering::AcqRel,
+            Acquire,
+        );
+    }
+    // Only on the IASIO control thread after halting and releasing the buffers.
+    // A DAW may query the new format immediately when disposeBuffers returns.
+    pub fn release_driver(&self) -> bool {
+        let slot = self.pipe.word(CHANGE);
+        let v = slot.load(Acquire);
+        if v >= DECLINED || v & 7 != ACCEPTED {
+            return false;
+        }
+        let released = (v & !7) | RELEASED;
+        if slot
+            .compare_exchange(v, released, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.pipe.get(CLOSED) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Cancel only an unclaimed release. Once the host owns it, the old
+        // format is invalid even if the new driver is still opening.
+        slot.compare_exchange(released, 0, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .is_err()
+            || self.pipe.get(CLOSED) != 0
+    }
+    pub fn take_notices(&self) -> u32 {
+        self.take_events().0
+    }
+    pub fn take_events(&self) -> (u32, u32, i32) {
+        let flags = self.pipe.word(NOTICES).swap(0, Acquire);
+        (
+            (flags & 0xffff) as u32,
+            (flags >> 40) as u32,
+            ((flags >> 16) & 0xff_ffff) as i32,
+        )
+    }
+    pub fn latency(&self) -> [i32; 2] {
+        [
+            self.pipe.get(LATENCY) as i32,
+            self.pipe.get(LATENCY + 1) as i32,
+        ]
+    }
+    pub fn set_looper(&mut self, profile: &Profile) -> Result<()> {
+        if self.pipe.get(CLAIM) != 3 {
+            return Err(Error::Busy);
+        }
+        self.looper = Some(Loop::new(profile, self.pipe.frames)?);
+        self.passthrough = false;
+        Ok(())
+    }
+    pub fn wake_handle(&self) -> Wake {
+        Wake(self.pipe.request.clone())
+    }
+    fn capability_flags(&self) -> u64 {
+        if self.looper.is_some() {
+            HAS_LOOPER
+        } else {
+            0
+        }
+    }
+    pub fn enable(&mut self) -> Result<()> {
+        if self.pipe.get(CLOSED) != 0 {
+            return Err(Error::Init);
+        }
+        let p = &self.pipe;
+        let request = p.get(REQUEST);
+        // Resuming can release an unprocessed request. Keep its cancellation
+        // across repeated pauses until a real return replaces it. LOOP_ACTIVE
+        // belongs to the host and may still describe a completed return.
+        let mut flags = self.capability_flags();
+        if request != p.get(FINISHED) || p.get(CLIENT_FLAGS) & CANCELLED != 0 {
+            flags |= CANCELLED;
+        }
+        p.put(CLIENT_FLAGS, flags);
+        p.put(FINISHED, request);
+        p.put(CLAIM, 1);
+        Ok(())
+    }
+    pub fn pause(&mut self) {
+        self.pipe.put(CLAIM, 3);
+        signal(&self.pipe.done)
+    }
+    pub fn process(&mut self, process: impl FnOnce(Block, &[f64], &mut [f64])) -> Result<bool> {
+        self.process_until(|| false, process)
+    }
+    pub fn process_until(
+        &mut self,
+        stopped: impl Fn() -> bool,
+        process: impl FnOnce(Block, &[f64], &mut [f64]),
+    ) -> Result<bool> {
+        let p = &self.pipe;
+        let until = Instant::now() + Duration::from_millis(500);
+        let seq = loop {
+            if stopped() || p.get(NOTICES) != 0 {
+                return Ok(false);
+            }
+            if p.get(CLOSED) != 0 {
+                // A reset may have arrived between the notices and closed loads.
+                if p.get(NOTICES) != 0 {
+                    return Ok(false);
+                }
+                return Err(Error::Init);
+            }
+            let s = p.get(REQUEST);
+            if s != p.get(FINISHED) {
+                break s;
+            }
+            if !wait(&p.request, until) {
+                return Ok(false);
+            }
+        };
+        if self.passthrough {
+            p.receive(BASE, &mut self.mix, false);
+            // Preserve the routed path's addition of positive zero, including -0.0.
+            for sample in &mut self.mix {
+                *sample += 0.;
+            }
+        } else {
+            p.receive(BASE, &mut self.physical, false);
+            p.receive(BASE + p.n(), &mut self.wdm, false);
+            for (k, dst) in [&mut self.mix, &mut self.direct].into_iter().enumerate() {
+                self.inputs[k]
+                    .render(p.frames, &self.physical, dst)
+                    .map_err(|_| Error::BadBuffers)?;
+                self.speakers[k]
+                    .render(p.frames, &self.wdm, &mut self.scratch[..p.n()])
+                    .map_err(|_| Error::BadBuffers)?;
+                for (x, y) in dst.iter_mut().zip(&self.scratch) {
+                    *x += *y
+                }
+            }
+        }
+        let looping = p.get(LOOP_ACTIVE) == 1;
+        if let Some(l) = self.looper.as_mut().filter(|_| looping) {
+            p.receive(p.loop_in(), &mut l.last, false);
+            l.mix(p.frames, &mut self.mix, &mut self.direct);
+        }
+        self.output.fill(0.);
+        process(
+            Block {
+                sequence: seq,
+                half: p.get(HALF) as i32,
+                reset: p.get(HALF) >> 32 == 1,
+                direct: p.get(DIRECT) as i32,
+                timestamp: p.get(STAMP),
+                position: p.get(POSITION),
+            },
+            &self.mix,
+            &mut self.output,
+        );
+        if p.get(CLOSED) != 0 {
+            return Err(Error::Init);
+        }
+        if self.passthrough {
+            // The zero-initialized WDM return still goes to the host on every block.
+            for sample in &mut self.output {
+                *sample += 0.;
+            }
+        } else {
+            for (x, y) in self.output.iter_mut().zip(&self.direct) {
+                *x += *y
+            }
+            self.capture[0]
+                .render(p.frames, &self.mix, &mut self.wdm)
+                .map_err(|_| Error::BadBuffers)?;
+            self.capture[1]
+                .render(p.frames, &self.output, &mut self.scratch[..32 * p.frames])
+                .map_err(|_| Error::BadBuffers)?;
+            for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
+                *x += *y
+            }
+        }
+        if let Some(l) = self.looper.as_mut().filter(|_| looping) {
+            l.render(p.frames, &self.mix, &self.output);
+            p.send(p.loop_out(), &l.last);
+        }
+        p.send(p.output(), &self.output);
+        p.send(p.output() + p.n(), &self.wdm);
+        p.put(CLIENT_FLAGS, self.capability_flags());
+        p.put(FINISHED, seq);
+        signal(&p.done);
+        Ok(true)
+    }
+}
+impl Drop for Remote {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.pipe.put(CLAIM, 2);
+            signal(&self.pipe.done)
+        }
+    }
+}

@@ -178,6 +178,10 @@ impl Plan {
         Ok(Self([m(4, 0)?, m(4, 1)?, m(5, 0)?, m(5, 1)?]))
     }
 }
+struct Rebuffer {
+    change: SyncSender<(Sender, usize)>,
+    lost: Arc<AtomicU64>,
+}
 pub(crate) struct Ports {
     pub plan: Plan,
     pub(crate) aux_peaks: [bridge::Meter; 4],
@@ -189,7 +193,7 @@ pub(crate) struct Ports {
     record: Option<Sender>,
     clock: Arc<AtomicU64>,
     input: Option<Reader>,
-    rebuffer: Option<(SyncSender<(Sender, usize)>, Arc<AtomicU64>)>,
+    rebuffer: Option<Rebuffer>,
     output: Option<Sender>,
     scratch: Vec<f64>,
     out: Vec<f64>,

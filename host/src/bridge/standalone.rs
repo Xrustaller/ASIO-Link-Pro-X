@@ -1,0 +1,477 @@
+use super::*;
+unsafe extern "system" fn silent_client(_: i32, _: i32) {}
+unsafe extern "system" fn standalone_message(
+    selector: i32,
+    value: i32,
+    _: Ptr,
+    _: *mut f64,
+) -> i32 {
+    match selector {
+        1 => matches!(value, 2..=6) as i32,
+        2 => 2,
+        3 => 1,
+        5 | 6 => {
+            NOTICES.fetch_or(1 << selector, Ordering::Release);
+            1
+        }
+        4 => {
+            RESET.store(4, Ordering::Release);
+            1
+        }
+        _ => 0,
+    }
+}
+/// Keep the old control channel alive until the replacement invitation is visible.
+/// The DAW can then re-create its driver immediately from the reset callback.
+pub struct DawReset(Vec<multi::Peer>, Option<(u32, u32)>);
+impl DawReset {
+    /// The primary has already acknowledged the reset. Wake its control
+    /// thread only after the new invitation is readable, without a second reset.
+    pub fn release_primary(&mut self) {
+        self.0.retain(|p| !p.primary);
+    }
+    pub fn replacement(&mut self, hz: u32, frames: u32) {
+        self.1 = Some((hz, frames));
+        for p in &self.0 {
+            p.replaced(hz, frames)
+        }
+    }
+    pub fn retry(&self) {
+        for p in &self.0 {
+            if p.primary && p.state() == 1 {
+                p.notify(1 << 3);
+            }
+        }
+    }
+    pub fn to_input(&self, key: multi::Key) -> bool {
+        self.0.iter().any(|p| p.key == key && p.to_input)
+    }
+}
+impl Drop for DawReset {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            if self.1.is_none() {
+                p.notify(1 << 3)
+            }
+        }
+    }
+}
+impl Standalone {
+    /// # Safety
+    /// The bridge must own a fresh IASIO object on the calling thread.
+    /// Keep COM and the parent window alive until drop. No driver rate changes.
+    pub unsafe fn open(bridge: Bridge, window: Ptr) -> Result<Self> {
+        let config = ToolConfig {
+            inputs: bridge.count,
+            outputs: bridge.count,
+            ..Default::default()
+        };
+        let mut stream = Self::prepare(bridge, window, config)?;
+        stream.begin()?;
+        Ok(stream)
+    }
+    /// # Safety
+    /// As for open. The caller must explicitly begin after configuration.
+    pub unsafe fn prepare(bridge: Bridge, window: Ptr, config: ToolConfig) -> Result<Self> {
+        if config.inputs.max(config.outputs) != bridge.count || bridge.count > 64 {
+            return Err(Error::InvalidConfig);
+        }
+        let p = bridge.object;
+        if IN_USE.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        if call!(p,3,i32,Ptr=>window) == 0 {
+            return Err(Error::Init);
+        }
+        let mut current = 0.;
+        check(13, call!(p,13,i32,*mut f64=>&mut current))?;
+        let requested = config.hz as f64;
+        if requested > 0. && requested != current {
+            check(12, call!(p,12,i32,f64=>requested))?;
+            check(14, call!(p,14,i32,f64=>requested))?;
+            check(13, call!(p,13,i32,*mut f64=>&mut current))?;
+            if current != requested {
+                return Err(Error::InvalidConfig);
+            }
+        }
+        let (mut min, mut max, mut frames, mut step) = (0, 0, 0, 0);
+        check(
+            11,
+            call!(p,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut frames,*mut i32=>&mut step),
+        )?;
+        frames = config.buffer(min, max, frames, current)?;
+        let plan = media::Plan::new(&bridge.settings.lock().map_err(|_| Error::Init)?.profile)?;
+        let ports = media::Ports::new(plan, frames as usize, bridge.count)?;
+        let mut buffers: Vec<_> = (0..config.inputs + config.outputs)
+            .map(|i| Buffer {
+                input: (i < config.inputs) as i32,
+                index: if i < config.inputs {
+                    i
+                } else {
+                    i - config.inputs
+                } as i32,
+                halves: [null_mut(); 2],
+            })
+            .collect();
+        let callbacks = ClientCallbacks {
+            plain: Some(silent_client),
+            timed: None,
+            rate: None,
+            message: Some(standalone_message),
+        };
+        bridge.create(
+            buffers.as_mut_ptr(),
+            buffers.len() as i32,
+            frames,
+            &callbacks,
+        )?;
+        let session = (*bridge.session.get()).as_ref().ok_or(Error::Init)?;
+        let rate = session.sample_rate();
+        let physical = session.physical_channels();
+        let pcm_bits;
+        let (mut input, mut output) = (0, 0);
+        let latency = (call!(p,10,i32,*mut i32=>&mut input,*mut i32=>&mut output) == 0)
+            .then_some([input, output]);
+        {
+            let mut graph = GRAPH.lock().map_err(|_| Error::Init)?;
+            let client = graph
+                .as_mut()
+                .and_then(|g| g.client.as_mut())
+                .ok_or(Error::Init)?;
+            pcm_bits = client
+                .channels
+                .iter()
+                .map(|l| match l.codec.format {
+                    Format::I16 => 16,
+                    Format::I24 => 24,
+                    _ if config.allow32 => 32,
+                    _ => 24,
+                })
+                .max()
+                .unwrap_or(24);
+            if let Some(e) = &mut client.endpoint {
+                e.bus.strict_clock = config.strict
+            }
+            client.period = Some(
+                Duration::try_from_secs_f64(frames as f64 / rate)
+                    .map_err(|_| Error::InvalidConfig)?,
+            );
+            client.ports = Some(ports);
+            client.tool = Some(ToolSignal {
+                config,
+                rate,
+                tone: false,
+                through: false,
+            });
+            client.activity = Some(Box::default());
+        }
+        Ok(Self {
+            pcm_bits,
+            bridge,
+            buffers,
+            rate,
+            frames,
+            physical,
+            latency: std::cell::Cell::new(latency),
+        })
+    }
+    pub fn begin(&mut self) -> Result<()> {
+        unsafe { self.bridge.start() }
+    }
+    pub fn test_signal(&self, tone: bool, through: bool) -> Result<()> {
+        let mut graph = GRAPH.lock().map_err(|_| Error::Init)?;
+        let tool = graph
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .and_then(|c| c.tool.as_mut())
+            .ok_or(Error::Init)?;
+        tool.tone = tone;
+        tool.through = through;
+        Ok(())
+    }
+    fn with_peer<T>(
+        &self,
+        key: multi::Key,
+        f: impl FnOnce(&mut multi::Peer) -> Result<T>,
+    ) -> Result<T> {
+        let mut graph = GRAPH.try_lock().map_err(|_| Error::Busy)?;
+        let peer = graph
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .and_then(|c| c.peers.iter_mut().find(|p| p.key == key))
+            .ok_or(Error::InvalidConfig)?;
+        f(peer)
+    }
+    pub fn peer_input(&self, key: multi::Key, value: Option<bool>) -> Result<bool> {
+        self.with_peer(key, |p| {
+            if p.primary {
+                return Err(Error::InvalidConfig);
+            }
+            if let Some(on) = value {
+                p.to_input = on;
+            }
+            Ok(p.to_input)
+        })
+    }
+    pub fn ask_driver(&self, key: multi::Key) -> Result<()> {
+        self.with_peer(key, |p| p.ask_driver())
+    }
+    pub fn driver_reply(
+        &self,
+        key: multi::Key,
+        expired: bool,
+    ) -> Result<(multi::DriverReply, Option<DawReset>)> {
+        let mut graph = GRAPH.try_lock().map_err(|_| Error::Busy)?;
+        let client = graph
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .ok_or(Error::Init)?;
+        let peer = client
+            .peers
+            .iter()
+            .find(|p| p.primary && p.key == key)
+            .ok_or(Error::Init)?;
+        let reply = peer.driver_reply(expired);
+        let held = (reply == multi::DriverReply::Released)
+            .then(|| DawReset(std::mem::take(&mut client.peers), None));
+        Ok((reply, held))
+    }
+    pub fn request_daw_reset(&self, key: multi::Key) -> Result<()> {
+        self.with_peer(key, |p| {
+            if !p.primary || p.state() != 1 {
+                return Err(Error::Init);
+            }
+            p.notify(1 << 3);
+            Ok(())
+        })
+    }
+    pub fn peer_status(&self, key: multi::Key) -> Option<u64> {
+        let graph = GRAPH.try_lock().ok()?;
+        Some(
+            graph
+                .as_ref()?
+                .client
+                .as_ref()?
+                .peers
+                .iter()
+                .find(|p| p.key == key)?
+                .state(),
+        )
+    }
+    /// # Safety
+    /// Call on the IASIO owner thread with no concurrent control calls.
+    pub unsafe fn panel(&self) -> Result<()> {
+        check(21, call!(self.bridge.object, 21, i32))
+    }
+    pub fn width(&self) -> usize {
+        self.bridge.count
+    }
+    pub fn add_daw(&self, timeout: u32) -> Result<multi::Key> {
+        self.add_daw_configured(timeout, false, false)
+    }
+    pub fn add_daw_configured(
+        &self,
+        timeout: u32,
+        auto_rate: bool,
+        auto_size: bool,
+    ) -> Result<multi::Key> {
+        self.join_daw(Some(timeout), auto_rate, auto_size)
+    }
+    pub fn add_realtime_peer(&self) -> Result<multi::Key> {
+        self.bridge.join_peer(None, false)
+    }
+    pub fn add_realtime_daw(&self, auto_rate: bool, auto_size: bool) -> Result<multi::Key> {
+        self.join_daw(None, auto_rate, auto_size)
+    }
+    fn join_daw(
+        &self,
+        timeout: Option<u32>,
+        auto_rate: bool,
+        auto_size: bool,
+    ) -> Result<multi::Key> {
+        let [min, max, step] = if auto_size {
+            let (mut min, mut max, mut preferred, mut step) = (0, 0, 0, 0);
+            let p = self.bridge.object;
+            if unsafe {
+                call!(p,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut preferred,*mut i32=>&mut step)
+            } == 0
+                && min > 0
+                && max >= min
+            {
+                [min, max, step]
+            } else {
+                [self.frames, self.frames, 0]
+            }
+        } else {
+            [self.frames, self.frames, 0]
+        };
+        let mut rates = 0;
+        if auto_rate {
+            for (i, &rate) in multi::RATES.iter().enumerate() {
+                if unsafe { call!(self.bridge.object,12,i32,f64=>rate as f64) } == 0 {
+                    rates |= 1 << i
+                }
+            }
+        }
+        let key = self.bridge.join_peer(timeout, true)?;
+        // Publish capabilities before the ticket can be read by the client.
+        let mut guard = GRAPH.lock().map_err(|_| Error::Init)?;
+        let peer = guard
+            .as_mut()
+            .and_then(|g| g.client.as_mut())
+            .and_then(|c| c.peers.iter().find(|p| p.key == key))
+            .ok_or(Error::Init)?;
+        peer.capabilities(multi::Capabilities {
+            min,
+            max,
+            step,
+            rates,
+        });
+        Ok(key)
+    }
+    pub fn change_request(&self, key: multi::Key, allowed: bool) -> Option<(u32, i32)> {
+        self.with_peer(key, |p| Ok(p.change(allowed)))
+            .ok()
+            .flatten()
+    }
+    pub fn add_peer(&self, timeout: u32) -> Result<multi::Key> {
+        self.bridge.add_peer(timeout)
+    }
+    pub fn remove_peer(&self, key: multi::Key) -> Result<()> {
+        self.bridge.remove_peer(key)
+    }
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+    pub fn frames(&self) -> i32 {
+        self.frames
+    }
+    pub fn physical(&self) -> [i32; 2] {
+        self.physical
+    }
+    pub fn latency(&self) -> Option<[i32; 2]> {
+        self.latency.get()
+    }
+    pub fn update(&self, p: Profile) -> Result<()> {
+        self.bridge.update_profile(p)
+    }
+    pub fn poll(&self) -> Result<Activity> {
+        self.poll_inner(false, None).map(|(activity, _)| activity)
+    }
+    pub fn poll_for_restart(&self, stalled: Option<u64>) -> Result<(Activity, Option<DawReset>)> {
+        self.poll_inner(true, stalled)
+    }
+    fn poll_inner(
+        &self,
+        defer: bool,
+        stalled: Option<u64>,
+    ) -> Result<(Activity, Option<DawReset>)> {
+        // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
+        let notices = NOTICES.swap(0, Ordering::AcqRel);
+        if notices & (1 << 6) != 0 {
+            let (mut li, mut lo) = (0, 0);
+            let p = self.bridge.object;
+            if unsafe { call!(p,10,i32,*mut i32=>&mut li,*mut i32=>&mut lo) } == 0 {
+                self.latency.set(Some([li, lo]));
+            }
+        }
+        let mut guard = GRAPH.try_lock().map_err(|_| {
+            NOTICES.fetch_or(notices, Ordering::Release);
+            Error::Busy
+        })?;
+        let g = guard.as_mut().ok_or(Error::Init)?;
+        let wdm = g
+            .client
+            .as_ref()
+            .and_then(|c| c.endpoint.as_ref())
+            .map(|e| e.bus.monitor());
+        let timing = g.client.as_ref().ok_or(Error::Init)?.timing;
+        let client = g.client.as_mut().ok_or(Error::Init)?;
+        let daw_progress = client
+            .peers
+            .iter()
+            .find(|p| p.primary)
+            .map(|p| (p.state(), p.completed()));
+        let mut reset = RESET.load(Ordering::Acquire);
+        if client
+            .endpoint
+            .as_mut()
+            .is_some_and(|e| e.bus.take_clock_reset())
+            && reset == 0
+        {
+            reset = CLOCK_RESET;
+        }
+        // Recheck the counter under GRAPH. A block may have arrived after the UI timeout.
+        let fault = if stalled == Some(g.processed) && !matches!(daw_progress, Some((0 | 2 | 3, _)))
+        {
+            Some(ResetReason::Stalled)
+        } else if client
+            .endpoint
+            .as_ref()
+            .is_some_and(|e| e.bus.disconnected())
+        {
+            Some(ResetReason::Wdm)
+        } else {
+            None
+        };
+        let deferred = if defer && (reset != 0 || fault.is_some()) && !client.peers.is_empty() {
+            Some(DawReset(std::mem::take(&mut client.peers), None))
+        } else {
+            None
+        };
+        let bits = notices
+            | if reset != 0 || fault.is_some() {
+                1 << 3
+            } else {
+                0
+            };
+        if bits != 0 {
+            for peer in &g.client.as_ref().ok_or(Error::Init)?.peers {
+                if notices & (1 << 6) != 0 {
+                    if let Some([li, lo]) = self.latency.get() {
+                        peer.latency(li, lo)
+                    }
+                }
+                peer.notify(bits);
+            }
+        }
+        let aux_peaks = g
+            .client
+            .as_mut()
+            .and_then(|c| c.ports.as_mut())
+            .map(|p| std::mem::take(&mut p.aux_peaks))
+            .unwrap_or_default();
+        let rows = g
+            .client
+            .as_mut()
+            .and_then(|c| c.activity.as_mut())
+            .ok_or(Error::Init)?;
+        let reset_reason = match reset {
+            0 => fault,
+            CLOCK_RESET => Some(ResetReason::Clock),
+            RATE_CHANGED => Some(ResetReason::Rate),
+            4 => Some(ResetReason::Buffer),
+            _ => Some(ResetReason::Driver),
+        };
+        Ok((
+            Activity {
+                timing,
+                wdm,
+                rows: rows.each_ref().map(|meter| {
+                    meter
+                        .0
+                        .iter()
+                        .enumerate()
+                        .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
+                }),
+                peaks: std::mem::take(rows.as_mut()),
+                aux_peaks,
+                blocks: g.processed,
+                reset: reset_reason.is_some(),
+                reset_reason,
+                daw_progress,
+            },
+            deferred,
+        ))
+    }
+}

@@ -1,0 +1,79 @@
+use super::*;
+pub(super) fn wait(h: &OwnedHandle, until: Instant) -> bool {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let ms = remaining.as_nanos().div_ceil(1_000_000) as u32;
+    unsafe { WaitForSingleObject(handle(h), ms) == WAIT_OBJECT_0 }
+}
+// Leave time for WDM, mixing and device encoding after the last return.
+// Short periods also need room for Windows to wake the callback thread.
+pub(super) fn return_budget(frames: usize, rate: f64) -> Duration {
+    let period = Duration::from_secs_f64((frames as f64 / rate).min(1.));
+    let reserve = (period / 5).max(Duration::from_micros(650)).min(period / 2);
+    period - reserve
+}
+
+pub(super) enum ReturnWait {
+    Fixed(Duration),
+    Realtime {
+        budget: Duration,
+        timer: Option<OwnedHandle>,
+    },
+}
+impl ReturnWait {
+    pub(super) fn wait(&self, pipe: &Pipe, seq: u64, started: Instant) -> bool {
+        match self {
+            Self::Fixed(timeout) => wait(&pipe.done, started + *timeout),
+            Self::Realtime { budget, timer } => {
+                wait_return(pipe, seq, timer.as_ref(), started + *budget)
+            }
+        }
+    }
+}
+
+// Reserve up to 300 us for Windows to dispatch the timer on short blocks.
+// Below 500 us advancing it would leave very little time for an event wait.
+// Longer waits already have enough margin and need no active polling.
+pub(super) fn timer_delay(remaining: Duration) -> Duration {
+    if remaining > Duration::from_micros(500) && remaining < Duration::from_millis(3) {
+        remaining - Duration::from_micros(300)
+    } else {
+        remaining
+    }
+}
+
+fn wait_return(pipe: &Pipe, seq: u64, timer: Option<&OwnedHandle>, until: Instant) -> bool {
+    let remaining = until.saturating_duration_since(Instant::now());
+    let done = &pipe.done;
+    let delay = timer_delay(remaining);
+    let ticks = (delay.as_nanos() / 100) as i64;
+    if ticks == 0 {
+        return false;
+    }
+    unsafe {
+        if let Some(timer) = timer {
+            let timer = handle(timer);
+            // Negative 100 ns units select a relative one-shot timer. Rearming
+            // also clears a previous timeout when the event won the last wait.
+            if SetWaitableTimer(timer, &-ticks, 0, None, None, false).is_ok() {
+                let handles = [handle(done), timer];
+                let result =
+                    WaitForMultipleObjects(&handles, false, remaining.as_millis() as u32 + 1);
+                if delay < remaining && result.0 == WAIT_OBJECT_0.0 + 1 {
+                    // Only the timer won. A normal event return never spins.
+                    while Instant::now() < until && pipe.get(CLAIM) == 1 {
+                        if pipe.get(FINISHED) == seq {
+                            return true;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+                return result == WAIT_OBJECT_0;
+            }
+        }
+        // Older Windows without high-resolution timers: never round up.
+        WaitForSingleObject(handle(done), remaining.as_millis() as u32) == WAIT_OBJECT_0
+    }
+}
