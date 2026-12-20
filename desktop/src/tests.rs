@@ -950,12 +950,70 @@ fn desktop_roundtrip() {
             assert!(a.live.is_none() && !a.switching && a.levels.is_some());
             assert!(a.note.contains("частота"));
         });
+        recording_stall(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
             hardware_reset(win, std::path::Path::new(&exe), false);
             hardware_reset(win, std::path::Path::new(&exe), true);
             recovery_edges(win);
         }
         DestroyWindow(win).unwrap();
+    }
+}
+
+#[inline(never)]
+unsafe fn recording_stall(win: HWND) {
+    let dir = std::env::var_os("ASIO_ONSET_DIR");
+    let path = match &dir {
+        Some(dir) => PathBuf::from(dir).join("stall.flac"),
+        None => {
+            std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()))
+        }
+    };
+    app(|a| {
+        a.probe = None;
+        let mut l = live::Live::simulated(
+            asio_link_core::oas::Profile::parse(a.profile.bytes().to_vec()).unwrap(),
+        );
+        l.jobs[0] = Some(l.stream().record(&path).unwrap());
+        for source in [64, 65, 66] {
+            assert_eq!(l.pulse(source)[source - 32], 1.);
+        }
+        a.note.clear();
+        a.live = Some(l);
+    });
+    live::tick(win, 71);
+    app(|a| {
+        assert_eq!(recording(a), Recording::Active);
+        assert_eq!(a.live.as_ref().unwrap().activity.blocks, 3);
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    live::tick(win, 71);
+    app(|a| {
+        assert_eq!(recording(a), Recording::Idle);
+        assert!(
+            a.note.contains("Запись") && a.note.contains("нет блоков ASIO"),
+            "{}",
+            a.note
+        );
+        let l = a.live.as_mut().unwrap();
+        assert!(l.started && l.waiting().is_none());
+        assert_eq!(l.pulse(32)[32], 1.);
+    });
+    live::tick(win, 71);
+    app(|a| {
+        assert_eq!(a.live.as_ref().unwrap().activity.blocks, 1);
+        assert_eq!(recording(a), Recording::Idle);
+        a.live = None;
+        a.note.clear();
+    });
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..4], b"fLaC");
+    assert_eq!(
+        u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff,
+        3 * 256
+    );
+    if dir.is_none() {
+        std::fs::remove_file(path).unwrap();
     }
 }
 

@@ -254,11 +254,11 @@ impl Live {
             self.apply(profile)
         }
         // Only a previously working stream can stall. Paused and unclaimed
-        // sessions must not trigger device changes.
+        // sessions must not trigger device changes. Media jobs depend on
+        // callbacks too. A confirmed reset drains them before reopening.
         let stalled = (self.started
             && self.activity.blocks > 0
             && self.last_hardware.elapsed() >= Duration::from_secs(2)
-            && self.jobs.iter().all(Option::is_none)
             && (self.recover || self.primary.is_some()))
         .then_some(self.activity.blocks);
         let poll = if self.started {
@@ -562,6 +562,17 @@ unsafe fn negotiate(win: HWND) -> bool {
     }
     true
 }
+fn stopped_message(why: &str, recording: bool) -> String {
+    if recording {
+        asio_link_host::local_format!(
+            "ASIO и запись остановлены · {why}",
+            "ASIO and recording stopped · {why}"
+        )
+    } else {
+        asio_link_host::local_format!("ASIO остановлен · {why}", "ASIO stopped · {why}")
+    }
+}
+
 pub unsafe fn tick(win: HWND, id: usize) {
     if id != TIMER {
         return;
@@ -593,9 +604,14 @@ pub unsafe fn tick(win: HWND, id: usize) {
             return None;
         }
         let reason = live.activity.reset_reason;
-        Some((reason, reason.is_some() && live.can_recover()))
+        Some((
+            reason,
+            reason.is_some() && live.can_recover(),
+            live.wdm,
+            live.jobs[0].is_some(),
+        ))
     });
-    if let Some((reason, retry)) = event {
+    if let Some((reason, retry, wdm, recording)) = event {
         let why = match reason {
             Some(ResetReason::Stalled) => asio_link_host::tr!("нет блоков ASIO", "no ASIO blocks"),
             Some(ResetReason::Wdm) => {
@@ -626,12 +642,10 @@ pub unsafe fn tick(win: HWND, id: usize) {
                 tool::driver_finished();
             }
         } else {
-            let failed = app(|a| a.live.as_ref().map(|l| l.wdm));
             stop(win);
             app(|a| {
-                a.failed_stream = failed;
-                a.note =
-                    asio_link_host::local_format!("ASIO остановлен · {why}", "ASIO stopped · {why}")
+                a.failed_stream = Some(wdm);
+                a.note = stopped_message(why, recording);
             });
         }
     }
@@ -858,9 +872,7 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         )
     });
     let mut warnings = Vec::new();
-    if old.jobs[0].is_some() {
-        warnings.push(asio_link_host::tr!("Запись завершена", "Recording ended").to_owned());
-    }
+    let recording = old.jobs[0].is_some();
     let mut network = old.network;
     for (spec, job) in network.iter_mut().zip(&old.jobs[1..]) {
         if job.as_ref().is_none_or(|j| j.status() == 3) {
@@ -1014,6 +1026,15 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     });
     match result {
         Ok(mut next) => {
+            if recording {
+                warnings.insert(
+                    0,
+                    asio_link_host::local_format!(
+                        "Запись остановлена · {why}",
+                        "Recording stopped · {why}"
+                    ),
+                );
+            }
             let now = Instant::now();
             next.restarted_at = Some(now);
             next.restart_window = Some(match restart_window {
@@ -1061,10 +1082,11 @@ unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
                 a.switching = false;
                 a.failed_stream = Some(wdm);
                 a.measure();
-                a.note = asio_link_host::local_format!(
-                    "ASIO остановлен · {why}. {e}",
-                    "ASIO stopped · {why}. {e}"
-                );
+                a.note = format!("{}. {e}", stopped_message(why, recording));
+                if recording && !warnings.is_empty() {
+                    a.note.push_str(" · ");
+                    a.note.push_str(&warnings.join(" · "));
+                }
             });
         }
     }

@@ -71,6 +71,13 @@ if __name__=="__main__":
             (fixture(48000).flatten()*32767).astype('<i2').tofile(root/'input.pcm')
             env=dict(os.environ,ASIO_ONSET_DIR=tmp)
             subprocess.run(['cargo','test','--offline','--locked','--release','-p','asio-desktop','-j','1','desktop_roundtrip'],env=env,check=True)
+            data,rate=sf.read(root/'stall.flac',always_2d=True)
+            assert rate==48000 and data.shape==(768,8)
+            expected=np.zeros_like(data)
+            for channel in range(3):
+                expected[channel*256,channel]=1.
+            np.testing.assert_allclose(data,expected,rtol=0,atol=2**-23)
+            print("PASS: stalled ASIO, all three FLAC blocks decoded in order")
             for muted in [0,24]:
                 data,rate=sf.read(root/f'capture-{muted}.flac',always_2d=True)
                 count,marks=detect(data[:,0],rate)
