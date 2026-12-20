@@ -1,5 +1,5 @@
 ﻿#ifndef ReleaseVersion
-#define ReleaseVersion "0.1.5"
+#define ReleaseVersion "0.1.6"
 #endif
 #define Name "ASIO Link Pro X"
 #define DriverId "{{7A8E54F6-FD54-4464-91E0-E84B6B5FB0AC}"
