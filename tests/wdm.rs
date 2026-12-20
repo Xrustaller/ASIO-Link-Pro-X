@@ -115,8 +115,7 @@ fn latency_frames_preserve_sign_and_truncate() {
     assert!(Profile::parse(raw).unwrap().wdm_offsets(2, 48000).is_none());
 }
 
-fn mic_bus(speakers: bool) -> Bus {
-    use asio_link_core::oas::{Profile, Route};
+fn empty_profile() -> asio_link_core::oas::Profile {
     let mut raw = vec![0u8; 5 * 0x8128];
     for (i, b) in raw.chunks_exact_mut(0x8128).enumerate() {
         for (dst, val) in b
@@ -126,7 +125,14 @@ fn mic_bus(speakers: bool) -> Bus {
             dst.copy_from_slice(&val.to_le_bytes());
         }
     }
-    let mut p = Profile::parse(raw).unwrap();
+    asio_link_core::oas::Profile::parse(raw).unwrap()
+}
+fn mic_bus(speakers: bool) -> Bus {
+    mic_bus_for(speakers, LegacyDeviceLayout::SixteenStereo)
+}
+fn mic_bus_for(speakers: bool, layout: LegacyDeviceLayout) -> Bus {
+    use asio_link_core::oas::Route;
+    let mut p = empty_profile();
     for c in 0..2 {
         p.set(Route {
             group: 3,
@@ -147,7 +153,7 @@ fn mic_bus(speakers: bool) -> Bus {
         })
         .unwrap();
     }
-    let mut bus = Bus::new(LegacyDeviceLayout::SixteenStereo, &p, 4, 48000, 32).unwrap();
+    let mut bus = Bus::new(layout, &p, 4, 48000, 32).unwrap();
     bus.use_native_packets();
     bus
 }
@@ -286,4 +292,121 @@ fn mix_reports_overload_before_clamping_only_on_delivered_channels() {
     assert_eq!(&bus.capture_peaks()[2..4], &[1.5, 1.]);
     bus.write(&[0.; 128], &driver, 0, |_| None).unwrap();
     assert_eq!(bus.capture_peaks(), &[0.; 32]);
+}
+
+fn transfer(
+    bus: &mut Bus,
+    direction: Direction,
+    reply: impl FnOnce(&mut [u8]) -> Option<usize>,
+) -> Outcome {
+    match direction {
+        Direction::Read => bus.read(&mut [0.; 128], &mut [0.; 128], 0, reply),
+        Direction::Write => bus.write(&[0.; 128], &[0.; 128], 0, reply),
+    }
+    .unwrap()
+}
+
+fn reported(b: &mut [u8]) -> Option<usize> {
+    b[0x1c8..0x1cc].copy_from_slice(&1u32.to_le_bytes());
+    Some(RESPONSE)
+}
+
+#[test]
+fn sustained_packet_errors_accumulate_per_direction() {
+    for direction in [Direction::Read, Direction::Write] {
+        let other = if direction == Direction::Read {
+            Direction::Write
+        } else {
+            Direction::Read
+        };
+        for layout in [
+            LegacyDeviceLayout::SixteenStereo,
+            LegacyDeviceLayout::FourEightChannel,
+        ] {
+            for alternate in [false, true] {
+                let mut bus = mic_bus_for(true, layout);
+                for i in 1..=36_000 {
+                    let missing = alternate && i % 2 == 0;
+                    let outcome = transfer(&mut bus, direction, |b| {
+                        if missing {
+                            None
+                        } else {
+                            reported(b)
+                        }
+                    });
+                    assert_eq!(
+                        outcome,
+                        if missing {
+                            Outcome::Failed
+                        } else {
+                            Outcome::Reported(1)
+                        }
+                    );
+                    // Successful transfers in the opposite direction cannot hide a fault.
+                    assert_eq!(
+                        transfer(&mut bus, other, |_| Some(RESPONSE)),
+                        Outcome::Complete
+                    );
+                    assert_eq!(
+                        bus.disconnected(),
+                        i >= 24_000,
+                        "{direction:?}, alternate={alternate}, block {i}"
+                    );
+                }
+                assert_eq!(
+                    transfer(&mut bus, direction, |_| Some(RESPONSE)),
+                    Outcome::Complete
+                );
+                assert!(!bus.disconnected());
+            }
+        }
+    }
+}
+
+#[test]
+fn disabling_mix_clears_the_write_fault() {
+    let mut bus = mic_bus(true);
+    for _ in 0..24_000 {
+        transfer(&mut bus, Direction::Write, reported);
+    }
+    assert!(bus.disconnected());
+    let mut idle = Routing::prepare(&empty_profile(), 48000).unwrap();
+    bus.swap_routing(&mut idle).unwrap();
+    assert_eq!(
+        transfer(&mut bus, Direction::Write, |_| unreachable!()),
+        Outcome::Deferred
+    );
+    assert!(!bus.disconnected());
+}
+
+#[test]
+fn device_status_and_isolated_packet_errors_do_not_restart_audio() {
+    for direction in [Direction::Read, Direction::Write] {
+        let mut bus = mic_bus(true);
+        assert_eq!(
+            transfer(&mut bus, direction, reported),
+            Outcome::Reported(1)
+        );
+        assert_eq!(
+            transfer(&mut bus, direction, |_| Some(RESPONSE)),
+            Outcome::Complete
+        );
+        for code in [
+            0u32, 2, 3, 4, 5, 0x80000000, 0x80000003, 0x80000067, 0x80000068,
+        ] {
+            for _ in 0..24_001 {
+                let outcome = transfer(&mut bus, direction, |b| {
+                    if code == 0x80000000 {
+                        mix_reply(b, 44100);
+                        b[0x48c] = 1;
+                        b[0x250..0x254].copy_from_slice(&44100u32.to_le_bytes());
+                    }
+                    b[0x188..0x18c].copy_from_slice(&code.to_le_bytes());
+                    Some(RESPONSE)
+                });
+                assert_eq!(outcome, Outcome::Complete);
+            }
+            assert!(!bus.disconnected(), "{direction:?}, status {code:#x}");
+        }
+    }
 }

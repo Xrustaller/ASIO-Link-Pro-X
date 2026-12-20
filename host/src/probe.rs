@@ -71,6 +71,8 @@ unsafe extern "system" fn sizes(
     0
 }
 thread_local! {
+    #[cfg(test)]
+    static FAILED_TRANSFER: Cell<Option<u8>> = const { Cell::new(None) };
     static INPUT:Cell<Option<[i16;F]>>=const{Cell::new(None)};
     static PAUSED:Cell<bool>=const{Cell::new(false)};
     static SPEAKER:Cell<usize>=const{Cell::new(N)};
@@ -90,6 +92,10 @@ impl vad::Port for MemoryPort {
             vad::START | vad::STOP | vad::DETACH => return Ok(0),
             vad::TRANSFER if b.len() == HEADER + N * self.1 * 4 => (),
             _ => return Err(vad::Fault::Packet),
+        }
+        #[cfg(test)]
+        if FAILED_TRANSFER.get() == Some(b[16]) {
+            b[0x1c8..0x1cc].copy_from_slice(&1u32.to_le_bytes());
         }
         let offset = |ch: usize| HEADER + ch / 2 * self.1 * 8 + ch % 2 * 2;
         // ASIOVADPRO returns stream status and both format tables on writes too.
@@ -410,4 +416,32 @@ pub(crate) fn check_tool() {
     let next = probe.stream().poll().unwrap().timing;
     assert_eq!(next.clients, 0);
     assert_eq!(next.max_clients, timing.clients);
+
+    // Keep callbacks and the opposite direction healthy throughout the fault.
+    profile
+        .set(asio_link_core::oas::Route {
+            group: 2,
+            bank: 0,
+            row: 0,
+            column: 0,
+            level: 256,
+        })
+        .unwrap();
+    let copy = || Profile::parse(profile.bytes().to_vec()).unwrap();
+    probe.update(copy()).unwrap();
+    for direction in [0, 1] {
+        FAILED_TRANSFER.set(Some(direction));
+        for _ in 1..96_000 / F {
+            probe.silence().unwrap();
+        }
+        assert!(!probe.stream().poll_for_restart(None).unwrap().0.reset);
+        probe.silence().unwrap();
+        let activity = probe.stream().poll_for_restart(None).unwrap().0;
+        assert_eq!(activity.reset_reason, Some(ResetReason::Wdm));
+        FAILED_TRANSFER.set(None);
+        probe = probe.reopen(copy()).unwrap();
+        assert_eq!(probe.measure(32).unwrap()[0], 1.);
+        assert!(probe.measure(64).unwrap()[64] > 0.99);
+        assert!(!probe.stream().poll().unwrap().reset);
+    }
 }

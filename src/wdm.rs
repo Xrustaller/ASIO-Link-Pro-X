@@ -4,6 +4,9 @@ use crate::LegacyDeviceLayout;
 pub const HEADER: usize = 0x54c;
 pub const RESPONSE: usize = 0x3c4;
 const STATUS: usize = 0x188;
+// The SYS response reserves 16 status words even with the 4x8 layout.
+// The following word belongs to the whole transfer, not to an endpoint.
+const PACKET_ERROR: usize = STATUS + 16 * 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Read,
@@ -114,11 +117,13 @@ impl Packet {
         if !write && req.mode == 0 && req.flag != 0 {
             return Ok(Outcome::Deferred);
         }
+        // The same buffer serves both directions. Never inherit a previous error.
+        self.put(PACKET_ERROR, 0);
         let Some(len) = send(&mut self.bytes) else {
             self.statuses(0x80000064);
             return Ok(Outcome::Failed);
         };
-        let err = word(&self.bytes, 0x1c8);
+        let err = word(&self.bytes, PACKET_ERROR);
         if err != 0 {
             self.statuses(0x80000066);
             return Ok(Outcome::Reported(err));
@@ -407,15 +412,17 @@ impl Bus {
             true,
             send,
         )?;
-        if outcome == Outcome::Complete {
-            self.failed_frames[usize::from(write)] = 0;
-            self.clock_reset |= self.packet.changed();
-            self.negotiated = true;
-        } else if matches!(outcome, Outcome::Failed | Outcome::Short) {
-            let count = &mut self.failed_frames[usize::from(write)];
-            *count = count.saturating_add(self.frames as u64);
-        } else {
-            self.failed_frames[usize::from(write)] = 0;
+        let failed = &mut self.failed_frames[usize::from(write)];
+        match outcome {
+            Outcome::Complete => {
+                *failed = 0;
+                self.clock_reset |= self.packet.changed();
+                self.negotiated = true;
+            }
+            Outcome::Deferred => *failed = 0,
+            Outcome::Missing | Outcome::Failed | Outcome::Short | Outcome::Reported(_) => {
+                *failed = failed.saturating_add(self.frames as u64);
+            }
         }
         for i in 0..self.packet.devices {
             if outcome == Outcome::Complete && (!write || self.native) {
@@ -552,6 +559,7 @@ impl Bus {
             && self.routing.from_host.is_empty()
             && self.routing.from_driver.is_empty()
         {
+            self.failed_frames[1] = 0;
             self.monitor.streams[1].fill(StreamStatus::default());
             return Ok(Outcome::Deferred);
         }
