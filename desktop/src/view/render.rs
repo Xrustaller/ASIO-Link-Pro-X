@@ -1,4 +1,17 @@
 use super::*;
+pub(crate) fn asio_status(a: &App) -> (&'static str, u32) {
+    let Some(l) = &a.live else {
+        return (asio_link_host::tr!(ASIO_STOPPED), DIM);
+    };
+    if let Some(reason) = l.waiting() {
+        (reason, 0xffc460)
+    } else if l.started {
+        (if l.wdm { "● ASIO + WDM" } else { "● ASIO" }, MINT)
+    } else {
+        (asio_link_host::tr!(ASIO_READY), DIM)
+    }
+}
+
 fn meter_height(peak: f32, height: i32) -> i32 {
     (peak.clamp(0., 1.) * height as f32).round() as i32
 }
@@ -572,12 +585,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
     } else {
         w - 16
     };
-    let (state, ink) = match a.live.as_ref() {
-        Some(l) if l.waiting().is_some() => (l.waiting().unwrap(), 0xffc460),
-        Some(l) if l.started => (if l.wdm { "● ASIO + WDM" } else { "● ASIO" }, MINT),
-        Some(_) => (asio_link_host::tr!(ASIO_READY), DIM),
-        None => (asio_link_host::tr!(ASIO_STOPPED), DIM),
-    };
+    let (state, ink) = asio_status(a);
     d.label((17, h - 44, right - 153, h), &status, status_ink, 0, false);
     d.label((right - 145, h - 44, right, h), state, ink, 1, true);
 }

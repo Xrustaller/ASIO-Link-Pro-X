@@ -52,11 +52,42 @@ pub unsafe fn caption(w: HWND) {
 }
 thread_local! { static ITEMS: RefCell<Vec<String>> = const {RefCell::new(Vec::new())}; }
 pub unsafe fn popup(w: HWND, items: Vec<String>) -> Option<usize> {
+    popup_with_header(w, items, 0)
+}
+pub unsafe fn popup_with_header(w: HWND, items: Vec<String>, header_len: usize) -> Option<usize> {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    popup_at(w, items, pt)
+    popup_impl(w, items, pt, header_len)
 }
 pub unsafe fn popup_at(w: HWND, items: Vec<String>, pt: POINT) -> Option<usize> {
+    popup_impl(w, items, pt, 0)
+}
+unsafe fn append_items(m: HMENU, items: &[String], header_len: usize) {
+    for (i, s) in items.iter().enumerate() {
+        if s.is_empty() {
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            continue;
+        }
+        let flags = if i < header_len {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(m, flags, i + 1, &HSTRING::from(s.replace('&', "&&")));
+        let _ = SetMenuItemInfoW(
+            m,
+            i as u32,
+            true,
+            &MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE,
+                fType: MFT_OWNERDRAW,
+                ..Default::default()
+            },
+        );
+    }
+}
+unsafe fn popup_impl(w: HWND, items: Vec<String>, pt: POINT, header_len: usize) -> Option<usize> {
     if items.is_empty() {
         return None;
     }
@@ -71,24 +102,7 @@ pub unsafe fn popup_at(w: HWND, items: Vec<String>, pt: POINT) -> Option<usize> 
             ..Default::default()
         },
     );
-    for (i, s) in items.iter().enumerate() {
-        if s.is_empty() {
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-            continue;
-        }
-        let _ = AppendMenuW(m, MF_STRING, i + 1, &HSTRING::from(s.replace('&', "&&")));
-        let _ = SetMenuItemInfoW(
-            m,
-            i as u32,
-            true,
-            &MENUITEMINFOW {
-                cbSize: size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_FTYPE,
-                fType: MFT_OWNERDRAW,
-                ..Default::default()
-            },
-        );
-    }
+    append_items(m, &items, header_len);
     let old = ITEMS.replace(items);
     let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, None, w, None).0;
     ITEMS.replace(old);
@@ -424,6 +438,24 @@ unsafe extern "system" fn combo(
 
 #[cfg(test)]
 pub unsafe fn test_menu(w: HWND) {
+    let menu = CreatePopupMenu().unwrap();
+    append_items(
+        menu,
+        &[
+            "Title".into(),
+            "Status".into(),
+            String::new(),
+            "Open".into(),
+        ],
+        2,
+    );
+    assert_eq!(GetMenuItemCount(Some(menu)), 4);
+    for i in [0, 1, 3] {
+        let flags = GetMenuState(menu, i, MF_BYPOSITION);
+        assert_ne!(flags, u32::MAX);
+        assert_eq!(flags & (MF_GRAYED | MF_DISABLED).0 != 0, i < 2);
+    }
+    DestroyMenu(menu).unwrap();
     let old = ITEMS.replace(vec!["ASIO DRIVER IN".into()]);
     let mut m = MEASUREITEMSTRUCT {
         CtlType: ODT_MENU,

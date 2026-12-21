@@ -2,7 +2,7 @@ mod layout;
 mod render;
 #[cfg(test)]
 pub use render::draw;
-pub(crate) use render::{draw_frame, meter_cells};
+pub(crate) use render::{asio_status, draw_frame, meter_cells};
 
 use crate::model::*;
 pub(crate) mod about;

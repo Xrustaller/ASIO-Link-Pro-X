@@ -145,7 +145,7 @@ pub fn labels() -> (String, String, bool) {
         format!("v{CURRENT} · {status}")
     };
     let button = if let Some(tag) = available() {
-        format!("{} {tag} · GitHub", tr!(OPEN_UPDATE))
+        format!("{} {tag} · GitHub", tr!(OPEN_ACTION))
     } else if state == State::Checking {
         tr!(CHECKING).into()
     } else {

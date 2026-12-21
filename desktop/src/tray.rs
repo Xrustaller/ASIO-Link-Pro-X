@@ -59,6 +59,28 @@ pub unsafe fn remove(win: HWND) {
         let _ = Shell_NotifyIconW(NIM_DELETE, &data(win));
     }
 }
+const HEADER_ROWS: usize = 2;
+const OPEN: usize = HEADER_ROWS + 1; // separator
+const EXIT: usize = OPEN + 1;
+
+fn menu_items() -> Vec<String> {
+    let mut items = vec![
+        daw::title().to_string_lossy(),
+        app(|a| asio_status(a).0.into()),
+        String::new(),
+        asio_link_host::tr!(OPEN_ACTION).into(),
+    ];
+    if app(|a| a.daw.is_none()) {
+        items.push(asio_link_host::tr!(EXIT).into());
+    }
+    items
+}
+
+unsafe fn open(win: HWND) {
+    let _ = ShowWindow(win, SW_RESTORE);
+    let _ = SetForegroundWindow(win);
+}
+
 pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     if (msg >= 0xc000 && msg == CREATED.with(|m| *m)) || (msg == WM_TIMER && wp.0 == RETRY) {
         install(win);
@@ -82,19 +104,22 @@ pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             if IsWindowVisible(win).as_bool() && !IsIconic(win).as_bool() {
                 let _ = ShowWindow(win, SW_HIDE);
             } else {
-                let _ = ShowWindow(win, SW_RESTORE);
-                let _ = SetForegroundWindow(win);
+                open(win);
             }
         }
-        WM_RBUTTONDOWN if app(|a| a.daw.is_none()) => {
+        WM_RBUTTONUP => {
             let _ = SetForegroundWindow(win);
-            let exit = theme::popup(win, vec![asio_link_host::tr!(EXIT).into()]).is_some();
+            let action = theme::popup_with_header(win, menu_items(), HEADER_ROWS);
             let _ = PostMessageW(Some(win), WM_NULL, WPARAM(0), LPARAM(0));
-            if exit {
-                if app(|a| a.dirty()) {
-                    let _ = ShowWindow(win, SW_RESTORE);
+            match action {
+                Some(OPEN) => open(win),
+                Some(EXIT) if app(|a| a.daw.is_none()) => {
+                    if app(|a| a.dirty()) {
+                        open(win);
+                    }
+                    let _ = PostMessageW(Some(win), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
-                let _ = PostMessageW(Some(win), WM_CLOSE, WPARAM(0), LPARAM(0));
+                _ => {}
             }
         }
         _ => {}
@@ -104,6 +129,14 @@ pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
 
 #[cfg(test)]
 pub(super) unsafe fn check_caption_close(win: HWND) {
+    let items = menu_items();
+    assert_eq!(
+        items[0],
+        concat!("ASIO Link Pro X v", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(items[1], asio_link_host::tr!(ASIO_STOPPED));
+    assert_eq!(items[OPEN], asio_link_host::tr!(OPEN_ACTION));
+    assert_eq!(items[EXIT], asio_link_host::tr!(EXIT));
     // The test desktop has no Explorer. Simulate an installed icon for this window.
     let close = WPARAM(SC_CLOSE as usize);
     assert!(!handle(win, WM_SYSCOMMAND, close, LPARAM(0)));
@@ -112,6 +145,15 @@ pub(super) unsafe fn check_caption_close(win: HWND) {
     assert!(IsWindow(Some(win)).as_bool());
     assert!(!IsWindowVisible(win).as_bool());
     OWNER.set(HWND::default());
+}
+
+#[cfg(test)]
+pub(super) fn check_hosted_menu() {
+    let items = menu_items();
+    let exe = std::env::current_exe().unwrap();
+    assert!(items[0].ends_with(exe.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(items[1], app(|a| asio_status(a).0));
+    assert_eq!(&items[OPEN..], &[asio_link_host::tr!(OPEN_ACTION)]);
 }
 
 #[cfg(test)]

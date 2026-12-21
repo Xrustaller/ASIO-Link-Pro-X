@@ -476,6 +476,7 @@ fn desktop_roundtrip() {
                 .unwrap();
             assert!(!button.3 && button.2.contains("DAW"));
         });
+        tray::check_hosted_menu();
         action(win, Action::Audio);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             let path = PathBuf::from(path);
