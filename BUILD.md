@@ -66,9 +66,9 @@ Packaging does not install the driver or change Windows settings. Both installer
 ## GitHub Actions
 
 - Pushes to `master` or `main`, pull requests and manual runs from **Actions → Windows x64 → Run workflow** produce a build artifact.
-- Pushing a tag such as `v0.4.1` runs the same checks and publishes the installer, ZIP and checksums to GitHub Releases. The release job needs write access to repository contents. GitHub provides the token automatically.
+- Pushing a tag such as `v0.5.0` runs the same checks and publishes the installer, ZIP and checksums to GitHub Releases. The release job needs write access to repository contents. GitHub provides the token automatically.
 - Before publishing, the build verifies the SYS, CAT and INF files for both drivers inside the compiled installer. Missing or mismatched files fail the build.
 
 All four packages share the version in `[workspace.package]` in the root [Cargo.toml](Cargo.toml). After changing the version, run `cargo metadata --format-version 1 > $null` to update `Cargo.lock`. Include both files in the release revision.
 
-The EXE, DLL and installer use the package version. The tag must match that version with a leading `v`. To check the current tag locally, run `./package-desktop.ps1 -Tag v0.4.1`.
+The EXE, DLL and installer use the package version. The tag must match that version with a leading `v`. To check the current tag locally, run `./package-desktop.ps1 -Tag v0.5.0`.
