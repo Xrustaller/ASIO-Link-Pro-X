@@ -36,12 +36,8 @@ fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 unsafe fn layout(win: HWND) -> (Layout, i32, i32) {
     let mut r = RECT::default();
     let _ = GetClientRect(win, &mut r);
-    let dpi = GetDpiForWindow(win).max(96) as i32;
     (
-        Layout {
-            w: (r.right * 96 / dpi).max(1000),
-            h: (r.bottom * 96 / dpi).max(628),
-        },
+        Layout::for_client(r.right, r.bottom, GetDpiForWindow(win) as i32),
         r.right.max(1),
         r.bottom.max(1),
     )
@@ -76,13 +72,8 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     };
     let mouse = || {
         let (l, w, h) = layout(win);
-        (
-            l,
-            (
-                (lp.0 as i16 as i32) * l.w / w,
-                ((lp.0 >> 16) as i16 as i32) * l.h / h,
-            ),
-        )
+        let client = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+        (l, l.logical_point(client, w, h))
     };
     if matches!(
         msg,

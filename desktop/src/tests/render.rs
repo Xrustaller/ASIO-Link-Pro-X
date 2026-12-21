@@ -5,7 +5,7 @@ pub(crate) unsafe fn preview(win: HWND, path: PathBuf) {
 pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
     capture_size(win, path, is_dialog, (1180, 704))
 }
-pub(super) unsafe fn capture_size(win: HWND, path: PathBuf, is_dialog: bool, size: (i32, i32)) {
+unsafe fn capture_size(win: HWND, path: PathBuf, is_dialog: bool, size: (i32, i32)) {
     let (w, h) = if is_dialog {
         let mut r = RECT::default();
         GetWindowRect(win, &mut r).unwrap();
@@ -31,15 +31,7 @@ pub(super) unsafe fn capture_size(win: HWND, path: PathBuf, is_dialog: bool, siz
             )),
         );
     } else {
-        surface::draw_scaled(
-            dc,
-            Layout {
-                w: w.max(1000),
-                h: h.max(628),
-            },
-            w,
-            h,
-        );
+        surface::draw_scaled(dc, Layout::for_client(w, h, 96), w, h);
     }
     let _ = SelectObject(dc, old);
     let mut info = BITMAPINFO::default();
@@ -81,6 +73,47 @@ pub(super) unsafe fn capture_size(win: HWND, path: PathBuf, is_dialog: bool, siz
     let _ = DeleteDC(dc);
     ReleaseDC(Some(win), screen);
 }
+pub(super) unsafe fn localized_preview(win: HWND, path: PathBuf) {
+    let previous = asio_link_host::english();
+    let english = path.with_file_name(format!(
+        "{}-en.bmp",
+        path.file_stem().unwrap().to_string_lossy()
+    ));
+    asio_link_host::set_english(false);
+    preview(win, path);
+    asio_link_host::set_english(true);
+    preview(win, english);
+    asio_link_host::set_english(previous);
+}
+
+pub(super) unsafe fn daw_previews(win: HWND, path: PathBuf) {
+    let saved = app(|a| {
+        let old = (
+            a.prefs.clone(),
+            a.driver,
+            a.path.clone(),
+            std::mem::take(&mut a.note),
+        );
+        a.prefs.network = false;
+        a.prefs.looper = false;
+        a.prefs.net2 = false;
+        a.driver = a
+            .drivers
+            .iter()
+            .find(|driver| driver.name == "UMC ASIO Driver")
+            .or_else(|| a.drivers.first())
+            .map(|driver| driver.id);
+        a.path = Some("Demo.OAS".into());
+        old
+    });
+    capture_size(win, path.with_file_name("compact.bmp"), false, (924, 531));
+    preview(win, path.with_file_name("normal.bmp"));
+    let channels = app(|a| std::mem::replace(&mut a.channels, 64));
+    capture_size(win, path.with_file_name("compact64.bmp"), false, (924, 531));
+    localized_preview(win, path.with_file_name("normal64.bmp"));
+    app(|a| a.channels = channels);
+    app(|a| (a.prefs, a.driver, a.path, a.note) = saved);
+}
 pub(super) unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(HDC)) {
     let screen = GetDC(Some(win));
     let dc = CreateCompatibleDC(Some(screen));
@@ -96,18 +129,19 @@ pub(super) unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(H
 fn compact_channel_hit_targets() {
     let mut a = App::example();
     a.channels = 64;
-    let layout = Layout { w: 1000, h: 628 };
+    let (w, h) = (924, 531);
+    let layout = Layout::for_client(w, h, 96);
     for expanded in [false, true] {
         a.prefs.network = expanded;
         for g in [6, 7] {
             for i in 0..64 {
                 let p = Pin(g, i);
                 let (l, t, r, b) = layout.cell(p, &a);
-                let x = (l + r) * 924 / 2000;
-                let y = (t + b) * 531 / 1256;
+                let x = (l + r) * w / (2 * layout.w);
+                let y = (t + b) * h / (2 * layout.h);
                 for dx in -4..=4 {
                     assert_eq!(
-                        layout.pin(((x + dx) * 1000 / 924, y * 628 / 531), &a),
+                        layout.pin(layout.logical_point((x + dx, y), w, h), &a),
                         Some(p)
                     );
                 }

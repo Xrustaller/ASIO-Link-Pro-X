@@ -236,10 +236,7 @@ fn desktop_roundtrip() {
         });
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             let path = PathBuf::from(path);
-            preview(win, path.with_file_name("looper.bmp"));
-            asio_link_host::set_english(true);
-            preview(win, path.with_file_name("looper-en.bmp"));
-            asio_link_host::set_english(false);
+            localized_preview(win, path.with_file_name("looper.bmp"));
         }
         app(|a| a.channels = 64);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
@@ -409,7 +406,7 @@ fn desktop_roundtrip() {
         });
         if let Some(p) = std::env::var_os("ASIO_PREVIEW") {
             let path = PathBuf::from(p);
-            preview(win, path.clone());
+            localized_preview(win, path.clone());
             let prefs = app(|a| {
                 let prefs = a.prefs.clone();
                 a.prefs.network = false;
@@ -418,7 +415,7 @@ fn desktop_roundtrip() {
                 a.sync_tabs();
                 prefs
             });
-            preview(win, path.with_file_name("no-tabs.bmp"));
+            localized_preview(win, path.with_file_name("no-tabs.bmp"));
             app(|a| {
                 a.prefs = prefs;
                 a.sync_tabs();
@@ -482,32 +479,7 @@ fn desktop_roundtrip() {
         action(win, Action::Audio);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             let path = PathBuf::from(path);
-            let saved = app(|a| {
-                let old = (
-                    a.prefs.clone(),
-                    a.driver,
-                    a.path.clone(),
-                    std::mem::take(&mut a.note),
-                );
-                a.prefs.network = false;
-                a.prefs.looper = false;
-                a.prefs.net2 = false;
-                a.driver = a
-                    .drivers
-                    .iter()
-                    .find(|driver| driver.name == "UMC ASIO Driver")
-                    .or_else(|| a.drivers.first())
-                    .map(|driver| driver.id);
-                a.path = Some("Demo.OAS".into());
-                old
-            });
-            capture_size(win, path.with_file_name("compact.bmp"), false, (924, 531));
-            preview(win, path.with_file_name("normal.bmp"));
-            let channels = app(|a| std::mem::replace(&mut a.channels, 64));
-            capture_size(win, path.with_file_name("compact64.bmp"), false, (924, 531));
-            preview(win, path.with_file_name("normal64.bmp"));
-            app(|a| a.channels = channels);
-            app(|a| (a.prefs, a.driver, a.path, a.note) = saved);
+            daw_previews(win, path);
         }
         tool::managed_dialog_test(win);
         app(|a| {

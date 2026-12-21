@@ -3,7 +3,6 @@ mod preferences;
 use preferences::{common_bytes, flag_id};
 pub use preferences::{Prefs, Snapshot};
 mod layout;
-use layout::layout;
 mod status;
 use status::refresh;
 #[cfg(test)]
@@ -241,7 +240,7 @@ pub unsafe fn update_controls(w: HWND) {
 }
 unsafe fn translate(w: HWND) {
     update_controls(w);
-    layout(Some(w));
+    layout::translate(w);
     let pick = selected(w, 10);
     driver_list(w, Some(pick));
     send(w, 15, CB_SETCURSEL, asio_link_host::english() as usize, 0);
@@ -641,7 +640,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
             let version = vad_version::installed();
             let _ = SetDlgItemTextW(
                 w,
-                92,
+                layout::VAD_HEADER.into(),
                 &HSTRING::from(format!("ASIOVADPRO {}   /   WDM", version.label())),
             );
             let mut p = app(|a| a.prefs.clone());
@@ -733,7 +732,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
     }
 }
 unsafe fn create(main: HWND) -> windows::core::Result<HWND> {
-    let data = layout(None);
+    let data = layout::template();
     let w = CreateDialogIndirectParamW(
         None,
         data.as_ptr().cast(),

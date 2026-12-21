@@ -1,5 +1,15 @@
 use super::*;
 impl Layout {
+    pub(crate) fn for_client(w: i32, h: i32, dpi: i32) -> Self {
+        let scale = dpi.max(96);
+        Self {
+            w: (w * 96 / scale).max(1000),
+            h: (h * 96 / scale).max(628),
+        }
+    }
+    pub(crate) fn logical_point(self, (x, y): Pt, w: i32, h: i32) -> Pt {
+        (x * self.w / w, y * self.h / h)
+    }
     pub fn route_menu(self, xy: Pt, a: &App) -> bool {
         a.preview.is_none()
             && !a.routes.is_empty()
