@@ -13,7 +13,7 @@
 **Xrustaller** developed the Rust port with assistance from **GPT-6.3 Astra**. The original ASIO Link Pro was developed by John Shield / O Deus Audio.
 
 ![ASIO Link Pro X with 32 channels and the NETWORK tab open](docs/routing.png)
-*Example routes in v0.3.0. New profiles start with no connections.*
+*Example routes in v0.4.0. New profiles start with no connections.*
 
 ## Features
 
@@ -26,14 +26,32 @@
 ## Getting started
 
 1. Download the [x64 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) to register the ASIO DLL for your DAW. The ZIP lets you run the application without registration.
-2. Open **Menu** (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **ASIO + ASIOVADPRO**.
+2. Open **Menu** (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **Enable ASIOVADPRO**.
 3. Choose the input and output channel counts and select **Apply**.
 4. For standalone use, select **Start**. To use a DAW, select **ASIO Link Pro X** in its audio settings. The DAW then controls when ASIO starts and stops.
 5. Use the profile menu to create or open a profile. Drag between channels to connect them. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
 
+## Main window
+
+| Control | What it does |
+| --- | --- |
+| **Menu** (F4) | Select the driver, sample rate, buffer size, channel counts and engine mode. The right column contains startup options, language, audio tests and updates. |
+| **Tools** | Test routes while ASIO is stopped. While running, open the driver control panel or view ASIO clients. WDM diagnostics are available with ASIOVADPRO enabled. |
+| **● / ■** | Click the red circle to record FLAC. Click the square on the red button to stop recording. |
+| **DAW** | The host controls the audio session. Release the driver in the DAW to stop ASIO. |
+
+With 64 inputs and outputs selected, all channels fit in a single view. Labels retain a minimum font size in compact windows. The audio interface driver determines how many physical inputs appear in **ASIO DRIVER IN**.
+
+<details>
+<summary>64 inputs and 64 outputs under DAW control</summary>
+
+![Demo profile with 64 ASIO inputs and outputs](docs/channels64.png)
+
+</details>
+
 ## DAW engine modes
 
-By default, the engine and patchbay run in a separate process. To host both in your DAW, enable **Menu → Run engine inside DAW** and restart the DAW. Standalone operation stays separate. Both modes use the same profiles and routing.
+By default, the engine and patchbay run in a separate process. To host both in your DAW, enable **Menu → ASIO driver and engine → Run engine inside DAW** and restart the DAW. Standalone operation stays separate. Both modes use the same profiles and routing.
 
 In embedded mode the primary DAW receives the mix directly on the ASIO thread. A slow DAW callback delays the entire block. Keep the separate process for isolation from DAW stalls. Invited clients use buffered communication in both modes and disconnect when the primary session ends.
 
@@ -49,7 +67,7 @@ If the installer includes both driver versions, **2016 (2.4.3.1)** is the defaul
 
 - A red border marks a peak above 0 dBFS. A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Tools → WDM diagnostics**.
 - In **Menu → Monitoring**, check processing times, period overruns and missed client blocks. If you hear crackling with a small buffer, try a larger buffer in the ASIO control panel.
-- Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately in **Menu**. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
+- Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately under **Menu → Routing tabs**. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
 
 <details>
 <summary>LOOPER routing example</summary>
@@ -69,7 +87,7 @@ If the installer includes both driver versions, **2016 (2.4.3.1)** is the defaul
 
 **×** hides the main window in the system tray. Click the tray icon to restore it. Double-click the title bar to maximize or restore the window. To quit in standalone mode, choose **Menu → Exit**. When a DAW controls ASIO, **Close menu** leaves the session running.
 
-By default, the app checks GitHub for updates at startup. In **Menu**, you can clear **Check for updates at startup** or run a manual check. You install updates manually.
+By default, the app checks GitHub for updates at startup. Under **Menu → Updates**, you can clear **Check for updates at startup** or run a manual check. You install updates manually.
 
 <details>
 <summary>Menu · F4</summary>
