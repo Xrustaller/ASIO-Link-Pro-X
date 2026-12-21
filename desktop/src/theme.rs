@@ -52,12 +52,27 @@ pub unsafe fn caption(w: HWND) {
 }
 thread_local! { static ITEMS: RefCell<Vec<String>> = const {RefCell::new(Vec::new())}; }
 pub unsafe fn popup(w: HWND, items: Vec<String>) -> Option<usize> {
-    popup_with_header(w, items, 0)
-}
-pub unsafe fn popup_with_header(w: HWND, items: Vec<String>, header_len: usize) -> Option<usize> {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    popup_impl(w, items, pt, header_len)
+    popup_at(w, items, pt)
+}
+
+// Return the command itself so that adding a status line cannot shift the actions.
+pub unsafe fn popup_with_header<T: Copy>(
+    w: HWND,
+    mut header: Vec<String>,
+    commands: &[(T, &str)],
+) -> Option<T> {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let header_len = header.len();
+    header.push(String::new());
+    let first_command = header.len();
+    header.extend(commands.iter().map(|(_, label)| String::from(*label)));
+    let row = popup_impl(w, header, pt, header_len)?;
+    commands
+        .get(row.checked_sub(first_command)?)
+        .map(|&(cmd, _)| cmd)
 }
 pub unsafe fn popup_at(w: HWND, items: Vec<String>, pt: POINT) -> Option<usize> {
     popup_impl(w, items, pt, 0)

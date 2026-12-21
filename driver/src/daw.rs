@@ -98,6 +98,54 @@ unsafe fn setup_query(win: HWND, msg: u32, arg: isize) -> Option<usize> {
     (sent.0 != 0).then_some(value)
 }
 
+unsafe fn dialog_owner(owner: Ptr) -> Option<HWND> {
+    let mut pid = 0;
+    let parent = HWND(owner);
+    (!owner.is_null()
+        && GetWindowThreadProcessId(parent, Some(&mut pid)) != 0
+        && pid == std::process::id())
+    .then_some(parent)
+}
+
+// Once BEGIN succeeds, the mixer and its settings are disabled until START or CANCEL.
+unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<()> {
+    let wdm = match setup_query(win, invite::BEGIN_DAW_SETUP, 0) {
+        Some(invite::CHOOSE_ASIO) => false,
+        Some(invite::CHOOSE_ASIO_WDM) => true,
+        Some(_) => return None,
+        None => {
+            // A timed-out BEGIN may still reach the UI thread.
+            let _ = PostMessageW(Some(win), invite::CANCEL_DAW_SETUP, WPARAM(0), LPARAM(0));
+            return None;
+        }
+    };
+    let selected = setup_query(win, invite::DAW_DRIVER_HALF, 1)
+        .zip(setup_query(win, invite::DAW_DRIVER_HALF, 0))
+        .map(|(hi, lo)| windows::core::GUID::from_u128((hi as u128) << 64 | lo as u128));
+    if let Some((id, wdm)) = asio_desktop::choose_driver(dialog_owner(owner), wdm, selected) {
+        let guid = id.to_u128();
+        let msg = if wdm {
+            invite::START_DAW_WDM
+        } else {
+            invite::START_DAW
+        };
+        if PostMessageW(
+            Some(win),
+            msg,
+            WPARAM((guid >> 64) as usize),
+            LPARAM(guid as isize),
+        )
+        .is_ok()
+        {
+            return Some(());
+        }
+    }
+    if setup_query(win, invite::CANCEL_DAW_SETUP, 0).is_none() {
+        let _ = PostMessageW(Some(win), invite::CANCEL_DAW_SETUP, WPARAM(0), LPARAM(0));
+    }
+    None
+}
+
 unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     if let Ok(inv) = Invite::daw() {
         return Some(inv);
@@ -128,8 +176,9 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
                 .ok()?,
         )
     };
+    const HARDWARE_TIMEOUT: Duration = Duration::from_secs(3);
     // Bound the hardware wait separately from the interactive first-run dialog.
-    let mut until = Instant::now() + Duration::from_secs(3);
+    let mut until = Instant::now() + HARDWARE_TIMEOUT;
     let mut submitted = false;
     while Instant::now() < until {
         if let Ok(inv) = Invite::daw() {
@@ -140,60 +189,9 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
             let state = GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup")).0 as usize;
             match state {
                 invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM if !submitted => {
-                    let Some(state) = setup_query(win, invite::BEGIN_DAW_SETUP, 0) else {
-                        // A timed-out message may still be dispatched by the UI thread.
-                        let _ =
-                            PostMessageW(Some(win), invite::CANCEL_DAW_SETUP, WPARAM(0), LPARAM(0));
-                        return None;
-                    };
-                    if !matches!(state, invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM) {
-                        return None;
-                    }
-                    let selected = setup_query(win, invite::DAW_DRIVER_HALF, 1)
-                        .zip(setup_query(win, invite::DAW_DRIVER_HALF, 0))
-                        .map(|(hi, lo)| {
-                            windows::core::GUID::from_u128((hi as u128) << 64 | lo as u128)
-                        });
-                    let parent = HWND(owner);
-                    let mut pid = 0;
-                    let parent = (!owner.is_null()
-                        && GetWindowThreadProcessId(parent, Some(&mut pid)) != 0
-                        && pid == std::process::id())
-                    .then_some(parent);
-                    let Some((id, wdm)) = asio_desktop::choose_driver(
-                        parent,
-                        state == invite::CHOOSE_ASIO_WDM,
-                        selected,
-                    ) else {
-                        if setup_query(win, invite::CANCEL_DAW_SETUP, 0).is_none() {
-                            let _ = PostMessageW(
-                                Some(win),
-                                invite::CANCEL_DAW_SETUP,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                        return None;
-                    };
-                    let guid = id.to_u128();
-                    let msg = if wdm {
-                        invite::START_DAW_WDM
-                    } else {
-                        invite::START_DAW
-                    };
-                    if PostMessageW(
-                        Some(win),
-                        msg,
-                        WPARAM((guid >> 64) as usize),
-                        LPARAM(guid as isize),
-                    )
-                    .is_err()
-                    {
-                        let _ = setup_query(win, invite::CANCEL_DAW_SETUP, 0);
-                        return None;
-                    }
+                    submit_driver(win, owner)?;
                     submitted = true;
-                    until = Instant::now() + Duration::from_secs(3);
+                    until = Instant::now() + HARDWARE_TIMEOUT;
                 }
                 0 | invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM => (),
                 _ => return Invite::daw().ok(),

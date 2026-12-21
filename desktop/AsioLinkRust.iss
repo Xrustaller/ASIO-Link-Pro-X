@@ -33,16 +33,17 @@ RestartApplications=no
 AllowCancelDuringInstall=yes
 WizardStyle=modern
 
+#ifdef Vad
+#define SetupInfo "setup-info.txt"
+#else
+#define SetupInfo "setup-app.txt"
+#endif
+
 [Languages]
 ; The first entry is the fallback when the Windows UI language is unsupported.
-#ifdef Vad
-Name: "en"; MessagesFile: "compiler:Default.isl,..\locales\en\setup.isl"; InfoBeforeFile: "..\locales\en\setup-info.txt"
-Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,..\locales\ru\setup.isl"; InfoBeforeFile: "..\locales\ru\setup-info.txt"
+Name: "en"; MessagesFile: "compiler:Default.isl,..\locales\en\setup.isl"; InfoBeforeFile: "..\locales\en\{#SetupInfo}"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,..\locales\ru\setup.isl"; InfoBeforeFile: "..\locales\ru\{#SetupInfo}"
 
-#else
-Name: "en"; MessagesFile: "compiler:Default.isl,..\locales\en\setup.isl"; InfoBeforeFile: "..\locales\en\setup-app.txt"
-Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,..\locales\ru\setup.isl"; InfoBeforeFile: "..\locales\ru\setup-app.txt"
-#endif
 [Tasks]
 Name: "resetsettings"; Description: "{cm:Reset}"; Flags: unchecked
 #ifdef Vad

@@ -240,12 +240,15 @@ pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     }
     Ok(())
 }
-unsafe fn request_driver(win: HWND) -> windows::core::Result<()> {
-    let state = if app(|a| a.prefs.wdm) {
+fn picker_state() -> usize {
+    if app(|a| a.prefs.wdm) {
         invite::CHOOSE_ASIO_WDM
     } else {
         invite::CHOOSE_ASIO
-    };
+    }
+}
+unsafe fn request_driver(win: HWND) -> windows::core::Result<()> {
+    let state = picker_state();
     SetPropW(win, w!("AsioLinkProX.NeedsSetup"), Some(HANDLE(state as _)))
 }
 pub unsafe fn begin_setup(win: HWND, pid: usize) -> LRESULT {
@@ -268,11 +271,7 @@ pub unsafe fn begin_setup(win: HWND, pid: usize) -> LRESULT {
         let _ = EnableWindow(menu, false);
     }
     let _ = EnableWindow(win, false);
-    LRESULT(if app(|a| a.prefs.wdm) {
-        invite::CHOOSE_ASIO_WDM
-    } else {
-        invite::CHOOSE_ASIO
-    } as isize)
+    LRESULT(picker_state() as isize)
 }
 
 pub fn driver_half(high: bool) -> LRESULT {
