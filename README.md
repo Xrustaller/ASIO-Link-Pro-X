@@ -59,7 +59,9 @@ In embedded mode a driver crash can also close the DAW. Stop recordings and save
 
 ## ASIOVADPRO and upgrades
 
-If the installer includes both driver versions, **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.
+When upgrading from v0.4.0, select **Reinstall the ASIOVADPRO driver** to install the driver. Leaving it unchecked preserves the current Windows driver configuration.
+
+Starting with v0.4.1, the installer includes both ASIOVADPRO versions. **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.
 
 **Reset ASIO Link Pro X settings** is optional. It backs up preferences under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and resets startup settings and DAW selections. Profile files and recordings are kept.
 

@@ -3,11 +3,13 @@
 param(
     [string[]]$Profiles = @(),
     [string]$VadRoot,
+    [switch]$WithoutVad,
     [string]$Compiler = "$([Environment]::GetFolderPath('ProgramFilesX86'))\Inno Setup 6\ISCC.exe",
     [string]$Tag
 )
 $ErrorActionPreference = 'Stop'
 $paths = foreach ($file in $Profiles) { (Resolve-Path -LiteralPath $file).Path }
+if ($WithoutVad -and ($Tag -or $VadRoot)) { throw '-WithoutVad is only for untagged builds without -VadRoot' }
 if ($VadRoot) { $VadRoot = (Resolve-Path -LiteralPath $VadRoot).Path }
 $oldTarget = $env:CARGO_TARGET_DIR
 Push-Location $PSScriptRoot
@@ -21,10 +23,14 @@ try {
     if ($Tag -and $Tag -cne "v$version") { throw "Expected tag v$version, got $Tag" }
     if (!(Test-Path -LiteralPath $Compiler)) { $Compiler = (Get-Command ISCC.exe).Source }
     $defines = @("/DReleaseVersion=$version")
-    if ($VadRoot) {
+    if (!$WithoutVad) {
+        if (!$VadRoot) {
+            $VadRoot = Join-Path $PSScriptRoot 'vendor/ASIOVADPRO-2.4.4.2-x64'
+            ./fetch-vad.ps1 -Destination $VadRoot
+        }
         $packages = & ./check-vad-package.ps1 -Root $VadRoot -HashesOnly
-        if (@($packages).Count -eq 4) { $defines += "/DLegacyVad=$VadRoot\2016" }
-        elseif (@($packages).Count -ne 2) { throw 'Both ASIOVADPRO layouts required' }
+        if (@($packages).Count -ne 4) { throw 'ASIOVADPRO 2016 and 2017 are required in both layouts' }
+        $defines += "/DLegacyVad=$VadRoot\2016"
         $defines += "/DVad=$VadRoot"
     }
     cargo fmt --all -- --check
@@ -56,6 +62,10 @@ try {
     & $Compiler /Q @defines desktop/AsioLinkRust.iss
     if ($LASTEXITCODE) { throw 'Installer compilation failed' }
     $setup = "$out/ASIO-Link-Pro-X-x64-Setup.exe"
+    if (!$WithoutVad) {
+        python -B tests/installer_vad.py $setup $VadRoot
+        if ($LASTEXITCODE) { throw 'Incomplete ASIOVADPRO installer' }
+    }
     foreach ($file in $setup,"$stage/ASIO Link Pro X.exe","$stage/asio_link_driver.dll") {
         $actual = (Get-Item -LiteralPath $file).VersionInfo.FileVersionRaw.ToString(3)
         if ($actual -ne $version) { throw "Unexpected version $actual in $file" }

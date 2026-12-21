@@ -37,15 +37,9 @@ jobs:
           }
           python -m pip install -r tests/requirements.txt
       - name: Build, test and package
-        env:
-          BUNDLE_VAD: ${{ vars.BUNDLE_VAD }}
         run: |
           $options = @{}
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $options.Tag = $env:GITHUB_REF_NAME }
-          if ($env:BUNDLE_VAD -eq 'true') {
-            $options.VadRoot = Join-Path $env:RUNNER_TEMP 'ASIOVADPRO'
-            ./fetch-vad.ps1 -Destination $options.VadRoot
-          }
           ./package-desktop.ps1 @options
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $notes = "releases/$env:GITHUB_REF_NAME.md"

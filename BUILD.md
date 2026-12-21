@@ -46,14 +46,14 @@ The installer updates existing installations in place and supports reinstalling 
 
 ## Bundle ASIOVADPRO
 
-The default installer omits the WDM driver. To include the 16 × 2 and 4 × 8 layout options, run the following commands.
+The packaging script downloads ASIOVADPRO 2016 and 2017 with both 16 × 2 and 4 × 8 layouts by default. For an untagged local build without drivers, use `./package-desktop.ps1 -WithoutVad`. To prefetch the files and provide the package directory explicitly, run the following commands.
 
 ```powershell
 ./fetch-vad.ps1
 ./package-desktop.ps1 -VadRoot ./vendor/ASIOVADPRO-2.4.4.2-x64
 ```
 
-The [pinned DirkoAudio revision](https://github.com/DirkoAudio/ASIOLinkProRepack/tree/365d8609c2e13308d30193d18f03df9da02dd7f8) supplies the 2017 layouts and the original 2016 x64 SYS, CAT and 4 × 8 INF. The script restores the 2016 16 × 2 INF from the stereo template using the original DriverVer. Its SHA-256 must match the original signed file. The build checks all package hashes. Run `./check-vad-package.ps1` for separate SignTool checks. A folder without the optional `2016` subdirectory builds a 2017-only installer.
+The [pinned DirkoAudio revision](https://github.com/DirkoAudio/ASIOLinkProRepack/tree/365d8609c2e13308d30193d18f03df9da02dd7f8) supplies the 2017 layouts and the original 2016 x64 SYS, CAT and 4 × 8 INF. The script restores the 2016 16 × 2 INF from the stereo template using the original DriverVer. Its SHA-256 must match the original signed file. The build checks all package hashes. Run `./check-vad-package.ps1` for separate SignTool checks. The `2016` subdirectory is required.
 
 With both packages, setup defaults to 2016. Select **Reinstall the ASIOVADPRO driver** to change versions during an upgrade. Use `/VAD=16x2` or `/VAD=4x8` with `/VADYEAR=2016` or `/VADYEAR=2017`. Use `/VAD=skip` to keep the current driver. The optional settings reset backs up the current user's settings under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and leaves OAS files and recordings in place.
 
@@ -62,9 +62,9 @@ Packaging does not install the driver or change Windows settings. Both installer
 ## GitHub Actions
 
 - Pushes to `master` or `main`, pull requests and manual runs from **Actions → Windows x64 → Run workflow** produce a build artifact.
-- Pushing a tag such as `v0.4.0` runs the same checks and publishes the installer, ZIP and checksums to GitHub Releases. The release job needs write access to repository contents. GitHub provides the token automatically.
-- To bundle the WDM driver, set the repository variable **BUNDLE_VAD** to `true` under **Settings → Secrets and variables → Actions → Variables**. If the variable is absent, the installer omits the WDM driver.
+- Pushing a tag such as `v0.4.1` runs the same checks and publishes the installer, ZIP and checksums to GitHub Releases. The release job needs write access to repository contents. GitHub provides the token automatically.
+- Before publishing, the build verifies the SYS, CAT and INF files for both drivers inside the compiled installer. Missing or mismatched files fail the build.
 
 All four packages share the version in `[workspace.package]` in the root [Cargo.toml](Cargo.toml). After changing the version, run `cargo metadata --format-version 1 > $null` to update `Cargo.lock`. Include both files in the release revision.
 
-The EXE, DLL and installer use the package version. The tag must match that version with a leading `v`. To check the current tag locally, run `./package-desktop.ps1 -Tag v0.4.0`.
+The EXE, DLL and installer use the package version. The tag must match that version with a leading `v`. To check the current tag locally, run `./package-desktop.ps1 -Tag v0.4.1`.
