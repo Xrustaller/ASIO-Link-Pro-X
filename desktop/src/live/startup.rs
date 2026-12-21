@@ -55,34 +55,25 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
             .find(|d| Some(d.id) == a.driver)
             .map(|d| (d.id, d.name.clone()))
     }) else {
-        alert(
-            win,
-            asio_link_host::tr!("Выберите драйвер ASIO x64.", "Select an x64 ASIO driver."),
-        );
+        alert(win, asio_link_host::tr!(SELECT_AN_X64_ASIO_DRIVER));
         return;
     };
     let settings = app(|a| a.prefs.clone());
     let warning = format!(
         "{} {} · {name}?{}{}",
         if start {
-            asio_link_host::tr!("Запустить", "Start")
+            asio_link_host::tr!(START)
         } else {
-            asio_link_host::tr!("Подготовить", "Initialize")
+            asio_link_host::tr!(INITIALIZE)
         },
         if wdm { "ASIO + WDM" } else { "ASIO" },
         if wdm && settings.format {
-            asio_link_host::tr!(
-                "\nИзменится формат ASIOVADPRO.",
-                "\nThe ASIOVADPRO format will change."
-            )
+            asio_link_host::tr!(THE_ASIOVADPRO_FORMAT_WILL_CHANGE)
         } else {
             ""
         },
         if wdm && settings.default_audio {
-            asio_link_host::tr!(
-                "\nЕсли оба устройства ASIOVADPRO 01 доступны, они станут основными до остановки ASIO.",
-                "\nIf both ASIOVADPRO 01 devices are available, they will be the defaults until ASIO stops."
-            )
+            asio_link_host::tr!(IF_BOTH_ASIOVADPRO_01_DEVICES_ARE_AVAILABLE)
         } else {
             ""
         }
@@ -141,30 +132,24 @@ pub(super) unsafe fn open(
     settings: tool::Prefs,
 ) -> Result<Live, String> {
     #[cfg(test)]
+    if name == "ASIO offline probe" {
+        return Err("Simulated driver offline".into());
+    }
+    #[cfg(test)]
     if name == "ASIO resume probe" {
         return Ok(Live::simulated(preset.profile));
     }
     let config = settings.config(preset.channels);
-    let mut bridge = preset.activate().map_err(|e| {
-        asio_link_host::local_format!(
-            "Ошибка открытия {name} (0x{e:08X}).",
-            "Could not open {name} (0x{e:08X})."
-        )
-    })?;
+    let mut bridge = preset
+        .activate()
+        .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_OPEN_0X, name = name, e = e))?;
     if wdm {
         bridge.attach_vad().map_err(|e| {
-            asio_link_host::local_format!(
-                "Не удалось подключить ASIOVADPRO ({e:?}).",
-                "Could not connect to ASIOVADPRO ({e:?})."
-            )
+            asio_link_host::local_format!(FMT_COULD_NOT_CONNECT_TO_ASIOVADPRO, e = e)
         })?;
     }
-    let mut stream = Standalone::prepare(bridge, win.0, config).map_err(|e| {
-        asio_link_host::local_format!(
-            "Ошибка подготовки {name} ({e:?}).",
-            "Could not initialize {name} ({e:?})."
-        )
-    })?;
+    let mut stream = Standalone::prepare(bridge, win.0, config)
+        .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_INITIALIZE, name = name, e = e))?;
     let mut policy_warnings = Vec::new();
     let mut policy = if wdm {
         asio_link_host::warm::PolicySession::apply(
@@ -182,18 +167,13 @@ pub(super) unsafe fn open(
         None
     };
     if start {
-        stream.begin().map_err(|e| {
-            asio_link_host::local_format!(
-                "Ошибка запуска {name} ({e:?}).",
-                "Could not start {name} ({e:?})."
-            )
-        })?;
+        stream
+            .begin()
+            .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_START, name = name, e = e))?;
     }
 
     if SetTimer(Some(win), TIMER, 80, None) == 0 {
-        return Err(
-            asio_link_host::tr!("Ошибка мониторинга ASIO.", "ASIO monitoring failed.").into(),
-        );
+        return Err(asio_link_host::tr!(ASIO_MONITORING_FAILED).into());
     }
     if start {
         if let Some(p) = policy.as_mut() {

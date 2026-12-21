@@ -88,8 +88,7 @@ pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         }
         WM_RBUTTONDOWN if app(|a| a.daw.is_none()) => {
             let _ = SetForegroundWindow(win);
-            let exit =
-                theme::popup(win, vec![asio_link_host::tr!("Выход", "Exit").into()]).is_some();
+            let exit = theme::popup(win, vec![asio_link_host::tr!(EXIT).into()]).is_some();
             let _ = PostMessageW(Some(win), WM_NULL, WPARAM(0), LPARAM(0));
             if exit {
                 if app(|a| a.dirty()) {

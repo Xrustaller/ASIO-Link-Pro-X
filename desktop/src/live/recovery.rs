@@ -96,9 +96,8 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             }
             device => {
                 drop(device);
-                let driver = driver.ok_or_else(|| {
-                    asio_link_host::tr!("Не выбран драйвер", "No driver selected").to_owned()
-                })?;
+                let driver =
+                    driver.ok_or_else(|| asio_link_host::tr!(NO_DRIVER_SELECTED).to_owned())?;
                 let (name, mut prefs) = app(|a| {
                     (
                         a.drivers
@@ -157,7 +156,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             }
         },
         (None, previous) => build(previous, false),
-        _ => Err(asio_link_host::tr!("Не выбран драйвер", "No driver selected").into()),
+        _ => Err(asio_link_host::tr!(NO_DRIVER_SELECTED).into()),
     };
     let result = result.map(|mut next| {
         next.loop_profile = loop_profile;
@@ -193,10 +192,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             if recording {
                 warnings.insert(
                     0,
-                    asio_link_host::local_format!(
-                        "Запись остановлена · {why}",
-                        "Recording stopped · {why}"
-                    ),
+                    asio_link_host::local_format!(FMT_RECORDING_STOPPED, why = why),
                 );
             }
             let now = Instant::now();
@@ -208,13 +204,8 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
                 restarts.attempts
             };
             if target.is_some() && !switched {
-                next.driver_error = Some(
-                    asio_link_host::tr!(
-                        "Не удалось сменить драйвер. Восстановлен предыдущий.",
-                        "Driver change failed. Previous driver restored."
-                    )
-                    .into(),
-                );
+                next.driver_error =
+                    Some(asio_link_host::tr!(DRIVER_CHANGE_FAILED_PREVIOUS_DRIVER_RESTORED).into());
             }
             next.warm = warm;
             next.recovered = !daw_restart;

@@ -60,11 +60,7 @@ fn update(b: &mut [u8], rate: u32, bits: u16) -> Result<(), String> {
         || !(1..=655350).contains(&rate)
         || !(tag == 1 || (tag == 0xfffe && b.len() == 40 && b[24..28] == 1u32.to_le_bytes()))
     {
-        return Err(crate::tr!(
-            "ASIOVADPRO · ожидался формат PCM",
-            "ASIOVADPRO · PCM expected"
-        )
-        .into());
+        return Err(crate::tr!(ASIOVADPRO_PCM_EXPECTED).into());
     }
     let stride = channels * (bits / 8);
     b[4..8].copy_from_slice(&rate.to_le_bytes());
@@ -84,10 +80,7 @@ fn apply_formats<'a>(
     for device in devices {
         if let Err(e) = apply(device) {
             let name = &device.name;
-            warnings.push(crate::local_format!(
-                "{name} · формат WDM · {e}",
-                "{name} · WDM format · {e}"
-            ));
+            warnings.push(local_format!(FMT_WDM_FORMAT, name = name, e = e));
         }
     }
 }
@@ -150,7 +143,7 @@ impl PolicySession {
             &mut raw,
         ))?;
         if raw.is_null() {
-            return Err(crate::tr!("Нет IPolicyConfig", "IPolicyConfig unavailable").into());
+            return Err(crate::tr!(IPOLICYCONFIG_UNAVAILABLE).into());
         }
         let mut s = Self {
             policy: IUnknown::from_raw(raw),
@@ -165,7 +158,7 @@ impl PolicySession {
                     call!(s.policy.as_raw(),4,i32,*const u16=>id.as_ptr(),i32=>0,*mut *mut u8=>&mut ptr),
                 )?;
                 if ptr.is_null() {
-                    return Err(crate::tr!("Нет формата WDM", "WDM format unavailable").into());
+                    return Err(crate::tr!(WDM_FORMAT_UNAVAILABLE).into());
                 }
                 let n = 18 + ptr.add(16).cast::<u16>().read_unaligned() as usize;
                 let original = std::slice::from_raw_parts(ptr, n).to_vec();
@@ -199,10 +192,7 @@ impl PolicySession {
                 Ok(())
             };
             if let Err(e) = apply_pair() {
-                warnings.push(crate::local_format!(
-                    "{target} · устройство по умолчанию · {e}",
-                    "{target} · default device · {e}"
-                ));
+                warnings.push(local_format!(FMT_DEFAULT_DEVICE, target = target, e = e));
                 s.restore_defaults();
             }
         }
@@ -251,7 +241,7 @@ fn samples(rate: u32) -> Vec<i16> {
 impl WaveTone {
     pub fn play(rate: u32) -> Result<Self, String> {
         if !(8000..=384000).contains(&rate) {
-            return Err(crate::tr!("Частота WDM вне диапазона", "WDM rate out of range").into());
+            return Err(crate::tr!(WDM_RATE_OUT_OF_RANGE).into());
         }
         unsafe {
             let endpoints = list().map_err(|e| e.to_string())?;
@@ -262,10 +252,7 @@ impl WaveTone {
                         wave_id(i).is_some_and(|v| v.eq_ignore_ascii_case(target))
                     })
                 })
-                .ok_or(crate::tr!(
-                    "Не найден выход ASIOVADPRO Speakers 01",
-                    "ASIOVADPRO Speakers 01 output not found"
-                ))?;
+                .ok_or(crate::tr!(ASIOVADPRO_SPEAKERS_01_OUTPUT_NOT_FOUND))?;
             let fmt = WAVEFORMATEX {
                 wFormatTag: 1,
                 nChannels: 2,

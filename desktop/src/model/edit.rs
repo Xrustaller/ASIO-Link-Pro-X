@@ -49,11 +49,7 @@ impl App {
             return;
         };
         let Ok(doc) = asio_link_core::oas::Document::parse(bytes.clone()) else {
-            self.note = asio_link_host::tr!(
-                "Неверная структура профиля OAS.",
-                "Invalid OAS profile structure."
-            )
-            .into();
+            self.note = asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE).into();
             return;
         };
         if let Err(message) = self.apply_document(&doc.main, &doc.extra) {
@@ -234,7 +230,7 @@ impl App {
         }
         let mut r = if same {
             let Some(mut r) = d.cable else {
-                self.note = asio_link_host::tr!("Выберите связь.", "Select a connection.").into();
+                self.note = asio_link_host::tr!(SELECT_A_CONNECTION).into();
                 return;
             };
             if to.bus() {
@@ -261,8 +257,7 @@ impl App {
         };
         if let Some(&existing) = self.routes.iter().find(|x| ends(**x) == ends(r)) {
             self.selected = Some(existing);
-            self.note =
-                asio_link_host::tr!("Такая связь уже есть", "Connection already exists").into();
+            self.note = asio_link_host::tr!(CONNECTION_ALREADY_EXISTS).into();
             return;
         }
         let old = self.profile.bytes().to_vec();

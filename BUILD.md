@@ -26,6 +26,10 @@ cargo build --release --locked --workspace
 
 With the default Cargo configuration, the application is at `target/release/asio-desktop.exe` and the DLL is at `target/release/asio_link_driver.dll`. This step does not require Python or Inno Setup.
 
+## Translations
+
+The [language catalogs](locales/README.md) are embedded at build time. Cargo checks the application and installer translations against English. To add a language, create its catalog and register it in the installer's `[Languages]` section.
+
 ## Test and package
 
 ```powershell

@@ -1,7 +1,7 @@
 //! Primary ASIO session in either engine mode. All device/UI work stays off the DAW's callbacks.
 use super::*;
 use asio_link_core::oas::{Document, Route};
-use asio_link_host::invite::{profile_key, Invite};
+use asio_link_host::invite::{self, profile_key, Invite};
 use std::{
     fs, io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -64,14 +64,14 @@ pub fn saved_driver(a: &App) -> Option<GUID> {
 }
 // Never silently adopt a standalone backend or one embedded in a recent ALP.
 fn restore_selected(a: &mut App, selected: Option<GUID>) -> bool {
+    a.driver = None;
     if let Some(id) = selected.filter(|id| a.drivers.iter().any(|d| d.id == *id)) {
         return restore(a, id);
     }
-    a.driver = None;
     false
 }
 pub unsafe fn needs_setup(win: HWND) {
-    // The DLL must never wait for the user to dismiss a dialog.
+    // Non-interactive failure: return to the DAW without waiting on a notice.
     let _ = SetPropW(
         win,
         w!("AsioLinkProX.NeedsSetup"),
@@ -79,7 +79,6 @@ pub unsafe fn needs_setup(win: HWND) {
     );
 }
 pub fn restore(a: &mut App, id: GUID) -> bool {
-    a.driver = Some(id);
     let Some(session) = &a.daw else { return false };
     let Ok(data) = fs::read(session.snapshot(id)) else {
         return false;
@@ -95,6 +94,9 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
     if !cfg.auto || saved != id {
         return false;
     }
+    // A valid snapshot with a changed external profile still needs manual review.
+    // Missing or damaged settings must instead return to driver selection.
+    a.driver = Some(id);
     let path = profiles::client_path(&session.path(id));
     if let Some(shared) = tool::shared() {
         cfg.use_shared(&shared);
@@ -111,11 +113,7 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
             return false;
         }
         if a.driver != Some(id) || a.encode(false).as_deref().ok() != Some(profile) {
-            a.note = asio_link_host::tr!(
-                "Профиль изменён · нажмите «Старт»",
-                "Profile changed · click Start"
-            )
-            .into();
+            a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
             return false;
         }
     } else {
@@ -147,7 +145,7 @@ pub fn saved(a: &mut App) {
     if let Some(l) = &a.live {
         if l.primary.is_some() && !l.awaiting_return {
             if let Err(e) = save(a, l.wdm) {
-                a.note = asio_link_host::local_format!("Профиль DAW · {e}", "DAW profile · {e}")
+                a.note = asio_link_host::local_format!(FMT_DAW_PROFILE, e = e)
             }
         }
     }
@@ -183,12 +181,7 @@ pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String>
                 retries -= 1;
                 std::thread::sleep(Duration::from_millis(2));
             }
-            Err(e) => {
-                return Err(asio_link_host::local_format!(
-                    "Ошибка ASIO · {e:?}",
-                    "ASIO error · {e:?}"
-                ))
-            }
+            Err(e) => return Err(asio_link_host::local_format!(FMT_ASIO_ERROR, e = e)),
         }
     };
     let invite = Invite {
@@ -221,6 +214,10 @@ pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     if SetTimer(Some(win), TIMER, 250, None) == 0 {
         return Err(windows::core::Error::from_thread());
     }
+    // Leave the mixer hidden while IASIO::init owns the modal picker.
+    if !auto && app(|a| a.driver.is_none()) {
+        return request_driver(win);
+    }
     // A DAW may release its ASIO device whenever another window takes focus.
     let mode = app(|a| {
         if auto && a.prefs.minimized {
@@ -237,14 +234,95 @@ pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     });
     let _ = ShowWindow(win, mode);
     if auto {
-        live::launch(win, app(|a| a.prefs.wdm), true, true);
+        launch_primary(win);
     } else {
         needs_setup(win);
-        if app(|a| !a.drivers.iter().any(|entry| Some(entry.id) == a.driver)) {
-            tool::show(win)
-        }
     }
     Ok(())
+}
+unsafe fn request_driver(win: HWND) -> windows::core::Result<()> {
+    let state = if app(|a| a.prefs.wdm) {
+        invite::CHOOSE_ASIO_WDM
+    } else {
+        invite::CHOOSE_ASIO
+    };
+    SetPropW(win, w!("AsioLinkProX.NeedsSetup"), Some(HANDLE(state as _)))
+}
+pub unsafe fn begin_setup(win: HWND, pid: usize) -> LRESULT {
+    let state = GetPropW(win, w!("AsioLinkProX.NeedsSetup")).0 as usize;
+    if !matches!(state, invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM)
+        || !IsWindowEnabled(win).as_bool()
+        || !app(|a| {
+            a.daw.as_ref().is_some_and(|d| d.pid as usize == pid)
+                && a.live.is_none()
+                && !a.switching
+        })
+    {
+        return LRESULT(0);
+    }
+    let menu = tool::window();
+    if !menu.0.is_null() {
+        if !IsWindowEnabled(menu).as_bool() {
+            return LRESULT(0);
+        }
+        let _ = EnableWindow(menu, false);
+    }
+    let _ = EnableWindow(win, false);
+    LRESULT(if app(|a| a.prefs.wdm) {
+        invite::CHOOSE_ASIO_WDM
+    } else {
+        invite::CHOOSE_ASIO
+    } as isize)
+}
+
+pub fn driver_half(high: bool) -> LRESULT {
+    let guid = app(|a| a.driver.map_or(0, |id| id.to_u128()));
+    LRESULT(if high { guid >> 64 } else { guid } as isize)
+}
+
+unsafe fn launch_primary(win: HWND) {
+    live::launch(win, app(|a| a.prefs.wdm), true, true);
+    // launch signals failure before showing the error. Rearm only after dismissal.
+    if app(|a| a.daw.is_some() && a.live.is_none()) {
+        let _ = request_driver(win);
+    }
+}
+pub unsafe fn first_choice(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    let prop = w!("AsioLinkProX.NeedsSetup");
+    if !matches!(
+        GetPropW(win, prop).0 as usize,
+        invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM
+    ) || !app(|a| a.daw.is_some() && a.live.is_none() && !a.switching)
+    {
+        return;
+    }
+    let _ = EnableWindow(win, true);
+    let menu = tool::window();
+    if !menu.0.is_null() {
+        let _ = EnableWindow(menu, true);
+    }
+    let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
+    if msg == invite::CANCEL_DAW_SETUP {
+        tool::show(win);
+        return;
+    }
+    let id = GUID::from_u128((wp.0 as u128) << 64 | lp.0 as u64 as u128);
+    let wdm = msg == invite::START_DAW_WDM;
+    if !app(|a| a.drivers.iter().any(|d| d.id == id)) {
+        let _ = request_driver(win);
+        tool::show(win);
+        return;
+    }
+    let _ = RemovePropW(win, prop);
+    app(|a| {
+        if !a.dirty() {
+            restore(a, id);
+        }
+        a.driver = Some(id);
+        a.prefs.wdm = wdm;
+    });
+    launch_primary(win);
+    tool::setup_finished();
 }
 pub unsafe fn resume(win: HWND, pid: usize) {
     let restart = app(|a| {
@@ -263,10 +341,7 @@ pub unsafe fn resume(win: HWND, pid: usize) {
         true
     });
     if restart {
-        live::launch(win, app(|a| a.prefs.wdm), true, true);
-        if app(|a| a.live.is_none()) {
-            needs_setup(win);
-        }
+        launch_primary(win);
     }
 }
 
@@ -368,9 +443,20 @@ fn restores_profile_by_driver() {
     assert!(restore(&mut a, ids[0]));
     assert_eq!(a.delay(2, 0), saved);
     fs::copy(dir.join("1.oas"), dir.join("0.oas")).unwrap();
-    assert!(!restore(&mut a, ids[0]));
+    assert!(!restore_selected(&mut a, Some(ids[0])));
+    assert!(
+        a.driver.is_some(),
+        "changed profile must still require review"
+    );
     fs::remove_file(dir.join("1.oas")).unwrap();
     assert!(!restore(&mut a, ids[1]));
+    let snapshot = a.daw.as_ref().unwrap().snapshot(ids[1]);
+    fs::write(&snapshot, b"bad").unwrap();
+    assert!(!restore_selected(&mut a, Some(ids[1])));
+    assert_eq!(a.driver, None);
+    fs::remove_file(snapshot).unwrap();
+    assert!(!restore_selected(&mut a, Some(ids[1])));
+    assert_eq!(a.driver, None);
     for item in fs::read_dir(&dir).unwrap() {
         fs::remove_file(item.unwrap().path()).unwrap();
     }

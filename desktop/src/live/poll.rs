@@ -57,9 +57,7 @@ unsafe fn negotiate(win: HWND) -> bool {
             settings,
         )?;
         if l.stream().rate() != hz as f64 || l.stream().frames() != frames {
-            return Err(
-                asio_link_host::tr!("Формат ASIO недоступен", "ASIO format unavailable").into(),
-            );
+            return Err(asio_link_host::tr!(ASIO_FORMAT_UNAVAILABLE).into());
         }
         l.initial_flags = initial;
         l.awaiting_return = awaiting_return;
@@ -87,12 +85,9 @@ unsafe fn negotiate(win: HWND) -> bool {
 }
 pub(super) fn stopped_message(why: &str, recording: bool) -> String {
     if recording {
-        asio_link_host::local_format!(
-            "ASIO и запись остановлены · {why}",
-            "ASIO and recording stopped · {why}"
-        )
+        asio_link_host::local_format!(FMT_ASIO_AND_RECORDING_STOPPED, why = why)
     } else {
-        asio_link_host::local_format!("ASIO остановлен · {why}", "ASIO stopped · {why}")
+        asio_link_host::local_format!(FMT_ASIO_STOPPED, why = why)
     }
 }
 
@@ -116,11 +111,7 @@ pub unsafe fn tick(win: HWND, id: usize) {
     }
     if let Some(result) = app(|a| a.live.as_mut()?.poll_driver()) {
         match result {
-            Ok(id) => reopen(
-                win,
-                asio_link_host::tr!("смена драйвера", "driver change"),
-                Some(id),
-            ),
+            Ok(id) => reopen(win, asio_link_host::tr!(DRIVER_CHANGE), Some(id)),
             Err(msg) => app(|a| {
                 a.note = msg.into();
                 if let Some(l) = a.live.as_mut() {
@@ -157,23 +148,23 @@ pub unsafe fn tick(win: HWND, id: usize) {
     });
     if let Some((reason, retry, wdm, recording)) = event {
         let why = match reason {
-            Some(ResetReason::Stalled) => asio_link_host::tr!("нет блоков ASIO", "no ASIO blocks"),
+            Some(ResetReason::Stalled) => asio_link_host::tr!(NO_ASIO_BLOCKS_REASON),
             Some(ResetReason::Wdm) => {
-                asio_link_host::tr!("потеряна связь с ASIOVADPRO", "ASIOVADPRO disconnected")
+                asio_link_host::tr!(ASIOVADPRO_DISCONNECTED)
             }
             Some(ResetReason::Clock) => {
-                asio_link_host::tr!("сбой синхронизации", "clock discontinuity")
+                asio_link_host::tr!(CLOCK_DISCONTINUITY)
             }
             Some(ResetReason::Rate) => {
-                asio_link_host::tr!("изменилась частота", "sample rate changed")
+                asio_link_host::tr!(SAMPLE_RATE_CHANGED)
             }
             Some(ResetReason::Buffer) => {
-                asio_link_host::tr!("изменился размер буфера", "buffer size changed")
+                asio_link_host::tr!(BUFFER_SIZE_CHANGED)
             }
             Some(ResetReason::Driver) => {
-                asio_link_host::tr!("драйвер запросил сброс", "driver requested a reset")
+                asio_link_host::tr!(DRIVER_REQUESTED_A_RESET)
             }
-            None => asio_link_host::tr!("ошибка опроса ASIO", "ASIO polling failed"),
+            None => asio_link_host::tr!(ASIO_POLLING_FAILED),
         };
         if retry {
             let interrupted = app(|a| {

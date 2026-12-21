@@ -3,6 +3,14 @@
 use crate::multi::Key;
 /// WM_APP + 1. Only a previously released primary can re-open its own window.
 pub const RESUME_DAW: u32 = 0x8001;
+// x64: the two message parameters carry the selected CLSID, never a pointer.
+pub const START_DAW: u32 = 0x8010;
+pub const START_DAW_WDM: u32 = 0x8011;
+pub const CANCEL_DAW_SETUP: u32 = 0x8012;
+pub const BEGIN_DAW_SETUP: u32 = 0x8013;
+pub const DAW_DRIVER_HALF: u32 = 0x8014;
+pub const CHOOSE_ASIO: usize = 2;
+pub const CHOOSE_ASIO_WDM: usize = 3;
 use asio_link_core::oas::Document;
 use std::{
     fs::{File, OpenOptions},
@@ -11,10 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 fn invalid() -> io::Error {
-    io::Error::other(crate::tr!(
-        "Некорректная сессия ASIO",
-        "Invalid ASIO session"
-    ))
+    io::Error::other(crate::tr!(INVALID_ASIO_SESSION))
 }
 fn target(app: &Path) -> io::Result<(PathBuf, String)> {
     let name = app

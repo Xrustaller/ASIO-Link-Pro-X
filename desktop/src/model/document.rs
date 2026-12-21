@@ -22,7 +22,7 @@ impl App {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or(asio_link_host::tr!("Без профиля", "No profile").into())
+            .unwrap_or(asio_link_host::tr!(NO_PROFILE).into())
     }
     pub fn profile_matches_driver(&self) -> bool {
         self.saved_session
@@ -50,11 +50,7 @@ impl App {
     pub(super) fn apply_document(&mut self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
         let Some(l) = &self.live else { return Ok(()) };
         if (l.looping || l.jobs[3..].iter().any(Option::is_some)) && extra != self.extra {
-            return Err(asio_link_host::tr!(
-                "Остановите LOOPER и NETWORK 2 перед сменой их маршрутов.",
-                "Stop LOOPER and NETWORK 2 before changing their routes."
-            )
-            .into());
+            return Err(asio_link_host::tr!(STOP_LOOPER_AND_NETWORK_2_BEFORE_CHANGING).into());
         }
         for g in [4, 5] {
             if l.jobs[(g - 3) as usize].is_none() {
@@ -69,11 +65,7 @@ impl App {
                 .find(|b| b[8] == g as u8)
                 .unwrap();
             if self.profile.bytes()[base + 0x8010..base + SIZE] != block[0x8010..] {
-                return Err(asio_link_host::tr!(
-                    "Сначала отключите сетевое соединение.",
-                    "Disconnect the network stream first."
-                )
-                .into());
+                return Err(asio_link_host::tr!(DISCONNECT_THE_NETWORK_STREAM_FIRST).into());
             }
         }
         self.live.as_mut().unwrap().switch_profile(profile)
@@ -83,28 +75,16 @@ impl App {
         if len != Preset::SIZE as u64
             && !asio_link_core::oas::Document::supports_length(len as usize)
         {
-            return Err(asio_link_host::tr!(
-                "Нужен профиль OAS или сессия ALP.",
-                "Select an OAS profile or ALP session."
-            )
-            .into());
+            return Err(asio_link_host::tr!(SELECT_AN_OAS_PROFILE_OR_ALP_SESSION).into());
         }
         let b = std::fs::read(path).map_err(|e| e.to_string())?;
         let alp = b.len() == Preset::SIZE;
         let p = if alp {
-            let s = Preset::parse(&b).map_err(|_| {
-                asio_link_host::tr!(
-                    "Повреждён заголовок сессии ALP.",
-                    "Invalid ALP session header."
-                )
-            })?;
+            let s =
+                Preset::parse(&b).map_err(|_| asio_link_host::tr!(INVALID_ALP_SESSION_HEADER))?;
             if self.live.is_some() {
                 if self.driver != Some(s.id) || self.channels != s.channels {
-                    return Err(asio_link_host::tr!(
-                        "Для смены драйвера или каналов остановите ASIO.",
-                        "Stop ASIO to change drivers or channels."
-                    )
-                    .into());
+                    return Err(asio_link_host::tr!(STOP_ASIO_TO_CHANGE_DRIVERS_OR_CHANNELS).into());
                 }
                 self.apply_document(&s.profile, &[])?;
             } else {
@@ -116,12 +96,8 @@ impl App {
             self.extra.clear();
             s.profile
         } else {
-            let doc = asio_link_core::oas::Document::parse(b).map_err(|_| {
-                asio_link_host::tr!(
-                    "Неверная структура профиля OAS.",
-                    "Invalid OAS profile structure."
-                )
-            })?;
+            let doc = asio_link_core::oas::Document::parse(b)
+                .map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE))?;
             self.apply_document(&doc.main, &doc.extra)?;
             self.extra = doc.extra;
             doc.main
@@ -149,16 +125,11 @@ impl App {
         let mut data = vec![];
         if alp {
             if !self.extra.is_empty() {
-                return Err(asio_link_host::tr!(
-                    "Для дополнительных групп нужен OAS.",
-                    "Additional groups require OAS."
-                )
-                .into());
+                return Err(asio_link_host::tr!(ADDITIONAL_GROUPS_REQUIRE_OAS).into());
             }
-            let id = self.driver.ok_or(asio_link_host::tr!(
-                "Выберите ASIO-драйвер для сессии ALP.",
-                "Select an ASIO driver for the ALP session."
-            ))?;
+            let id = self
+                .driver
+                .ok_or(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER_FOR_THE_ALP))?;
             data.extend_from_slice(b"ALPX64\x01\0");
             data.extend(format!("{id:?}").bytes());
             data.extend((self.channels as u32).to_le_bytes());
@@ -179,19 +150,11 @@ impl App {
             .to_string_lossy()
             .to_ascii_lowercase();
         if ext != "oas" && ext != "alp" {
-            return Err(asio_link_host::tr!(
-                "Выберите расширение .OAS или .ALP.",
-                "Choose .OAS or .ALP."
-            )
-            .into());
+            return Err(asio_link_host::tr!(CHOOSE_OAS_OR_ALP).into());
         }
         let data = if empty {
             if ext != "oas" {
-                return Err(asio_link_host::tr!(
-                    "Укажите расширение .OAS.",
-                    "Use the .OAS extension."
-                )
-                .into());
+                return Err(asio_link_host::tr!(USE_THE_OAS_EXTENSION).into());
             }
             empty_profile().bytes().to_vec()
         } else {
@@ -204,7 +167,7 @@ impl App {
             .open(path)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    asio_link_host::tr!("Файл уже существует.", "File already exists.").to_string()
+                    asio_link_host::tr!(FILE_ALREADY_EXISTS).to_string()
                 } else {
                     e.to_string()
                 }
@@ -226,10 +189,10 @@ impl App {
         Ok(())
     }
     pub fn save_current(&mut self) -> Result<(), String> {
-        let path = self.path.as_ref().ok_or(asio_link_host::tr!(
-            "Выберите профиль.",
-            "Select a profile."
-        ))?;
+        let path = self
+            .path
+            .as_ref()
+            .ok_or(asio_link_host::tr!(SELECT_A_PROFILE))?;
         let data = self.encode(self.saved_session.is_some())?;
         let disk = std::fs::read(path).map_err(|e| e.to_string())?;
         let unchanged = if let Some((id, n)) = self.saved_session {
@@ -239,11 +202,7 @@ impl App {
             disk == self.saved
         };
         if !unchanged {
-            return Err(asio_link_host::tr!(
-                "Файл изменён. Сохраните копию.",
-                "File changed on disk. Save a copy."
-            )
-            .into());
+            return Err(asio_link_host::tr!(FILE_CHANGED_ON_DISK_SAVE_A_COPY).into());
         }
         crate::profiles::replace(path, &data).map_err(|e| e.to_string())?;
         if self.saved_session.is_some() {
@@ -306,11 +265,7 @@ impl App {
             return Ok(());
         }
         if self.live.is_some() || !matches!(rack, 4 | 6 | 8) {
-            return Err(asio_link_host::tr!(
-                "Остановите сессию перед сменой группы.",
-                "Stop the session before switching groups."
-            )
-            .into());
+            return Err(asio_link_host::tr!(STOP_THE_SESSION_BEFORE_SWITCHING_GROUPS).into());
         }
         if self.rack == rack {
             return Ok(());
@@ -318,11 +273,7 @@ impl App {
         let mut bytes = self.canonical(self.profile.bytes());
         if !self.has_pair(rack) {
             if rack == 6 && self.has_pair(5) {
-                return Err(asio_link_host::tr!(
-                    "LOOPER недоступен · дубликат группы 5.",
-                    "LOOPER unavailable · duplicate group 5."
-                )
-                .into());
+                return Err(asio_link_host::tr!(LOOPER_UNAVAILABLE_DUPLICATE_GROUP_5).into());
             }
             self.push_undo(bytes.clone());
             let template = empty_profile();

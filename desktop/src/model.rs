@@ -265,11 +265,7 @@ impl App {
             }
         }
         if self.levels.is_none() {
-            self.note = asio_link_host::tr!(
-                "Ошибка теста · проверьте задержки WDM",
-                "Test failed · check WDM latency"
-            )
-            .into()
+            self.note = asio_link_host::tr!(TEST_FAILED_CHECK_WDM_LATENCY).into()
         }
     }
     fn refresh_controls(&mut self) {

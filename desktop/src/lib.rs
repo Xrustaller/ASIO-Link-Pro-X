@@ -3,6 +3,8 @@ mod surface;
 use commands::{action, close_window, discard, file};
 use surface::{paint, Surface};
 mod daw;
+mod first_driver;
+pub use first_driver::choose_driver;
 mod devices;
 mod dialog_template;
 mod endpoint_names;
@@ -353,7 +355,12 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_CLOSE => {
             close_window(win);
         }
+        asio_link_host::invite::BEGIN_DAW_SETUP => return daw::begin_setup(win, wp.0),
+        asio_link_host::invite::DAW_DRIVER_HALF => return daw::driver_half(lp.0 != 0),
         asio_link_host::invite::RESUME_DAW => daw::resume(win, wp.0),
+        asio_link_host::invite::START_DAW
+        | asio_link_host::invite::START_DAW_WDM
+        | asio_link_host::invite::CANCEL_DAW_SETUP => daw::first_choice(win, msg, wp, lp),
         WM_DESTROY => {
             surface::invalidate();
             tray::remove(win);

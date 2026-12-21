@@ -34,67 +34,13 @@ WizardStyle=modern
 
 [Languages]
 #ifdef Vad
-Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"; InfoBeforeFile: "setup-info.txt"
-Name: "en"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "setup-info-en.txt"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,..\locales\ru\setup.isl"; InfoBeforeFile: "..\locales\ru\setup-info.txt"
+Name: "en"; MessagesFile: "compiler:Default.isl,..\locales\en\setup.isl"; InfoBeforeFile: "..\locales\en\setup-info.txt"
 
 #else
-Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"; InfoBeforeFile: "setup-app-ru.txt"
-Name: "en"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "setup-app-en.txt"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,..\locales\ru\setup.isl"; InfoBeforeFile: "..\locales\ru\setup-app.txt"
+Name: "en"; MessagesFile: "compiler:Default.isl,..\locales\en\setup.isl"; InfoBeforeFile: "..\locales\en\setup-app.txt"
 #endif
-[CustomMessages]
-ru.Busy=Закройте ASIO Link Pro X и программы, использующие ASIO Link Pro X (например, REAPER), затем повторите установку. Занят файл %1.
-en.Busy=Close ASIO Link Pro X and applications using it (such as REAPER), then retry setup. File in use: %1.
-ru.Conflict=Путь установки или регистрация ASIO Link Pro X не совпадает. Проверьте %1.
-en.Conflict=ASIO Link Pro X installation path or registration mismatch. Check %1.
-ru.Newer=Установлена более новая версия ASIO Link Pro X.
-en.Newer=A newer version of ASIO Link Pro X is installed.
-
-ru.Layout=Конфигурация ASIOVADPRO
-en.Layout=ASIOVADPRO configuration
-ru.Choose=Устройства × каналы
-en.Choose=Devices × channels
-ru.Stereo=16 × 2   ·   16 стереоустройств
-en.Stereo=16 × 2   ·   16 stereo devices
-ru.Multi=4 × 8   ·   4 восьмиканальных устройства
-en.Multi=4 × 8   ·   4 eight-channel devices
-ru.DriverError=Не удалось установить ASIOVADPRO. Код %1. Подробности в Windows\INF\setupapi.dev.log.
-en.DriverError=Could not install ASIOVADPRO. Code %1. See Windows\INF\setupapi.dev.log.
-ru.RollbackError=Не удалось восстановить ASIOVADPRO. Код %1.
-en.RollbackError=Could not restore ASIOVADPRO. Code %1.
-ru.ConfigError=Не удалось восстановить настройки ASIOVADPRO.
-en.ConfigError=Could not restore ASIOVADPRO settings.
-ru.PublisherError=Windows не доверяет издателю ASIOVADPRO (0xE0000242).
-en.PublisherError=Windows does not trust the ASIOVADPRO publisher (0xE0000242).
-ru.RestartLater=Для завершения установки ASIOVADPRO требуется перезагрузка Windows.
-en.RestartLater=Restart Windows to finish installing ASIOVADPRO.
-ru.CheckFailed=Ошибка проверки пакета ASIOVADPRO.
-en.CheckFailed=ASIOVADPRO package verification failed.
-
-ru.Reset=Сбросить настройки ASIO Link Pro X
-en.Reset=Reset ASIO Link Pro X settings
-ru.ResetInfo=Сброс настроек, автозапуска и привязок DAW. Файлы профилей и записи сохранятся.
-en.ResetInfo=Reset preferences, startup and DAW selections. Profile files and recordings are kept.
-ru.ResetError=Не удалось сбросить настройки. Проверьте папку %LOCALAPPDATA%\AsioLinkRust.
-en.ResetError=Could not reset settings. Check %LOCALAPPDATA%\AsioLinkRust.
-ru.Reinstall=Переустановить драйвер ASIOVADPRO
-en.Reinstall=Reinstall the ASIOVADPRO driver
-ru.Install=Установить драйвер ASIOVADPRO
-en.Install=Install the ASIOVADPRO driver
-ru.Version=Версия драйвера ASIOVADPRO
-en.Version=ASIOVADPRO driver version
-ru.Legacy=2016  ·  2.4.3.1  (рекомендуется)
-en.Legacy=2016  ·  2.4.3.1  (recommended)
-ru.Modern=2017  ·  2.4.4.2
-en.Modern=2017  ·  2.4.4.2
-ru.SignWarning=При включённой проверке подписи Windows может заблокировать драйвер 2017 года (код 52). Не отключайте защиту Windows.
-en.SignWarning=Windows signature enforcement may block the 2017 driver (Code 52). Keep Windows protection enabled.
-ru.SignedAlternative=Рекомендуется выбрать драйвер 2016 года.
-en.SignedAlternative=We recommend the 2016 driver.
-ru.Continue2017=Продолжить установку драйвера 2017 года?
-en.Continue2017=Continue installing the 2017 driver?
-ru.SignError=Windows заблокировала ASIOVADPRO при проверке подписи (код 52).
-en.SignError=Windows blocked ASIOVADPRO during signature verification (Code 52).
-
 [Tasks]
 Name: "resetsettings"; Description: "{cm:Reset}"; Flags: unchecked
 #ifdef Vad

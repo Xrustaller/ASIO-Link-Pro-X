@@ -400,10 +400,7 @@ impl Standalone {
         let n = self.width().min(8);
         let rate = self.rate() as u32;
         if !(16..=65535).contains(&f) || rate == 0 || rate > 655350 {
-            return Err(io::Error::other(crate::tr!(
-                "Недопустимый формат FLAC",
-                "Invalid FLAC format"
-            )));
+            return Err(io::Error::other(crate::tr!(INVALID_FLAC_FORMAT)));
         }
         let mut file = flac::File::create(path, n, rate, f)?;
         let (tx, rx) = pool(f * n, (rate as usize / f).clamp(4, 256));

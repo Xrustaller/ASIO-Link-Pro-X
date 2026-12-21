@@ -1,0 +1,26 @@
+﻿[CustomMessages]
+Busy=Close ASIO Link Pro X and applications using it (such as REAPER), then retry setup. File in use: %1.
+Conflict=ASIO Link Pro X installation path or registration mismatch. Check %1.
+Newer=A newer version of ASIO Link Pro X is installed.
+Layout=ASIOVADPRO configuration
+Choose=Devices × channels
+Stereo=16 × 2   ·   16 stereo devices
+Multi=4 × 8   ·   4 eight-channel devices
+DriverError=Could not install ASIOVADPRO. Code %1. See Windows\INF\setupapi.dev.log.
+RollbackError=Could not restore ASIOVADPRO. Code %1.
+ConfigError=Could not restore ASIOVADPRO settings.
+PublisherError=Windows does not trust the ASIOVADPRO publisher (0xE0000242).
+RestartLater=Restart Windows to finish installing ASIOVADPRO.
+CheckFailed=ASIOVADPRO package verification failed.
+Reset=Reset ASIO Link Pro X settings
+ResetInfo=Reset preferences, startup and DAW selections. Profile files and recordings are kept.
+ResetError=Could not reset settings. Check %LOCALAPPDATA%\AsioLinkRust.
+Reinstall=Reinstall the ASIOVADPRO driver
+Install=Install the ASIOVADPRO driver
+Version=ASIOVADPRO driver version
+Legacy=2016  ·  2.4.3.1  (recommended)
+Modern=2017  ·  2.4.4.2
+SignWarning=Windows signature enforcement may block the 2017 driver (Code 52). Keep Windows protection enabled.
+SignedAlternative=We recommend the 2016 driver.
+Continue2017=Continue installing the 2017 driver?
+SignError=Windows blocked ASIOVADPRO during signature verification (Code 52).

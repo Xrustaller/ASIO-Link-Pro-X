@@ -7,7 +7,7 @@ const MAGIC: u32 = 0xcdef0abc;
 pub(super) fn bad() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        crate::tr!("Несовместимый формат сети", "Incompatible network format"),
+        crate::tr!(INCOMPATIBLE_NETWORK_FORMAT),
     )
 }
 pub fn address(s: &str) -> io::Result<SocketAddrV4> {
@@ -285,7 +285,7 @@ impl Standalone {
             tx.lost = lost.clone();
             change
                 .try_send((tx, advance))
-                .map_err(|_| io::Error::other(crate::tr!("Приёмник занят", "Receiver busy")))?;
+                .map_err(|_| io::Error::other(crate::tr!(RECEIVER_BUSY)))?;
             p.delay = delay;
             p.wait = 0;
             Ok::<_, io::Error>((p.input.replace(rx), p.first.take()))

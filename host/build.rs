@@ -1,4 +1,6 @@
+mod catalogs;
 fn main() {
+    catalogs::generate();
     println!("cargo:rerun-if-changed=vendor/r8brain");
     println!("cargo:rerun-if-changed=src/media/resample.cpp");
     cc::Build::new()

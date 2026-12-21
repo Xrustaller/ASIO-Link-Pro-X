@@ -92,6 +92,11 @@ fn resume_after_cancel() {
     STATE.with(|s| *s.borrow_mut() = Some(App::new()));
     unsafe {
         hardware_reset(HWND::default(), std::path::Path::new(&exe), "resume");
+        for mode in ["first", "again", "retry"] {
+            let mut quit = MSG::default();
+            let _ = PeekMessageW(&mut quit, None, WM_QUIT, WM_QUIT, PM_REMOVE);
+            hardware_reset(HWND::default(), std::path::Path::new(&exe), mode);
+        }
     }
 }
 
@@ -114,6 +119,77 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
     while !marker.exists() {
         assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if matches!(mode, "first" | "again" | "retry") {
+        // Use the enumerated ID only. The test host must never activate hardware.
+        let (id, has_catalog) = app(|a| {
+            *a = App::new();
+            let has_catalog = !a.drivers.is_empty();
+            let id = a.drivers.first().map(|d| d.id).unwrap_or_else(|| {
+                windows::core::GUID::from_u128(0x87654321_1234_5678_aabb_0123456789ab)
+            });
+            a.drivers = vec![asio_link_host::catalog::Entry {
+                id,
+                name: "ASIO resume probe".into(),
+            }];
+            assert_eq!(daw::load(a, child.id()).unwrap(), mode != "first");
+            if mode == "first" {
+                assert!(a.driver.is_none());
+                a.prefs.wdm = true;
+            }
+            (id, has_catalog)
+        });
+        let win = create_window().unwrap();
+        if mode == "retry" {
+            app(|a| a.drivers[0].name = "ASIO offline probe".into());
+        }
+        daw::startup(win, mode != "first").unwrap();
+        if mode == "retry" {
+            assert!(app(|a| a.live.is_none()));
+            app(|a| a.drivers[0].name = "ASIO resume probe".into());
+            tool::show(win);
+            SendDlgItemMessageW(tool::window(), 25, BM_SETCHECK, WPARAM(1), LPARAM(0));
+        }
+        if !has_catalog && mode != "again" {
+            // CI images without ASIO devices exercise the same handoff directly.
+            let guid = id.to_u128();
+            daw::first_choice(
+                win,
+                asio_link_host::invite::START_DAW_WDM,
+                WPARAM((guid >> 64) as usize),
+                LPARAM(guid as isize),
+            );
+        }
+        std::fs::remove_file(marker).unwrap();
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "first init did not complete");
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                assert_ne!(msg.message, WM_QUIT);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.wait().unwrap().success());
+        if mode == "retry" {
+            let menu = tool::window();
+            assert!(IsWindowEnabled(menu).as_bool());
+            assert_eq!(
+                SendDlgItemMessageW(menu, 25, BM_GETCHECK, WPARAM(0), LPARAM(0)).0,
+                1
+            );
+            tool::close();
+        }
+        app(|a| {
+            assert_eq!(a.driver, Some(id));
+            assert!(live::daw_running(a));
+            assert_eq!(daw::saved_driver(a), Some(id));
+            a.live = None;
+            a.driver = None;
+            assert!(daw::restore(a, id));
+        });
+        DestroyWindow(win).unwrap();
+        return;
     }
     app(|a| {
         *a = App::new();

@@ -178,20 +178,76 @@ def worker():
         time.sleep(.025)
     hwnd=P(find())
     assert hwnd.value,"missing DAW window"
-    while not u.IsWindowVisible(hwnd) and time.monotonic()<until:time.sleep(.025)
+    assert not u.IsWindowVisible(hwnd), "the mixer should wait for first setup"
     caption=c.create_unicode_buffer(256)
     u.GetWindowTextW(hwnd,caption,256)
     import re
     assert re.fullmatch(r'ASIO Link Pro X v\d+\.\d+\.\d+(?:[-+][^ ]+)? - '+re.escape(Path(sys.executable).name),caption.value,re.I),caption.value
-    # No hardware selected. init must return while setup is still open.
-    thread.join(1)
-    assert result==[0], "ASIO init blocked on manual setup"
+    # Real DLL, no hardware opened. The first call spans the user's choice.
+    u.FindWindowExW.restype=P
+    u.GetDlgItem.restype=P
+    def menu_window():
+        dlg=P()
+        while True:
+            dlg=P(u.FindWindowExW(None,dlg,"#32770","ASIO Link Pro X"))
+            if not dlg:return None
+            if u.IsWindowVisible(dlg) and u.GetDlgItem(dlg,27):return dlg
+    def wait_menu():
+        until=time.monotonic()+4
+        while time.monotonic()<until:
+            menu=menu_window()
+            if menu and u.IsWindowEnabled(menu):return menu
+            time.sleep(.025)
+        raise AssertionError("menu not restored after cancel")
+    def cancel_picker(delay,menu=None,selection=0):
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            dlg=P()
+            while True:
+                dlg=P(u.FindWindowExW(None,dlg,"#32770","ASIO Link Pro X"))
+                if not dlg:break
+                owner=w.DWORD()
+                u.GetWindowThreadProcessId(dlg,c.byref(owner))
+                if (owner.value!=os.getpid() or not u.IsWindowVisible(dlg)
+                    or not u.GetDlgItem(dlg,10) or u.GetDlgItem(dlg,27)):continue
+                assert not u.IsWindowEnabled(hwnd)
+                assert u.SendDlgItemMessageW(dlg,10,0x147,0,0)==selection
+                assert bool(u.IsWindowEnabled(P(u.GetDlgItem(dlg,1))))==bool(selection)
+                if menu:
+                    assert not u.IsWindowEnabled(menu)
+                    assert u.SendDlgItemMessageW(dlg,20,0xf0,0,0)==0
+                else:
+                    assert not selection
+                    u.SendMessageW(dlg,0x111,1,0)
+                time.sleep(delay)
+                assert thread.is_alive() and u.IsWindow(dlg)
+                assert u.PostMessageW(dlg,16,0,0)
+                thread.join(2)
+                assert not thread.is_alive() and result[-1]==0
+                return
+            time.sleep(.025)
+        raise AssertionError("first-run driver picker missing")
+    cancel_picker(3.2)
+    menu=wait_menu()
+    assert u.SendDlgItemMessageW(menu,20,0xf0,0,0)==1
+    u.SendDlgItemMessageW(menu,20,0xf5,0,0)
+    selection=int(u.SendDlgItemMessageW(menu,10,0x146,0,0)>1)
+    assert u.SendDlgItemMessageW(menu,10,0x14e,selection,0)==selection
+    u.SendDlgItemMessageW(menu,1,0xf5,0,0)
+    assert u.PostMessageW(hwnd,0x100,115,0)
+    menu=wait_menu()
+    u.SendDlgItemMessageW(menu,25,0xf5,0,0)  # Pending LOOPER edit.
     message=c.create_string_buffer(124)
     call(device,6,P,ret=None)(message)
     assert b"retry" in message.value,message.value
-    started=time.monotonic()
-    assert call(device,3,P)(None)==0
-    assert time.monotonic()-started < 1, "retry blocked on existing setup"
+    thread=threading.Thread(target=lambda:result.append(call(device,3,P)(None)),daemon=True)
+    thread.start()
+    cancel_picker(.05,menu,selection)
+    assert wait_menu().value==menu.value and u.IsWindowEnabled(hwnd)
+    assert u.SendDlgItemMessageW(menu,25,0xf0,0,0)==1
+    u.SendDlgItemMessageW(menu,25,0xf5,0,0)
+    assert result==[0,0] and find()==hwnd.value
+    until=time.monotonic()+5
     u.ShowWindow(hwnd,0)
     assert call(device,21)()==0
     while not u.IsWindowVisible(hwnd) and time.monotonic()<until: time.sleep(.025)
@@ -257,12 +313,12 @@ def main(mode='external'):
         finally:
             u.CloseDesktop(P(desk))
     if os.environ.get("ASIO_TEST_RESUME_EXE"):
-        print("PASS: DAW reconnected after cancelled close")
+        print("PASS: DAW reconnected after cancelled close and first setup started ASIO")
         return
     print("PASS: DAW and standalone settings sync, pending edits and persistence")
     print("PASS: About opens and closes in both languages")
     print("PASS: startup update preference shared between DAW and standalone")
-    print("PASS: ASIO init launches one DAW window, controlPanel restores it, manual setup and retry return without blocking, COM released")
+    print("PASS: first init waits for driver selection, cancel and retry, one DAW window, controlPanel and COM release")
 if __name__=="__main__":
     if len(sys.argv)>1:
         try:worker()

@@ -21,13 +21,13 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
     if active {
         return control(|l| finish(l, i));
     }
-    let mut options = vec![asio_link_host::tr!("Настройки OAS…", "OAS settings…").into()];
+    let mut options = vec![asio_link_host::tr!(OAS_SETTINGS).into()];
     if app(|a| a.live.is_some()) {
         options.push(
             if input {
-                asio_link_host::tr!("Принимать по TCP…", "Receive via TCP…")
+                asio_link_host::tr!(RECEIVE_VIA_TCP)
             } else {
-                asio_link_host::tr!("Передавать по TCP…", "Send via TCP…")
+                asio_link_host::tr!(SEND_VIA_TCP)
             }
             .into(),
         )
@@ -36,9 +36,9 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
     if input {
         options.push(
             if sync {
-                asio_link_host::tr!("Выключить автосинхронизацию", "Disable auto sync")
+                asio_link_host::tr!(DISABLE_AUTO_SYNC)
             } else {
-                asio_link_host::tr!("Включить автосинхронизацию", "Enable auto sync")
+                asio_link_host::tr!(ENABLE_AUTO_SYNC)
             }
             .into(),
         )
@@ -54,28 +54,23 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
         let Some(value) = parameter::prompt(
             win,
             if input {
-                asio_link_host::tr!("Локальный адрес", "Local address")
+                asio_link_host::tr!(LOCAL_ADDRESS)
             } else {
-                asio_link_host::tr!("Адрес получателя", "Remote address")
+                asio_link_host::tr!(REMOTE_ADDRESS)
             },
-            asio_link_host::tr!(
-                "IPv4 или IPv4:порт  ·  по умолчанию 5050",
-                "IPv4 or IPv4:port  ·  default 5050"
-            ),
+            asio_link_host::tr!(IPV4_OR_IPV4_PORT_DEFAULT_5050),
             &addr,
         ) else {
             return Ok(());
         };
         addr = net::address(&value)
-            .map_err(|_| {
-                asio_link_host::tr!("Неверный IPv4 или порт", "Invalid IPv4 address or port")
-            })?
+            .map_err(|_| asio_link_host::tr!(INVALID_IPV4_ADDRESS_OR_PORT))?
             .to_string();
         if input {
             let Some(ms) = parameter::prompt(
                 win,
                 "NETWORK IN",
-                asio_link_host::tr!("Задержка, мс", "Latency, ms"),
+                asio_link_host::tr!(LATENCY_MS),
                 &delay.to_string(),
             ) else {
                 return Ok(());
@@ -85,7 +80,7 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
                 .parse::<f64>()
                 .ok()
                 .filter(|v| (-250. ..=250.).contains(v))
-                .ok_or(asio_link_host::tr!("Неверная задержка", "Invalid latency"))?;
+                .ok_or(asio_link_host::tr!(INVALID_LATENCY))?;
         } else {
             let default = if rate == 0 {
                 app(|a| a.live.as_ref().map_or(48000, |l| l.stream().rate() as u32))
@@ -95,25 +90,22 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
             let Some(hz) = parameter::prompt(
                 win,
                 "NETWORK OUT",
-                asio_link_host::tr!("Частота, Гц", "Rate, Hz"),
+                asio_link_host::tr!(RATE_HZ),
                 &default.to_string(),
             ) else {
                 return Ok(());
             };
-            rate =
-                hz.parse()
-                    .ok()
-                    .filter(|v| *v > 0 && *v <= 655350)
-                    .ok_or(asio_link_host::tr!(
-                        "Неверная частота",
-                        "Invalid sample rate"
-                    ))?;
+            rate = hz
+                .parse()
+                .ok()
+                .filter(|v| *v > 0 && *v <= 655350)
+                .ok_or(asio_link_host::tr!(INVALID_SAMPLE_RATE))?;
             let Some(idx) = menu(
                 win,
                 vec![
-                    asio_link_host::tr!("16 бит", "16 bit").into(),
-                    asio_link_host::tr!("24 бита", "24 bit").into(),
-                    asio_link_host::tr!("32 бита", "32 bit").into(),
+                    asio_link_host::tr!(LABEL_16_BIT).into(),
+                    asio_link_host::tr!(LABEL_24_BIT).into(),
+                    asio_link_host::tr!(LABEL_32_BIT).into(),
                 ],
             ) else {
                 return Ok(());
@@ -123,21 +115,17 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
         app(|a| a.network(g, &addr, rate, bits, delay));
         return Ok(());
     }
-    let endpoint = net::address(&addr)
-        .map_err(|_| asio_link_host::tr!("Проверьте адрес", "Check the address"))?;
+    let endpoint = net::address(&addr).map_err(|_| asio_link_host::tr!(CHECK_THE_ADDRESS))?;
     if endpoint.port() == 0 {
-        return Err(asio_link_host::tr!("Укажите ненулевой порт", "Enter a nonzero port").into());
+        return Err(asio_link_host::tr!(ENTER_A_NONZERO_PORT).into());
     }
     let msg = if input {
         asio_link_host::local_format!(
-            "Принимать звук на {endpoint} без проверки отправителя?",
-            "Receive audio on {endpoint} without verifying the sender?"
+            FMT_RECEIVE_AUDIO_ON_WITHOUT_VERIFYING_THE_SENDER,
+            endpoint = endpoint
         )
     } else {
-        asio_link_host::local_format!(
-            "Передавать звук на {endpoint} без шифрования?",
-            "Send unencrypted audio to {endpoint}?"
-        )
+        asio_link_host::local_format!(FMT_SEND_UNENCRYPTED_AUDIO_TO, endpoint = endpoint)
     };
     if !confirm(win, &msg) {
         return Ok(());

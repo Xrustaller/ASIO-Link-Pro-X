@@ -29,33 +29,27 @@ fn entries(a: &App) -> Vec<(Command, String)> {
     use Command::*;
     let mut rows = Vec::new();
     if a.live.is_some() {
-        rows.push((
-            AsioPanel,
-            tr!("Панель драйвера ASIO…", "ASIO control panel…").into(),
-        ));
+        rows.push((AsioPanel, tr!(ASIO_CONTROL_PANEL).into()));
     }
-    rows.push((WindowsSound, tr!("Звук Windows…", "Windows Sound…").into()));
+    rows.push((WindowsSound, tr!(WINDOWS_SOUND).into()));
     if let Some(l) = &a.live {
         rows.push((Separator, String::new()));
-        rows.push((
-            Clients,
-            counted(tr!("Клиенты ASIO", "ASIO clients"), l.clients.len()),
-        ));
+        rows.push((Clients, counted(tr!(ASIO_CLIENTS), l.clients.len())));
         rows.push((
             Looper,
             if l.looping {
-                tr!("Выключить LOOPER", "Disable LOOPER")
+                tr!(DISABLE_LOOPER)
             } else {
-                tr!("Включить LOOPER…", "Enable LOOPER…")
+                tr!(ENABLE_LOOPER)
             }
             .into(),
         ));
         rows.push((
             Network2,
             if l.jobs[3].is_some() || l.jobs[4].is_some() {
-                tr!("Остановить NETWORK 2", "Stop NETWORK 2")
+                tr!(STOP_NETWORK_2)
             } else {
-                tr!("Запустить NETWORK 2…", "Start NETWORK 2…")
+                tr!(START_NETWORK_2)
             }
             .into(),
         ));
@@ -68,9 +62,9 @@ fn entries(a: &App) -> Vec<(Command, String)> {
             rows.push((
                 Recovery,
                 if l.recover {
-                    tr!("Отключить автовосстановление ASIO", "Disable ASIO recovery")
+                    tr!(DISABLE_ASIO_RECOVERY)
                 } else {
-                    tr!("Включить автовосстановление ASIO…", "Enable ASIO recovery…")
+                    tr!(ENABLE_ASIO_RECOVERY)
                 }
                 .into(),
             ));
@@ -78,13 +72,7 @@ fn entries(a: &App) -> Vec<(Command, String)> {
         if l.wdm {
             rows.push((
                 KeepOpen,
-                counted(
-                    tr!(
-                        "Держать выходы WASAPI открытыми",
-                        "Keep WASAPI outputs open"
-                    ),
-                    l.warm.len(),
-                ),
+                counted(tr!(KEEP_WASAPI_OUTPUTS_OPEN), l.warm.len()),
             ));
         }
     } else {
@@ -96,9 +84,9 @@ fn entries(a: &App) -> Vec<(Command, String)> {
             let text = if a.rack == id {
                 format!("✓  {label}")
             } else if a.has_pair(id) {
-                local_format!("Открыть {label}", "Show {label}")
+                local_format!(FMT_SHOW, label = label)
             } else {
-                local_format!("Добавить {label} в профиль", "Add {label} to profile")
+                local_format!(FMT_ADD_TO_PROFILE, label = label)
             };
             rows.push((Rack(id), text));
         }
@@ -107,18 +95,15 @@ fn entries(a: &App) -> Vec<(Command, String)> {
     if a.live.is_none() {
         rows.push((Test, test_label(a.source)));
     }
-    rows.push((Status, tr!("Состояние модулей…", "Module status…").into()));
+    rows.push((Status, tr!(SHOW_MODULE_STATUS).into()));
     if a.live.as_ref().is_some_and(|l| l.wdm) {
-        rows.push((
-            Diagnostics,
-            tr!("Диагностика WDM…", "WDM diagnostics…").into(),
-        ));
+        rows.push((Diagnostics, tr!(SHOW_WDM_DIAGNOSTICS).into()));
     }
     rows
 }
 
 fn test_label(source: Option<usize>) -> String {
-    let test = tr!("Проверка маршрутов", "Test routing");
+    let test = tr!(TEST_ROUTING);
     match source {
         Some(_) => format!("{test} ({})…", src_label(source)),
         None => format!("{test}…"),

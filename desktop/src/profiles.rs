@@ -123,10 +123,7 @@ impl Library {
         Ok(())
     }
     fn items(&self, current: Option<&Path>) -> Vec<String> {
-        let mut items = vec![
-            asio_link_host::tr!("Создать", "Create").into(),
-            String::new(),
-        ];
+        let mut items = vec![asio_link_host::tr!(CREATE).into(), String::new()];
         for p in &self.paths {
             let duplicate = self
                 .paths
@@ -149,14 +146,14 @@ impl Library {
         if !self.paths.is_empty() {
             items.push(String::new())
         }
-        items.push(asio_link_host::tr!("Открыть…", "Open…").into());
+        items.push(asio_link_host::tr!(OPEN).into());
         items
     }
 }
 pub fn remember(a: &mut App) {
     if let Some(path) = &a.path {
         if let Err(e) = index().and_then(|file| a.profiles.select(path, &file)) {
-            a.note = asio_link_host::local_format!("Список профилей · {e}", "Profile list · {e}")
+            a.note = asio_link_host::local_format!(FMT_PROFILE_LIST, e = e)
         }
     }
 }
@@ -166,9 +163,7 @@ pub fn startup(a: &mut App, file: Option<OsString>, auto: bool) -> bool {
 fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<Library>) -> bool {
     match library {
         Ok(lib) => a.profiles = lib,
-        Err(e) => {
-            a.note = asio_link_host::local_format!("Список профилей · {e}", "Profile list · {e}")
-        }
+        Err(e) => a.note = asio_link_host::local_format!(FMT_PROFILE_LIST, e = e),
     }
     if let Some(path) = file {
         match a.load(&PathBuf::from(path)) {
@@ -188,11 +183,7 @@ fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<
                 if a.driver == id && a.channels == n && a.encode(false).unwrap() == bytes {
                     return true;
                 }
-                a.note = asio_link_host::tr!(
-                    "Профиль изменён · автозапуск отменён",
-                    "Profile changed · auto start cancelled"
-                )
-                .into();
+                a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
             }
         }
         Err(e) => {
@@ -227,10 +218,7 @@ pub unsafe fn choose(win: HWND) {
         if app(|a| a.live.is_some()) {
             alert(
                 win,
-                asio_link_host::tr!(
-                    "Для создания пустого профиля остановите ASIO.",
-                    "Stop ASIO to create an empty profile."
-                ),
+                asio_link_host::tr!(STOP_ASIO_TO_CREATE_AN_EMPTY_PROFILE),
             );
             return;
         }
@@ -288,7 +276,7 @@ pub fn roundtrip() {
     assert!(a.routes.is_empty() && !a.dirty() && a.source.is_none());
     assert_eq!(
         a.profiles.items(None),
-        ["Создать", "", asio_link_host::tr!("Открыть…", "Open…")]
+        ["Создать", "", asio_link_host::tr!(OPEN)]
     );
     fs::create_dir_all(two.parent().unwrap()).unwrap();
     a.create_profile(&one).unwrap();

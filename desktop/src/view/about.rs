@@ -17,19 +17,15 @@ const PANEL: u32 = 0x151d29;
 
 fn credits(driver: &str) -> [(&'static str, &str); 4] {
     [
-        (tr!("Порт на Rust", "Rust port"), "Xrustaller"),
-        (
-            tr!("Оригинал", "Original software"),
-            "John Shield  /  O Deus Audio",
-        ),
-        (tr!("Ресемплер", "Resampler"), "r8brain-free-src  ·  MIT"),
+        (tr!(RUST_PORT), "Xrustaller"),
+        (tr!(ORIGINAL_SOFTWARE), "John Shield  /  O Deus Audio"),
+        (tr!(RESAMPLER), "r8brain-free-src  ·  MIT"),
         ("ASIOVADPRO", driver),
     ]
 }
 
 fn template(driver: &str) -> Vec<u32> {
-    let mut b =
-        crate::dialog_template::DialogTemplate::modal(tr!("О программе", "About"), 300, 184, 9);
+    let mut b = crate::dialog_template::DialogTemplate::modal(tr!(ABOUT), 300, 184, 9);
     // Give the static control a textual equivalent for accessibility tools.
     let mut body = format!("ASIO Link Pro X  {VERSION}");
     for (name, value) in credits(driver) {
@@ -38,9 +34,9 @@ fn template(driver: &str) -> Vec<u32> {
     for (id, x, y, width, h, label) in [
         (BODY, 0, 0, 300, 146, body.as_str()),
         (PROJECT, 12, 154, 53, 19, "GitHub"),
-        (LICENSES, 70, 154, 63, 19, tr!("Лицензии", "Licenses")),
-        (DONATE, 138, 154, 79, 19, tr!("Поддержать", "Donate")),
-        (1, 225, 154, 63, 19, tr!("Закрыть", "Close")),
+        (LICENSES, 70, 154, 63, 19, tr!(LICENSES)),
+        (DONATE, 138, 154, 79, 19, tr!(DONATE)),
+        (1, 225, 154, 63, 19, tr!(CLOSE)),
     ] {
         let (class, flags) = if id == BODY {
             (0x82, 0x0d) // SS_OWNERDRAW
@@ -175,11 +171,7 @@ pub(crate) unsafe fn show(owner: HWND) -> Result<(), String> {
         LPARAM(version as isize),
     );
     if result < 0 {
-        return Err(tr!(
-            "Не удалось открыть окно «О программе».",
-            "Could not open About."
-        )
-        .into());
+        return Err(tr!(COULD_NOT_OPEN_ABOUT).into());
     }
     Ok(())
 }
@@ -203,11 +195,10 @@ unsafe fn preview() {
     if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
         crate::tests::capture(
             win,
-            std::path::PathBuf::from(path).with_file_name(if asio_link_host::english() {
-                "about-en.bmp"
-            } else {
-                "about-ru.bmp"
-            }),
+            std::path::PathBuf::from(path).with_file_name(format!(
+                "about-{}.bmp",
+                asio_link_host::i18n::language().code()
+            )),
             true,
         );
     }
@@ -215,15 +206,21 @@ unsafe fn preview() {
 }
 #[test]
 fn about_dialog() {
+    use asio_link_host::i18n;
+    let old = i18n::language();
     unsafe {
         preview();
     }
     if std::env::var_os("ASIO_PREVIEW").is_some() {
-        let old = asio_link_host::english();
-        asio_link_host::set_english(!old);
-        unsafe {
-            preview();
+        for index in 0..i18n::LANGUAGES.len() {
+            let lang = i18n::Language::from_index(index).unwrap();
+            if lang != old {
+                i18n::set_language(lang);
+                unsafe {
+                    preview();
+                }
+            }
         }
-        asio_link_host::set_english(old);
+        i18n::set_language(old);
     }
 }

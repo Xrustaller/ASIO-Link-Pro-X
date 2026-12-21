@@ -135,8 +135,8 @@ pub fn labels() -> (String, String, bool) {
     use asio_link_host::tr;
     let state = STATUS.get();
     let status = match state {
-        State::Current => tr!("Обновлений нет", "Up to date"),
-        State::Failed => tr!("Ошибка проверки", "Check failed"),
+        State::Current => tr!(UP_TO_DATE),
+        State::Failed => tr!(CHECK_FAILED),
         _ => "",
     };
     let label = if status.is_empty() {
@@ -145,11 +145,11 @@ pub fn labels() -> (String, String, bool) {
         format!("v{CURRENT} · {status}")
     };
     let button = if let Some(tag) = available() {
-        format!("{} {tag} · GitHub", tr!("Открыть", "Open"))
+        format!("{} {tag} · GitHub", tr!(OPEN_UPDATE))
     } else if state == State::Checking {
-        tr!("Проверка…", "Checking…").into()
+        tr!(CHECKING).into()
     } else {
-        tr!("Проверить обновления", "Check for updates").into()
+        tr!(CHECK_FOR_UPDATES).into()
     };
     (label, button, state == State::Checking)
 }
@@ -230,10 +230,7 @@ unsafe fn open_link(w: HWND, url: &str) {
     .0 as isize
         <= 32
     {
-        alert(
-            w,
-            asio_link_host::tr!("Не удалось открыть ссылку.", "Could not open the link."),
-        );
+        alert(w, asio_link_host::tr!(COULD_NOT_OPEN_THE_LINK));
     }
 }
 

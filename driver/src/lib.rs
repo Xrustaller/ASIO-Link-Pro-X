@@ -267,7 +267,7 @@ unsafe extern "system" fn init(p: This, window: Ptr) -> i32 {
     }
 
     if (*p).primary {
-        return daw::init(p);
+        return daw::init(p, window);
     }
     (*p).state().driver.init();
     1
@@ -304,7 +304,7 @@ unsafe extern "system" fn error(p: This, dst: *mut u8) {
     if (*p).setup_needed {
         text(
             dst,
-            "Start ASIO in ASIO Link Pro X, then retry opening the device.",
+            "ASIO Link Pro X could not start. Check the ASIO driver and retry.",
         );
         return;
     }

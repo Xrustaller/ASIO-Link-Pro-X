@@ -27,8 +27,8 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
         match menu(
             win,
             vec![
-                asio_link_host::tr!("Текущий профиль", "Current profile").into(),
-                asio_link_host::tr!("Выбрать другой OAS…", "Choose another OAS…").into(),
+                asio_link_host::tr!(CURRENT_PROFILE).into(),
+                asio_link_host::tr!(CHOOSE_ANOTHER_OAS).into(),
             ],
         ) {
             Some(i) => i == 0,
@@ -42,54 +42,34 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     } else {
         let Some(path) = choose(
             win,
-            asio_link_host::tr!("Маршруты из отдельного OAS", "Routes from another OAS"),
-            if asio_link_host::english() {
-                w!("Profile\0*.oas\0")
-            } else {
-                w!("Профиль\0*.oas\0")
-            },
+            asio_link_host::tr!(ROUTES_FROM_ANOTHER_OAS),
+            asio_link_host::tr!(FILTER_PROFILE),
             false,
         ) else {
             return Ok(());
         };
         read_profile(path)?
     };
-    let doc = Document::parse(bytes)
-        .map_err(|_| asio_link_host::tr!("Неверный профиль OAS", "Invalid OAS profile"))?;
+    let doc = Document::parse(bytes).map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE))?;
     // Legacy five-rack files only contain the first NETWORK pair.
     // Keep explicit import possible without silently using unrelated routes.
     if doc.extra.is_empty()
         && !confirm(
             win,
             if second {
-                asio_link_host::tr!(
-                    "Использовать маршруты NETWORK для NETWORK 2?",
-                    "Use NETWORK routes for NETWORK 2?"
-                )
+                asio_link_host::tr!(USE_NETWORK_ROUTES_FOR_NETWORK_2)
             } else {
-                asio_link_host::tr!(
-                    "Использовать маршруты NETWORK для LOOPER?",
-                    "Use NETWORK routes for LOOPER?"
-                )
+                asio_link_host::tr!(USE_NETWORK_ROUTES_FOR_LOOPER)
             },
         )
     {
         return Ok(());
     }
-    let p = doc.auxiliary(second).map_err(|_| {
-        asio_link_host::tr!(
-            "В OAS нет нужной пары каналов.",
-            "This OAS lacks the required channel pair."
-        )
-    })?;
+    let p = doc
+        .auxiliary(second)
+        .map_err(|_| asio_link_host::tr!(THIS_OAS_LACKS_THE_REQUIRED_CHANNEL_PAIR))?;
     if !second {
-        if !confirm(
-            win,
-            asio_link_host::tr!(
-                "Включить LOOPER? Возможна обратная связь.",
-                "Enable LOOPER? Feedback is possible."
-            ),
-        ) {
+        if !confirm(win, asio_link_host::tr!(ENABLE_LOOPER_FEEDBACK_IS_POSSIBLE)) {
             return Ok(());
         }
         return control(|l| {
@@ -102,9 +82,9 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     let Some(choice) = menu(
         win,
         vec![
-            asio_link_host::tr!("Приём", "Receive").into(),
-            asio_link_host::tr!("Передача", "Send").into(),
-            asio_link_host::tr!("Оба направления", "Both directions").into(),
+            asio_link_host::tr!(RECEIVE).into(),
+            asio_link_host::tr!(SEND).into(),
+            asio_link_host::tr!(BOTH_DIRECTIONS).into(),
         ],
     ) else {
         return Ok(());
@@ -112,22 +92,19 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     let addr = |g: u8| -> Result<_, String> {
         let b = p
             .group(u32::from(g))
-            .ok_or(asio_link_host::tr!("Нет группы", "Missing group"))?;
+            .ok_or(asio_link_host::tr!(MISSING_GROUP))?;
         let name = String::from_utf8_lossy(&b[0x8012..0x8092]);
         let endpoint = net::address(name.split('\0').next().unwrap_or(""))
-            .map_err(|_| asio_link_host::tr!("Неверный адрес", "Invalid address"))?;
+            .map_err(|_| asio_link_host::tr!(INVALID_ADDRESS))?;
         if endpoint.port() == 0 {
-            return Err(asio_link_host::tr!("Нулевой порт", "Port is zero").into());
+            return Err(asio_link_host::tr!(PORT_IS_ZERO).into());
         }
         Ok((endpoint, b))
     };
     let mut details = String::new();
     let rx = if choice != 1 {
         let (ep, b) = addr(4)?;
-        details.push_str(&asio_link_host::local_format!(
-            "\nПриём на {ep}",
-            "\nReceive on {ep}"
-        ));
+        details.push_str(&asio_link_host::local_format!(FMT_RECEIVE_ON, ep = ep));
         Some((
             ep,
             f64::from_le_bytes(b[0x80a0..0x80a8].try_into().unwrap()),
@@ -138,10 +115,7 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     };
     let tx = if choice != 0 {
         let (ep, b) = addr(5)?;
-        details.push_str(&asio_link_host::local_format!(
-            "\nПередача на {ep}",
-            "\nSend to {ep}"
-        ));
+        details.push_str(&asio_link_host::local_format!(FMT_SEND_TO, ep = ep));
         Some((
             ep,
             u32::from_le_bytes(b[0x8098..0x809c].try_into().unwrap()),
@@ -153,8 +127,8 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     if !confirm(
         win,
         &asio_link_host::local_format!(
-            "Запустить NETWORK 2?{details}\nБез шифрования и проверки отправителя.",
-            "Start NETWORK 2?{details}\nNo encryption or sender verification."
+            FMT_START_NETWORK_2_NO_ENCRYPTION_OR_SENDER,
+            details = details
         ),
     ) {
         return Ok(());

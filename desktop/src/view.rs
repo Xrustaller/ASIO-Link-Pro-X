@@ -96,7 +96,7 @@ pub fn src_label(s: Option<usize>) -> String {
             n % 32 + 1
         )
     })
-    .unwrap_or(asio_link_host::tr!("Выкл.", "Off").into())
+    .unwrap_or(asio_link_host::tr!(OFF).into())
 }
 pub(crate) const BG: u32 = 0x0d121a;
 pub(crate) const TEXT: u32 = 0xe6edf7;
@@ -264,110 +264,59 @@ fn hint(act: Action, a: &App) -> String {
     use asio_link_host::tr;
     use Action::*;
     match act {
-        ResetAsio => tr!(
-            "Запросить сброс ASIO у хоста",
-            "Request an ASIO reset from the host"
-        ),
-        ResetNetwork => tr!(
-            "Сбросить позицию приёма к заданной задержке",
-            "Reset input position to the selected latency"
-        ),
-        Audio => tr!("Запуск и остановка ASIO", "Start or stop ASIO"),
-        Devices => tr!(
-            "Панели устройств, маршруты и диагностика",
-            "Device panels, routing and diagnostics"
-        ),
-        Flow if a.flow => tr!("Скрыть связи", "Hide connections"),
-        Flow => tr!("Показать связи", "Show connections"),
+        ResetAsio => tr!(REQUEST_AN_ASIO_RESET_FROM_THE_HOST),
+        ResetNetwork => tr!(RESET_INPUT_POSITION_TO_THE_SELECTED_LATENCY),
+        Audio => tr!(START_OR_STOP_ASIO),
+        Devices => tr!(DEVICE_PANELS_ROUTING_AND_DIAGNOSTICS),
+        Flow if a.flow => tr!(HIDE_CONNECTIONS),
+        Flow => tr!(SHOW_CONNECTIONS),
         Record => match recording(a) {
-            Recording::Idle => tr!(
-                "Записать в FLAC · до 8 каналов DRIVER OUT MIX",
-                "Record up to 8 DRIVER OUT MIX channels to FLAC"
-            ),
-            Recording::Saving => tr!("Сохранение FLAC…", "Saving FLAC…"),
-            Recording::Active => tr!("Остановить запись FLAC", "Stop FLAC recording"),
-            Recording::Error => tr!(
-                "Ошибка записи FLAC · закрыть файл",
-                "FLAC recording error · close file"
-            ),
-            Recording::Drops => tr!(
-                "Потери при записи FLAC · остановить запись",
-                "FLAC recording drops · stop recording"
-            ),
+            Recording::Idle => tr!(RECORD_UP_TO_8_DRIVER_OUT_MIX),
+            Recording::Saving => tr!(SAVING_FLAC),
+            Recording::Active => tr!(STOP_FLAC_RECORDING),
+            Recording::Error => tr!(FLAC_RECORDING_ERROR_CLOSE_FILE),
+            Recording::Drops => tr!(FLAC_RECORDING_DROPS_STOP_RECORDING),
         },
-        Net(4) => tr!(
-            "Приём по TCP · адрес и синхронизация",
-            "TCP input · address and sync"
-        ),
-        Net(_) => tr!(
-            "Передача по TCP · адрес и формат",
-            "TCP output · address and format"
-        ),
-        Update => tr!("Открыть релиз на GitHub", "Open release on GitHub"),
-        Tool => tr!(
-            "Настройки ASIO, WDM и языка",
-            "ASIO, WDM and language settings"
-        ),
+        Net(4) => tr!(TCP_INPUT_ADDRESS_AND_SYNC),
+        Net(_) => tr!(TCP_OUTPUT_ADDRESS_AND_FORMAT),
+        Update => tr!(OPEN_RELEASE_ON_GITHUB),
+        Tool => tr!(ASIO_WDM_AND_LANGUAGE_SETTINGS),
         Rack(id) if !a.has_pair(id) && a.live.is_some() => {
-            tr!("Нет в профиле", "Missing from profile")
+            tr!(MISSING_FROM_PROFILE)
         }
-        Rack(_) => tr!("Показать пару шин", "Show rack pair"),
-        Profiles | Create | Open => tr!(
-            "Выбрать профиль, создать или открыть файл",
-            "Select, create or open a profile"
-        ),
-        SaveAs => tr!("Сохранить как… · Ctrl+Shift+S", "Save as… · Ctrl+Shift+S"),
-        Save => tr!("Сохранить изменения · Ctrl+S", "Save changes · Ctrl+S"),
-        Undo => tr!(
-            "Отменить последнее изменение · Ctrl+Z",
-            "Undo last change · Ctrl+Z"
-        ),
-        Delete => tr!(
-            "Убрать выбранную связь · Del",
-            "Remove selected connection · Del"
-        ),
-        Gain => tr!("Уровень выбранной связи", "Selected connection gain"),
-        Source => tr!("Тест маршрутов без запуска ASIO", "Test routing offline"),
-        Master(_) => tr!(
-            "Уровень шины · тяните вверх или вниз",
-            "Rack gain · drag up or down"
-        ),
-        Delay(4, _) => tr!(
-            "Задержка NETWORK IN · тяните вверх или вниз",
-            "NETWORK IN latency · drag up or down"
-        ),
+        Rack(_) => tr!(SHOW_RACK_PAIR),
+        Profiles | Create | Open => tr!(SELECT_CREATE_OR_OPEN_A_PROFILE),
+        SaveAs => tr!(SAVE_AS_CTRL_SHIFT_S),
+        Save => tr!(SAVE_CHANGES_CTRL_S),
+        Undo => tr!(UNDO_LAST_CHANGE_CTRL_Z),
+        Delete => tr!(REMOVE_SELECTED_CONNECTION_DEL),
+        Gain => tr!(SELECTED_CONNECTION_GAIN),
+        Source => tr!(TEST_ROUTING_OFFLINE),
+        Master(_) => tr!(RACK_GAIN_DRAG_UP_OR_DOWN),
+        Delay(4, _) => tr!(NETWORK_IN_LATENCY_DRAG_UP_OR_DOWN),
         Delay(g, pair) => {
             if let Some(stats) = a.live.as_ref().and_then(|l| l.activity.wdm.as_ref()) {
                 let code = stats.streams[(g - 2) as usize][pair].code;
                 let desc = match code {
                     0 => "OK",
-                    1 => tr!("Передача звука", "Streaming"),
-                    2 => tr!("Нет потока WDM", "No WDM stream"),
-                    3 => tr!("Неактивно", "Inactive"),
-                    4 => tr!("Пауза", "Paused"),
-                    5 => tr!("Остановлено", "Stopped"),
-                    0x80000000 => tr!("Частоты не совпадают", "Sample rate mismatch"),
-                    0x80000001 => tr!("Буфер недоступен", "Cannot lock buffer"),
-                    0x80000002 => tr!("Формат ASIO не поддерживается", "Unsupported ASIO format"),
-                    0x80000004 => tr!("Ошибка формата WDM", "Invalid WDM format"),
-                    0x80000069 => tr!("Драйвер недоступен", "Driver unavailable"),
+                    1 => tr!(STREAMING),
+                    2 => tr!(NO_WDM_STREAM),
+                    3 => tr!(INACTIVE),
+                    4 => tr!(PAUSED_STATUS),
+                    5 => tr!(STOPPED),
+                    0x80000000 => tr!(SAMPLE_RATE_MISMATCH),
+                    0x80000001 => tr!(CANNOT_LOCK_BUFFER),
+                    0x80000002 => tr!(UNSUPPORTED_ASIO_FORMAT),
+                    0x80000004 => tr!(INVALID_WDM_FORMAT),
+                    0x80000069 => tr!(DRIVER_UNAVAILABLE),
                     _ => return format!("WDM {:02} · 0x{code:08X}", pair + 1),
                 };
                 return format!("{} {:02} · {desc}", name(g, a.tab()), pair + 1);
             }
-            tr!(
-                "Задержка WDM · ПКМ — сброс · двойной щелчок по числу — ввод",
-                "WDM latency · right-click to reset · double-click value to edit"
-            )
+            tr!(WDM_LATENCY_RIGHT_CLICK_TO_RESET_DOUBLE)
         }
-        Map(..) => tr!(
-            "Создать связи 1–1 или очистить банк",
-            "Connect 1–1 or clear the bank"
-        ),
-        List => tr!(
-            "Выбрать связь из списка",
-            "Select a connection from the list"
-        ),
+        Map(..) => tr!(CONNECT_1_1_OR_CLEAR_THE_BANK),
+        List => tr!(SELECT_A_CONNECTION_FROM_THE_LIST),
     }
     .into()
 }

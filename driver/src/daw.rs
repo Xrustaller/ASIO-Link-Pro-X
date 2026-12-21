@@ -1,6 +1,6 @@
 //! Start the primary engine outside DllMain and audio callbacks.
 use super::*;
-use asio_link_host::invite::Invite;
+use asio_link_host::invite::{self, Invite};
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
@@ -8,6 +8,7 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::{
     core::{HSTRING, PCWSTR},
     Win32::{Foundation::HMODULE, System::LibraryLoader::*, UI::WindowsAndMessaging::*},
@@ -82,19 +83,28 @@ unsafe fn start_embedded() -> Option<()> {
     Some(())
 }
 
-unsafe fn wait_for_host() -> Option<Invite> {
+// All messages use integer values only, including across process boundaries.
+unsafe fn setup_query(win: HWND, msg: u32, arg: isize) -> Option<usize> {
+    let mut value = 0;
+    let sent = SendMessageTimeoutW(
+        win,
+        msg,
+        WPARAM(std::process::id() as usize),
+        LPARAM(arg),
+        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+        1000,
+        Some(&mut value),
+    );
+    (sent.0 != 0).then_some(value)
+}
+
+unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     if let Ok(inv) = Invite::daw() {
         return Some(inv);
     }
     let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
     let mut child = if let Ok(win) = FindWindowW(&class, PCWSTR::null()) {
         restore(win);
-        if !GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup"))
-            .0
-            .is_null()
-        {
-            return Invite::daw().ok();
-        }
         // Keep the control panel side-effect free. Only IASIO::init asks
         // a retained window to publish another primary invitation.
         let _ = PostMessageW(
@@ -118,20 +128,75 @@ unsafe fn wait_for_host() -> Option<Invite> {
                 .ok()?,
         )
     };
-    // init often runs on the DAW's UI thread. Only wait for automatic
-    // startup, without pumping the host's messages or re-entering its ASIO calls.
-    let until = Instant::now() + Duration::from_secs(3);
+    // Bound the hardware wait separately from the interactive first-run dialog.
+    let mut until = Instant::now() + Duration::from_secs(3);
+    let mut submitted = false;
     while Instant::now() < until {
         if let Ok(inv) = Invite::daw() {
             return Some(inv);
         }
         let window = FindWindowW(&class, PCWSTR::null()).ok();
         if let Some(win) = window {
-            if !GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup"))
-                .0
-                .is_null()
-            {
-                return Invite::daw().ok();
+            let state = GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup")).0 as usize;
+            match state {
+                invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM if !submitted => {
+                    let Some(state) = setup_query(win, invite::BEGIN_DAW_SETUP, 0) else {
+                        // A timed-out message may still be dispatched by the UI thread.
+                        let _ =
+                            PostMessageW(Some(win), invite::CANCEL_DAW_SETUP, WPARAM(0), LPARAM(0));
+                        return None;
+                    };
+                    if !matches!(state, invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM) {
+                        return None;
+                    }
+                    let selected = setup_query(win, invite::DAW_DRIVER_HALF, 1)
+                        .zip(setup_query(win, invite::DAW_DRIVER_HALF, 0))
+                        .map(|(hi, lo)| {
+                            windows::core::GUID::from_u128((hi as u128) << 64 | lo as u128)
+                        });
+                    let parent = HWND(owner);
+                    let mut pid = 0;
+                    let parent = (!owner.is_null()
+                        && GetWindowThreadProcessId(parent, Some(&mut pid)) != 0
+                        && pid == std::process::id())
+                    .then_some(parent);
+                    let Some((id, wdm)) = asio_desktop::choose_driver(
+                        parent,
+                        state == invite::CHOOSE_ASIO_WDM,
+                        selected,
+                    ) else {
+                        if setup_query(win, invite::CANCEL_DAW_SETUP, 0).is_none() {
+                            let _ = PostMessageW(
+                                Some(win),
+                                invite::CANCEL_DAW_SETUP,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        return None;
+                    };
+                    let guid = id.to_u128();
+                    let msg = if wdm {
+                        invite::START_DAW_WDM
+                    } else {
+                        invite::START_DAW
+                    };
+                    if PostMessageW(
+                        Some(win),
+                        msg,
+                        WPARAM((guid >> 64) as usize),
+                        LPARAM(guid as isize),
+                    )
+                    .is_err()
+                    {
+                        let _ = setup_query(win, invite::CANCEL_DAW_SETUP, 0);
+                        return None;
+                    }
+                    submitted = true;
+                    until = Instant::now() + Duration::from_secs(3);
+                }
+                0 | invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM => (),
+                _ => return Invite::daw().ok(),
             }
         }
         if let Some(proc) = &mut child {
@@ -145,11 +210,16 @@ unsafe fn wait_for_host() -> Option<Invite> {
     }
     None
 }
-pub(super) unsafe fn init(p: This) -> i32 {
+pub(super) unsafe fn init(p: This, owner: Ptr) -> i32 {
     if (*p).peer.is_some() {
         return peer_asio::init(p, null_mut());
     }
-    let Some(inv) = wait_for_host() else {
+    // The modal picker can dispatch another init on the same DAW thread.
+    static INITIALIZING: Mutex<()> = Mutex::new(());
+    let Ok(_guard) = INITIALIZING.try_lock() else {
+        return 0;
+    };
+    let Some(inv) = wait_for_host(owner) else {
         (*p).setup_needed = true;
         return 0;
     };

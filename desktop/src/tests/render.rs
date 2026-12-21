@@ -74,16 +74,16 @@ unsafe fn capture_size(win: HWND, path: PathBuf, is_dialog: bool, size: (i32, i3
     ReleaseDC(Some(win), screen);
 }
 pub(super) unsafe fn localized_preview(win: HWND, path: PathBuf) {
-    let previous = asio_link_host::english();
+    let previous = asio_link_host::i18n::language();
     let english = path.with_file_name(format!(
         "{}-en.bmp",
         path.file_stem().unwrap().to_string_lossy()
     ));
-    asio_link_host::set_english(false);
+    asio_link_host::i18n::set_language(asio_link_host::i18n::Language::default());
     preview(win, path);
-    asio_link_host::set_english(true);
+    asio_link_host::i18n::set_language(asio_link_host::i18n::Language::from_code("en").unwrap());
     preview(win, english);
-    asio_link_host::set_english(previous);
+    asio_link_host::i18n::set_language(previous);
 }
 
 pub(super) unsafe fn daw_previews(win: HWND, path: PathBuf) {

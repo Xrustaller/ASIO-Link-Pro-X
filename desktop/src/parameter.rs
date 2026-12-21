@@ -41,17 +41,11 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 alert(
                     hwnd,
                     if timing {
-                        asio_link_host::tr!(
-                            "Задержка от −50 до 50 мс.",
-                            "Enter a latency from −50 to 50 ms."
-                        )
+                        asio_link_host::tr!(ENTER_A_LATENCY_FROM_50_TO_50)
                     } else if (*p).master {
-                        asio_link_host::tr!("Уровень от 0 до 256.", "Enter a level from 0 to 256.")
+                        asio_link_host::tr!(ENTER_A_LEVEL_FROM_0_TO_256)
                     } else {
-                        asio_link_host::tr!(
-                            "Введите целое число от 0 до 2147483647.",
-                            "Enter an integer from 0 to 2147483647."
-                        )
+                        asio_link_host::tr!(ENTER_AN_INTEGER_FROM_0_TO_2147483647)
                     },
                 );
                 return 1;
@@ -75,9 +69,9 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
     let title = if let Some((title, _)) = custom {
         title
     } else if timing {
-        asio_link_host::tr!("Задержка WDM", "WDM latency")
+        asio_link_host::tr!(WDM_LATENCY)
     } else {
-        asio_link_host::tr!("Уровень сигнала", "Signal level")
+        asio_link_host::tr!(SIGNAL_LEVEL)
     };
     let mut b = crate::dialog_template::DialogTemplate::modal(
         title,
@@ -98,9 +92,9 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         if let Some((_, label)) = custom {
             label
         } else if timing {
-            asio_link_host::tr!("Задержка, мс", "Latency, ms")
+            asio_link_host::tr!(LATENCY_MS)
         } else {
-            asio_link_host::tr!("Уровень OAS   ·   256 = 0 dB", "OAS level   ·   256 = 0 dB")
+            asio_link_host::tr!(OAS_LEVEL_256_0_DB)
         },
     );
     item(
@@ -122,7 +116,7 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
             195,
             14,
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            asio_link_host::tr!("Все группы", "All groups"),
+            asio_link_host::tr!(ALL_GROUPS),
         )
     }
     let y = if timing { 72 } else { 53 };
@@ -134,7 +128,7 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         68,
         17,
         WS_TABSTOP.0 | BS_OWNERDRAW as u32,
-        asio_link_host::tr!("Применить", "Apply"),
+        asio_link_host::tr!(APPLY),
     );
     item(
         0x80,
@@ -144,7 +138,7 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         66,
         17,
         WS_TABSTOP.0 | BS_OWNERDRAW as u32,
-        asio_link_host::tr!("Отмена", "Cancel"),
+        asio_link_host::tr!(CANCEL),
     );
     b.finish()
 }
@@ -180,13 +174,7 @@ pub unsafe fn ask(win: HWND, act: Action) {
             _ => (),
         })
     } else if result < 0 {
-        alert(
-            win,
-            asio_link_host::tr!(
-                "Ошибка открытия окна параметров.",
-                "Could not open the settings dialog."
-            ),
-        )
+        alert(win, asio_link_host::tr!(COULD_NOT_OPEN_THE_SETTINGS_DIALOG))
     }
 }
 #[test]
@@ -317,7 +305,7 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
             66,
             19,
             button,
-            asio_link_host::tr!("Нет", "No"),
+            asio_link_host::tr!(NO),
         );
     }
     add(
@@ -329,9 +317,9 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
         19,
         button,
         if question {
-            asio_link_host::tr!("Да", "Yes")
+            asio_link_host::tr!(YES)
         } else {
-            asio_link_host::tr!("ОК", "OK")
+            asio_link_host::tr!(OK)
         },
     );
     b.finish()

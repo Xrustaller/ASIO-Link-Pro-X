@@ -26,9 +26,9 @@
 ## Getting started
 
 1. Download the [x64 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) to register the ASIO DLL for your DAW. The ZIP lets you run the application without registration.
-2. Open **Menu** (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **Enable ASIOVADPRO**.
-3. Choose the input and output channel counts and select **Apply**.
-4. For standalone use, select **Start**. To use a DAW, select **ASIO Link Pro X** in its audio settings. The DAW then controls when ASIO starts and stops.
+2. **In a DAW**, select **ASIO Link Pro X** in the DAW’s audio settings. On first use, select your interface’s ASIO driver and click **OK**. Setup continues automatically. The DAW controls when ASIO starts and stops, and the app remembers the driver for that DAW.
+3. **In standalone mode**, open **Menu** (**F4**), select the driver and channel counts, and click **Apply**. Then select **Start**.
+4. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **Enable ASIOVADPRO** before confirming the driver selection.
 5. Use the profile menu to create or open a profile. Drag between channels to connect them. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
 
 ## Main window

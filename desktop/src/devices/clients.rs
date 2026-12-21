@@ -1,30 +1,22 @@
 use super::*;
 pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
-    let mut items =
-        vec![asio_link_host::tr!("Добавить приложение…", "Add application…").to_owned()];
+    let mut items = vec![asio_link_host::tr!(ADD_APPLICATION).to_owned()];
     app(|a| {
         if let Some(l) = &a.live {
             for c in &l.clients {
                 let state = match l.stream().peer_status(c.key) {
-                    Some(1) => asio_link_host::tr!("работает", "running"),
-                    Some(2) => asio_link_host::tr!("отключено", "disconnected"),
-                    Some(3) => asio_link_host::tr!("пауза", "paused"),
-                    Some(0) => asio_link_host::tr!("ожидание", "waiting"),
-                    _ => asio_link_host::tr!("занято", "busy"),
+                    Some(1) => asio_link_host::tr!(RUNNING),
+                    Some(2) => asio_link_host::tr!(DISCONNECTED),
+                    Some(3) => asio_link_host::tr!(PAUSED),
+                    Some(0) => asio_link_host::tr!(WAITING),
+                    _ => asio_link_host::tr!(BUSY),
                 };
-                items.push(asio_link_host::local_format!(
-                    "{}  ·  {}  ▸",
-                    "{}  ·  {}  ▸",
-                    c.name,
-                    state
-                ))
+                items.push(asio_link_host::local_format!(FMT_CLIENT_ROW, c.name, state))
             }
         }
     });
     let pick_new = items.len();
-    items.push(
-        asio_link_host::tr!("Добавить с другим профилем…", "Add with another profile…").into(),
-    );
+    items.push(asio_link_host::tr!(ADD_WITH_ANOTHER_PROFILE).into());
     let Some(i) = menu(win, items) else {
         return Ok(());
     };
@@ -34,19 +26,16 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
             let key = l.clients.get(i - 1)?.key;
             Some((key, l.stream().peer_input(key, None).ok()?))
         })
-        .ok_or(asio_link_host::tr!(
-            "Клиент недоступен",
-            "Client unavailable"
-        ))?;
+        .ok_or(asio_link_host::tr!(CLIENT_UNAVAILABLE))?;
         match menu(
             win,
             vec![
                 format!(
                     "{}{}",
                     if on { "✓  " } else { "" },
-                    asio_link_host::tr!("Направить в ASIO IN", "Route to ASIO IN")
+                    asio_link_host::tr!(ROUTE_TO_ASIO_IN)
                 ),
-                asio_link_host::tr!("Отключить", "Disconnect").into(),
+                asio_link_host::tr!(DISCONNECT).into(),
             ],
         ) {
             Some(0) => {
@@ -60,17 +49,14 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
             Some(1) => (),
             _ => return Ok(()),
         }
-        if !confirm(
-            win,
-            asio_link_host::tr!("Отключить приложение?", "Disconnect application?"),
-        ) {
+        if !confirm(win, asio_link_host::tr!(DISCONNECT_APPLICATION)) {
             return Ok(());
         }
         return control(|l| {
             let key = l
                 .clients
                 .get(i - 1)
-                .ok_or(asio_link_host::tr!("Сеанс завершён", "Session ended"))?
+                .ok_or(asio_link_host::tr!(SESSION_ENDED))?
                 .key;
             l.stream().remove_peer(key).map_err(|e| format!("{e:?}"))?;
             l.clients.remove(i - 1);
@@ -79,15 +65,8 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     }
     let Some(exe) = choose(
         win,
-        asio_link_host::tr!(
-            "Выберите приложение ASIO (x64)",
-            "Select ASIO application (x64)"
-        ),
-        if asio_link_host::english() {
-            w!("Application\0*.exe\0")
-        } else {
-            w!("Программа\0*.exe\0")
-        },
+        asio_link_host::tr!(SELECT_ASIO_APPLICATION_X64),
+        asio_link_host::tr!(FILTER_APPLICATION),
         false,
     ) else {
         return Ok(());
@@ -101,33 +80,25 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     let Some(path) = selected.or_else(|| {
         choose(
             win,
-            asio_link_host::tr!("Профиль приложения", "Application profile"),
-            if asio_link_host::english() {
-                w!("Profile\0*.oas\0")
-            } else {
-                w!("Профиль\0*.oas\0")
-            },
+            asio_link_host::tr!(APPLICATION_PROFILE),
+            asio_link_host::tr!(FILTER_PROFILE),
             false,
         )
     }) else {
         return Ok(());
     };
     let bytes = read_profile(path.clone())?;
-    let profile = Document::parse(bytes)
-        .map_err(|_| asio_link_host::tr!("Неверный профиль OAS", "Invalid OAS profile"))?;
+    let profile = Document::parse(bytes).map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE))?;
     let target = exe.file_name().unwrap_or_default().to_string_lossy();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let looper = if profile.has_looper() {
-        asio_link_host::tr!(" · общий LOOPER", " · shared LOOPER")
+        asio_link_host::tr!(SHARED_LOOPER)
     } else {
         ""
     };
     if !confirm(
         win,
-        &asio_link_host::local_format!(
-            "Подключить {target} · {name}{looper}?",
-            "Connect {target} · {name}{looper}?"
-        ),
+        &asio_link_host::local_format!(FMT_CONNECT, target = target, name = name, looper = looper),
     ) {
         return Ok(());
     }
@@ -153,12 +124,8 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         }
     })?;
     if let Some(key) = key {
-        profiles::save_client(&key, &path).map_err(|e| {
-            asio_link_host::local_format!(
-                "Приложение подключено. Профиль не запомнен · {e}",
-                "Connected. Profile not saved · {e}"
-            )
-        })?;
+        profiles::save_client(&key, &path)
+            .map_err(|e| asio_link_host::local_format!(FMT_CONNECTED_PROFILE_NOT_SAVED, e = e))?;
     }
     Ok(())
 }

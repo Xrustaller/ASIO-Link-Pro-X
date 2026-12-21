@@ -32,60 +32,36 @@ unsafe fn status(w: HWND, label: String) {
     });
     let error = app(|a| a.live.as_ref().and_then(|l| l.driver_error.clone()));
     let text = if pending {
-        Some(asio_link_host::tr!(
-            "Ожидание перезапуска ASIO в DAW…",
-            "Waiting for DAW to restart ASIO…"
-        ))
+        Some(asio_link_host::tr!(WAITING_FOR_DAW_TO_RESTART_ASIO))
     } else if changing {
-        Some(asio_link_host::tr!(
-            "Драйвер изменится после перезапуска ASIO в DAW.",
-            "The driver will change after the DAW restarts ASIO."
-        ))
+        Some(asio_link_host::tr!(THE_DRIVER_WILL_CHANGE_AFTER_THE_DAW))
     } else if error.is_some() {
         error.as_deref()
     } else if missing {
-        Some(asio_link_host::tr!(
-            "Выберите ASIO-драйвер.",
-            "Select an ASIO driver."
-        ))
+        Some(asio_link_host::tr!(SELECT_ASIO_DRIVER_PROMPT))
     } else if app(|a| {
         a.daw
             .as_ref()
             .is_some_and(|d| (d.pid == std::process::id()) != checked(w, 33))
     }) {
-        Some(asio_link_host::tr!(
-            "Режим движка изменится после перезапуска DAW.",
-            "Restart your DAW to switch engine modes."
-        ))
+        Some(asio_link_host::tr!(RESTART_YOUR_DAW_TO_SWITCH_ENGINE_MODES))
     } else if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, flag_id(i)) != flags[i])) {
         Some(if daw {
-            asio_link_host::tr!(
-                "Изменения вступят в силу после перезапуска ASIO в DAW.",
-                "Restart ASIO in your DAW to apply changes."
-            )
+            asio_link_host::tr!(RESTART_ASIO_IN_YOUR_DAW_TO_APPLY)
         } else {
-            asio_link_host::tr!(
-                "Изменения вступят в силу после перезапуска ASIO.",
-                "Restart ASIO to apply changes."
-            )
+            asio_link_host::tr!(RESTART_ASIO_TO_APPLY_CHANGES)
         })
     } else if unavailable
         .into_iter()
         .enumerate()
         .any(|(i, missing)| missing && !saved[5 + i] && checked(w, 25 + i as i32))
     {
-        Some(asio_link_host::tr!(
-            "Новую вкладку можно добавить после остановки ASIO.",
-            "Stop ASIO before adding a new tab."
-        ))
+        Some(asio_link_host::tr!(STOP_ASIO_BEFORE_ADDING_A_NEW_TAB))
     } else if [1, 3, 4]
         .into_iter()
         .any(|i| checked(w, flag_id(i)) != saved[i])
     {
-        Some(asio_link_host::tr!(
-            "Изменения вступят в силу при следующем запуске.",
-            "Changes take effect on the next launch."
-        ))
+        Some(asio_link_host::tr!(CHANGES_TAKE_EFFECT_ON_THE_NEXT_LAUNCH))
     } else {
         None
     };
@@ -108,7 +84,7 @@ pub(super) unsafe fn refresh(w: HWND) {
             false,
             false,
             false,
-            asio_link_host::tr!("ASIO остановлен", "ASIO stopped").into(),
+            asio_link_host::tr!(ASIO_STOPPED).into(),
         ),
     });
     let managed = app(|a| live::daw_running(a));
@@ -118,11 +94,11 @@ pub(super) unsafe fn refresh(w: HWND) {
             .is_some_and(|l| l.requested_driver().is_some())
     });
     let init = if managed {
-        asio_link_host::tr!("Управляется DAW", "Controlled by DAW")
+        asio_link_host::tr!(CONTROLLED_BY_DAW)
     } else if active && !running {
-        asio_link_host::tr!("Освободить ASIO", "Release ASIO")
+        asio_link_host::tr!(RELEASE_ASIO)
     } else {
-        asio_link_host::tr!("Инициализировать ASIO", "Initialize ASIO")
+        asio_link_host::tr!(INITIALIZE_ASIO)
     };
     refresh_text(w, 50, init);
     for (id, value) in [(40, tone), (41, through), (42, wave)] {
@@ -159,28 +135,21 @@ pub(super) unsafe fn refresh(w: HWND) {
         };
         let t = l.activity.timing;
         let monitor = asio_link_host::local_format!(
-            "ASIO {} · макс. {} мкс      Клиенты {} · макс. {} мкс",
-            "ASIO {} · peak {} µs      Clients {} · peak {} µs",
+            FMT_PROCESSING_TIMES,
             t.processing,
             t.max_processing,
             t.clients,
             t.max_clients
         );
         let stages = asio_link_host::local_format!(
-            "Блокировка {} мкс · Чтение WDM {} мкс · Запись WDM {} мкс · Выход {} мкс",
-            "Lock wait {} µs · WDM read {} µs · WDM write {} µs · Output {} µs",
+            FMT_STAGE_TIMES,
             t.graph_wait,
             t.wdm_read,
             t.wdm_write,
             t.output
         );
-        let errors = asio_link_host::local_format!(
-            "Превышения периода {} · Пропуски клиентов {} · Пики выхода > 0 дБ {}",
-            "Period overruns {} · Missed client blocks {} · Output peaks > 0 dB {}",
-            t.overruns,
-            t.missed,
-            t.overloads
-        );
+        let errors =
+            asio_link_host::local_format!(FMT_AUDIO_COUNTERS, t.overruns, t.missed, t.overloads);
         (monitor, stages, errors)
     });
     refresh_text(w, 74, &stages);

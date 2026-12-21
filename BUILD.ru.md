@@ -26,6 +26,10 @@ cargo build --release --locked --workspace
 
 При стандартной конфигурации Cargo приложение находится в `target/release/asio-desktop.exe`, DLL — в `target/release/asio_link_driver.dll`. Эти файлы можно собрать без Inno Setup и Python.
 
+## Переводы
+
+[Языковые файлы](locales/README.md) встраиваются при сборке. Cargo сверяет переводы приложения и установщика с английским оригиналом. Для добавления языка создайте каталог с переводом и зарегистрируйте язык в разделе `[Languages]` установщика.
+
 ## Проверки и упаковка
 
 ```powershell

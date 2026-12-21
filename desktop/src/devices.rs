@@ -85,16 +85,16 @@ fn complete(job: &mut asio_link_host::media::Job) -> Result<(), String> {
     job.finish().map_err(|e| e.to_string())?;
     if job.lost() > 0 {
         return Err(asio_link_host::local_format!(
-            "Пропущено блоков: {}",
-            "Dropped blocks: {}",
+            FMT_DROPPED_BLOCKS,
             job.lost()
         ));
     }
     Ok(())
 }
-unsafe fn choose(win: HWND, title: &str, filter: PCWSTR, save: bool) -> Option<PathBuf> {
+unsafe fn choose(win: HWND, title: &str, filter: &str, save: bool) -> Option<PathBuf> {
     let mut buf = [0u16; 32768];
     let caption = HSTRING::from(title);
+    let filter = HSTRING::from(filter);
     let folder = save
         .then(profiles::recording_dir)
         .flatten()
@@ -106,7 +106,7 @@ unsafe fn choose(win: HWND, title: &str, filter: PCWSTR, save: bool) -> Option<P
         lpstrInitialDir: folder
             .as_ref()
             .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-        lpstrFilter: filter,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
@@ -143,7 +143,7 @@ pub(crate) fn control(op: impl FnOnce(&mut Live) -> Result<(), String>) -> Resul
         a.switching = l.is_some();
         l
     }) else {
-        return Err(asio_link_host::tr!("Сначала запустите ASIO.", "Start ASIO first.").into());
+        return Err(asio_link_host::tr!(START_ASIO_FIRST).into());
     };
     let result = op(&mut l);
     app(|a| {
@@ -161,15 +161,8 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     }
     let Some(path) = choose(
         win,
-        asio_link_host::tr!(
-            "Запись DRIVER OUT MIX · FLAC 24 бит",
-            "Record DRIVER OUT MIX · 24-bit FLAC"
-        ),
-        if asio_link_host::english() {
-            w!("FLAC audio\0*.flac\0")
-        } else {
-            w!("Аудио FLAC\0*.flac\0")
-        },
+        asio_link_host::tr!(RECORD_DRIVER_OUT_MIX_24_BIT_FLAC),
+        asio_link_host::tr!(FILTER_FLAC_AUDIO),
         true,
     ) else {
         return Ok(());
@@ -178,9 +171,7 @@ unsafe fn record(win: HWND) -> Result<(), String> {
         .extension()
         .is_some_and(|v| v.eq_ignore_ascii_case("flac"))
     {
-        return Err(
-            asio_link_host::tr!("Укажите расширение .flac", "Use the .flac extension").into(),
-        );
+        return Err(asio_link_host::tr!(USE_THE_FLAC_EXTENSION).into());
     }
     control(|l| {
         l.jobs[0] = Some(l.stream().record(&path).map_err(|e| e.to_string())?);
@@ -190,13 +181,8 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     Ok(())
 }
 fn wdm_report(warnings: &[String], stats: Option<String>) -> String {
-    let stats = stats.unwrap_or_else(|| {
-        asio_link_host::tr!(
-            "Ожидание первого блока WDM",
-            "Waiting for the first WDM block"
-        )
-        .into()
-    });
+    let stats =
+        stats.unwrap_or_else(|| asio_link_host::tr!(WAITING_FOR_THE_FIRST_WDM_BLOCK).into());
     if warnings.is_empty() {
         return stats;
     }
@@ -222,18 +208,18 @@ fn wdm_report_shows_failures_before_and_after_first_block() {
 fn module_status(a: &App) -> String {
     use asio_link_host::tr;
     let Some(l) = &a.live else {
-        return tr!("ASIO остановлен", "ASIO stopped").into();
+        return tr!(ASIO_STOPPED).into();
     };
     let state = |on| {
         if on {
-            tr!("Вкл.", "On")
+            tr!(ON)
         } else {
-            tr!("Выкл.", "Off")
+            tr!(OFF)
         }
     };
     let job = |i: usize| match &l.jobs[i] {
-        Some(j) if j.status() == 3 => tr!("Ошибка", "Error"),
-        Some(j) if j.lost() != 0 => tr!("Потери", "Drops"),
+        Some(j) if j.status() == 3 => tr!(ERROR_STATUS),
+        Some(j) if j.lost() != 0 => tr!(DROPS),
         Some(_) => state(true),
         None => state(false),
     };
@@ -242,7 +228,7 @@ fn module_status(a: &App) -> String {
          NETWORK IN / OUT     {} / {}\nNETWORK 2 IN / OUT     {} / {}\nFLAC     {}",
         state(l.started),
         state(l.wdm),
-        tr!("Клиенты ASIO", "ASIO clients"),
+        tr!(ASIO_CLIENTS),
         l.clients.len(),
         state(l.looping),
         job(1),
@@ -260,14 +246,10 @@ pub unsafe fn handle(win: HWND, act: Action) {
             control(|l| l.network_delay(ms).map_err(|e| e.to_string()))
         }
         Action::ResetAsio => control(|l| {
-            let key = l
-                .primary
-                .as_ref()
-                .ok_or(asio_link_host::tr!("Нет хоста", "No host"))?
-                .key;
+            let key = l.primary.as_ref().ok_or(asio_link_host::tr!(NO_HOST))?.key;
             l.stream()
                 .request_daw_reset(key)
-                .map_err(|_| asio_link_host::tr!("Хост не готов", "Host not ready").into())
+                .map_err(|_| asio_link_host::tr!(HOST_NOT_READY).into())
         }),
         Action::Net(g) => network(win, g),
         Action::Record => record(win),
@@ -276,12 +258,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
             match tools::select(win) {
                 Some(Status) => {
                     let report = app(|a| module_status(a));
-                    parameter::notice(
-                        win,
-                        asio_link_host::tr!("Состояние модулей", "Module status"),
-                        &report,
-                        false,
-                    );
+                    parameter::notice(win, asio_link_host::tr!(MODULE_STATUS), &report, false);
                     Ok(())
                 }
                 Some(Test) if app(|a| a.live.is_none()) => {
@@ -299,10 +276,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     if enabled
                         || confirm(
                             win,
-                            asio_link_host::tr!(
-                                "Автоматически перезапускать ASIO при сбросе?",
-                                "Automatically restart ASIO on reset?"
-                            ),
+                            asio_link_host::tr!(AUTOMATICALLY_RESTART_ASIO_ON_RESET),
                         )
                     {
                         control(|l| {
@@ -319,8 +293,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
                         let l = a.live.as_ref()?;
                         let stats = l.activity.wdm?;
                         let mut text = asio_link_host::local_format!(
-                            "Чтение — {} · Запись — {} · Формат — {} (ошибки)\nВремя до первого сигнала\n",
-                            "Read errors — {} · Write errors — {} · Format errors — {}\nTime to first signal\n",
+                            FMT_READ_ERRORS_WRITE_ERRORS_FORMAT_ERRORS_TIME,
                             stats.failed_reads,
                             stats.failed_writes,
                             stats.invalid_formats
@@ -341,10 +314,10 @@ pub unsafe fn handle(win: HWND, act: Action) {
                             }
                             if let Some(hz) = stats.mismatched_hz[i] {
                                 text.push_str(&asio_link_host::local_format!(
-                                    "\n{:02}   пропуск звука · WDM {hz} Гц · ASIO {} Гц",
-                                    "\n{:02}   audio skipped · WDM {hz} Hz · ASIO {} Hz",
+                                    FMT_AUDIO_SKIPPED_WDM_HZ_ASIO_HZ,
                                     i + 1,
-                                    l.stream().rate()
+                                    l.stream().rate(),
+                                    hz = hz
                                 ));
                                 continue;
                             }
@@ -355,20 +328,18 @@ pub unsafe fn handle(win: HWND, act: Action) {
                                 .first
                                 .map(|v| {
                                     asio_link_host::local_format!(
-                                        "{:.2} мс",
-                                        "{:.2} ms",
+                                        FMT_MS,
                                         v as f64 * 1000. / l.stream().rate()
                                     )
                                 })
-                                .unwrap_or(asio_link_host::tr!("тишина", "silence").into());
+                                .unwrap_or(asio_link_host::tr!(SILENCE).into());
                             text.push_str(&asio_link_host::local_format!(
-                                "\n{:02}   {}   ·   {}   ·   запусков {}   ·   без сигнала {}",
-                                "\n{:02}   {}   ·   {}   ·   starts {}   ·   silent {}",
+                                FMT_STARTS_SILENT,
                                 i + 1,
                                 if r.running {
-                                    asio_link_host::tr!("активен", "active")
+                                    asio_link_host::tr!(ACTIVE)
                                 } else {
-                                    asio_link_host::tr!("пауза", "paused")
+                                    asio_link_host::tr!(PAUSED)
                                 },
                                 t,
                                 r.starts,
@@ -379,7 +350,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     });
                     parameter::notice(
                         win,
-                        asio_link_host::tr!("Диагностика WDM", "WDM diagnostics"),
+                        asio_link_host::tr!(WDM_DIAGNOSTICS),
                         &app(|a| {
                             wdm_report(
                                 a.live
@@ -412,15 +383,15 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
                     .iter()
                     .map(|w| {
                         let state = if w.failed() {
-                            asio_link_host::tr!("ошибка", "error")
+                            asio_link_host::tr!(ERROR)
                         } else {
-                            asio_link_host::tr!("активен", "active")
+                            asio_link_host::tr!(ACTIVE)
                         };
                         asio_link_host::local_format!(
-                            "Остановить · {} · {state} · пустых буферов {}",
-                            "Stop · {} · {state} · empty buffers {}",
+                            FMT_STOP_EMPTY_BUFFERS,
                             w.name,
-                            w.empty()
+                            w.empty(),
+                            state = state
                         )
                     })
                     .collect::<Vec<_>>()
@@ -429,12 +400,8 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
     });
     let count = items.len();
     if count != 0 {
-        items.push(
-            asio_link_host::tr!("Остановить все выходы WASAPI", "Stop all WASAPI outputs").into(),
-        );
-        items.push(
-            asio_link_host::tr!("Добавить выход ASIOVADPRO…", "Add ASIOVADPRO output…").into(),
-        );
+        items.push(asio_link_host::tr!(STOP_ALL_WASAPI_OUTPUTS).into());
+        items.push(asio_link_host::tr!(ADD_ASIOVADPRO_OUTPUT).into());
         let Some(choice) = menu(win, items) else {
             return Ok(());
         };
@@ -454,10 +421,7 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
                 } else if choice < l.warm.len() {
                     l.warm.remove(choice).close()
                 } else {
-                    Err(
-                        asio_link_host::tr!("Список выходов изменился.", "Output list changed.")
-                            .into(),
-                    )
+                    Err(asio_link_host::tr!(OUTPUT_LIST_CHANGED).into())
                 }
             });
         }
@@ -471,11 +435,7 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
         })
     });
     if devices.is_empty() {
-        return Err(asio_link_host::tr!(
-            "Нет других активных выходов ASIOVADPRO.",
-            "No other active ASIOVADPRO outputs."
-        )
-        .into());
+        return Err(asio_link_host::tr!(NO_OTHER_ACTIVE_ASIOVADPRO_OUTPUTS).into());
     }
     let Some(i) = menu(win, devices.iter().map(|d| d.name.clone()).collect()) else {
         return Ok(());
@@ -483,21 +443,13 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
     let d = devices.swap_remove(i);
     if !confirm(
         win,
-        &asio_link_host::local_format!(
-            "Удерживать «{}» открытым в общем режиме WASAPI?",
-            "Keep “{}” open in WASAPI shared mode?",
-            d.name
-        ),
+        &asio_link_host::local_format!(FMT_KEEP_OPEN_IN_WASAPI_SHARED_MODE, d.name),
     ) {
         return Ok(());
     }
     control(|l| {
         if !l.wdm {
-            return Err(asio_link_host::tr!(
-                "Нужна сессия ASIO + WDM",
-                "An ASIO + WDM session is required"
-            )
-            .into());
+            return Err(asio_link_host::tr!(AN_ASIO_WDM_SESSION_IS_REQUIRED).into());
         }
         if !l.warm.iter().any(|w| w.matches(&d)) {
             l.warm.push(warm::KeepOpen::start(d)?);
@@ -510,11 +462,7 @@ pub unsafe fn sound_panel() -> Result<(), String> {
     let mut dir = [0u16; 512];
     let n = windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dir)) as usize;
     if n == 0 || n >= dir.len() {
-        return Err(asio_link_host::tr!(
-            "Не найден системный каталог",
-            "System directory not found"
-        )
-        .into());
+        return Err(asio_link_host::tr!(SYSTEM_DIRECTORY_NOT_FOUND).into());
     }
     let root = PathBuf::from(OsString::from_wide(&dir[..n]));
     std::process::Command::new(root.join("control.exe"))

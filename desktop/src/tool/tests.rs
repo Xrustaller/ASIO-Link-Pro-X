@@ -143,11 +143,11 @@ pub fn dialog_roundtrip() {
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             let path = PathBuf::from(path);
             crate::tests::preview(w, path.with_file_name("tool.bmp"));
-            asio_link_host::set_english(true);
+            asio_link_host::i18n::set_language(Language::from_code("en").unwrap());
             translate(w);
             refresh(w);
             crate::tests::preview(w, path.with_file_name("tool-en.bmp"));
-            asio_link_host::set_english(false);
+            asio_link_host::i18n::set_language(Language::default());
             translate(w);
             refresh(w);
         }

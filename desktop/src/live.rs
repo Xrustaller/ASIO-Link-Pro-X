@@ -166,7 +166,7 @@ impl Live {
     }
     pub fn select_driver(&mut self, id: DriverId) -> Result<(), String> {
         if self.primary.is_none() || !self.started || self.driver_choice.is_some() {
-            return Err(asio_link_host::tr!("DAW недоступна", "DAW unavailable").into());
+            return Err(asio_link_host::tr!(DAW_UNAVAILABLE).into());
         }
         self.driver_error = None;
         self.driver_choice = Some(DriverChoice {
@@ -203,14 +203,8 @@ impl Live {
         let outcome = match reply {
             DriverReply::Waiting => return None,
             DriverReply::Released => Ok(id),
-            DriverReply::Refused => Err(asio_link_host::tr!(
-                "DAW отклонила смену драйвера",
-                "DAW declined the driver change"
-            )),
-            DriverReply::Timeout => Err(asio_link_host::tr!(
-                "DAW не перезапустила ASIO",
-                "DAW did not restart ASIO"
-            )),
+            DriverReply::Refused => Err(asio_link_host::tr!(DAW_DECLINED_THE_DRIVER_CHANGE)),
+            DriverReply::Timeout => Err(asio_link_host::tr!(DAW_DID_NOT_RESTART_ASIO)),
         };
         self.driver_choice = None;
         Some(outcome)
@@ -276,12 +270,7 @@ impl Live {
                 Err(Error::Busy) if attempt < 20 => {
                     std::thread::sleep(std::time::Duration::from_millis(2))
                 }
-                Err(e) => {
-                    return Err(asio_link_host::local_format!(
-                        "Ошибка маршрутизации · {e:?}",
-                        "Routing error · {e:?}"
-                    ))
-                }
+                Err(e) => return Err(asio_link_host::local_format!(FMT_ROUTING_ERROR, e = e)),
             }
         }
         unreachable!()
@@ -466,20 +455,18 @@ impl Live {
             return None;
         }
         if self.hardware_stalled(Instant::now()) {
-            return Some(asio_link_host::tr!("Нет блоков ASIO", "No ASIO blocks"));
+            return Some(asio_link_host::tr!(NO_ASIO_BLOCKS));
         }
         self.primary.as_ref()?;
         match self.activity.daw_progress {
-            Some((3, _)) => Some(asio_link_host::tr!("DAW · пауза", "DAW paused")),
-            Some((2, _)) => Some(asio_link_host::tr!("DAW отключена", "DAW disconnected")),
+            Some((3, _)) => Some(asio_link_host::tr!(DAW_PAUSED)),
+            Some((2, _)) => Some(asio_link_host::tr!(DAW_DISCONNECTED)),
             Some((1, _)) if self.observed_blocks == 0 => {
-                Some(asio_link_host::tr!("Ожидание ASIO", "Waiting for ASIO"))
+                Some(asio_link_host::tr!(WAITING_FOR_ASIO))
             }
-            Some((1, _)) if self.daw_stalled => {
-                Some(asio_link_host::tr!("DAW не отвечает", "DAW not responding"))
-            }
+            Some((1, _)) if self.daw_stalled => Some(asio_link_host::tr!(DAW_NOT_RESPONDING)),
             Some((1, n)) if n > 0 => None,
-            _ => Some(asio_link_host::tr!("Ожидание DAW", "Waiting for DAW")),
+            _ => Some(asio_link_host::tr!(WAITING_FOR_DAW)),
         }
     }
     pub fn status(&self) -> String {
@@ -488,27 +475,22 @@ impl Live {
         }
         if !self.started {
             return asio_link_host::local_format!(
-                "ASIO готов · {} Гц · {} сэмплов",
-                "ASIO ready · {} Hz · {} samples",
+                FMT_ASIO_READY_HZ_SAMPLES,
                 self.stream().rate(),
                 self.stream().frames()
             );
         }
         if self.tone || self.wave.is_some() {
-            return asio_link_host::tr!("Тестовый тон включён", "Test tone on").into();
+            return asio_link_host::tr!(TEST_TONE_ON).into();
         }
         if self.warm.iter().any(|w| w.failed()) {
-            return asio_link_host::tr!("Ошибка WASAPI", "WASAPI error").into();
+            return asio_link_host::tr!(WASAPI_ERROR).into();
         }
         if self.rejected {
-            return asio_link_host::tr!(
-                "Ошибка маршрутизации · проверьте задержки WDM",
-                "Routing error · check WDM latency"
-            )
-            .into();
+            return asio_link_host::tr!(ROUTING_ERROR_CHECK_WDM_LATENCY).into();
         }
         if self.pending {
-            return asio_link_host::tr!("Применение маршрутов…", "Applying routes…").into();
+            return asio_link_host::tr!(APPLYING_ROUTES).into();
         }
         let s = self.stream();
         if let Some((i, hz)) = self.activity.wdm.as_ref().and_then(|m| {
@@ -518,8 +500,7 @@ impl Live {
                 .find_map(|(i, hz)| hz.map(|v| (i, v)))
         }) {
             return asio_link_host::local_format!(
-                "Несовпадение частот · WDM {:02} — {} Гц · ASIO — {} Гц",
-                "Rate mismatch · WDM {:02} — {} Hz · ASIO — {} Hz",
+                FMT_RATE_MISMATCH_WDM_HZ_ASIO_HZ,
                 i + 1,
                 hz,
                 s.rate()
@@ -530,26 +511,19 @@ impl Live {
             warm.push_str(&format!("  ·  WASAPI ×{}", self.warm.len()));
         }
         if self.recovered && self.activity.blocks > 0 {
-            warm.push_str(asio_link_host::tr!("  ·  восстановлено", "  ·  recovered"));
+            warm.push_str(asio_link_host::tr!(RECOVERED));
         }
         let delay = s
             .latency()
             .map(|[a, b]| {
                 asio_link_host::local_format!(
-                    "  ·  вход {:.1} / выход {:.1} мс",
-                    "  ·  in {:.1} / out {:.1} ms",
+                    FMT_IN_OUT_MS,
                     a as f64 * 1000. / s.rate(),
                     b as f64 * 1000. / s.rate()
                 )
             })
             .unwrap_or_default();
-        asio_link_host::local_format!(
-            "{} Гц  ·  {} сэмплов{}{warm}",
-            "{} Hz  ·  {} samples{}{warm}",
-            s.rate(),
-            s.frames(),
-            delay
-        )
+        asio_link_host::local_format!(FMT_HZ_SAMPLES, s.rate(), s.frames(), delay, warm = warm)
     }
 }
 

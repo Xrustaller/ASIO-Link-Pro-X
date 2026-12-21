@@ -123,7 +123,7 @@ impl KeepOpen {
         };
         if rx.recv().is_err() {
             session.close()?;
-            return Err(crate::tr!("Поток WASAPI не запущен", "WASAPI stream not started").into());
+            return Err(crate::tr!(WASAPI_STREAM_NOT_STARTED).into());
         }
         Ok(session)
     }
@@ -139,8 +139,7 @@ impl KeepOpen {
     pub fn close(&mut self) -> Result<(), String> {
         self.state.stop.store(true, Ordering::Release);
         if let Some(w) = self.worker.take() {
-            w.join()
-                .map_err(|_| crate::tr!("Сбой WASAPI", "WASAPI failed"))??
+            w.join().map_err(|_| crate::tr!(WASAPI_FAILED))??
         }
         Ok(())
     }

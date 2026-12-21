@@ -18,16 +18,63 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate','hardware','switch','resume'):
+if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again','retry'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
     marker=Path(sys.argv[2])
     marker.touch()
+    if sys.argv[1]=='retry':
+        # The saved device failed to open. init must not wait on the notice.
+        ui=c.WinDLL("user32")
+        ui.FindWindowW.restype=P
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            notice=P(ui.FindWindowW("#32770","ASIO Link Pro X"))
+            if notice and ui.GetDlgItem(notice,100):
+                assert call(device,3,P)(None)==0
+                assert ui.PostMessageW(notice,16,0,0)
+                break
+            time.sleep(.01)
+        else: raise AssertionError("missing driver failure notice")
     until=time.monotonic()+6
     while marker.exists() and time.monotonic()<until:
         time.sleep(.005)
     assert not marker.exists()
+    if sys.argv[1] in ('first','again','retry'):
+        import threading
+        u=c.WinDLL("user32")
+        u.FindWindowW.restype=P
+        u.FindWindowExW.restype=P
+        u.GetDlgItem.restype=P
+        main=P(u.FindWindowW("AsioLinkProX-"+str(os.getpid()),None))
+        assert main
+        result=[]
+        init=threading.Thread(target=lambda:result.append(call(device,3,P)(None)),daemon=True)
+        init.start()
+        deadline=time.monotonic()+6
+        while init.is_alive() and time.monotonic()<deadline:
+            dlg=P(u.FindWindowExW(None,None,"#32770","ASIO Link Pro X"))
+            if dlg and u.IsWindowVisible(dlg) and u.GetDlgItem(dlg,10) and not u.GetDlgItem(dlg,27):
+                assert sys.argv[1]!='again', "saved driver prompted again"
+                assert not u.IsWindowEnabled(main)
+                if sys.argv[1]=='retry':
+                    assert u.SendDlgItemMessageW(dlg,10,0x147,0,0)==1
+                    assert u.IsWindowEnabled(P(u.GetDlgItem(dlg,1)))
+                assert u.SendDlgItemMessageW(dlg,10,0x14e,1,0)==1
+                u.SendMessageW(dlg,0x111,10|(1<<16),0)
+                assert u.IsWindowEnabled(P(u.GetDlgItem(dlg,1)))
+                assert u.PostMessageW(dlg,0x111,1,0)
+                break
+            time.sleep(.02)
+        init.join(4)
+        assert result==[1],result
+        rate=c.c_double()
+        assert call(device,13,P)(c.byref(rate))==0 and rate.value==48000
+        sizes=[I() for _ in range(4)]
+        assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0 and sizes[2].value==256
+        assert call(device,2)()==0 and call(factory,2)()==0
+        sys.exit(0)
     assert call(device,3,P)(None)==1
     class Buffer(c.Structure):
         _fields_=[('input',I),('index',I),('halves',P*2)]

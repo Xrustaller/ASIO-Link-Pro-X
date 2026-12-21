@@ -40,8 +40,8 @@ fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
     let status = match s.code {
         1 => "Ok",
         0 | 2 | 3 => "—",
-        4 => asio_link_host::tr!("Пауза", "Pause"),
-        5 => asio_link_host::tr!("Стоп", "Stop"),
+        4 => asio_link_host::tr!(PAUSE),
+        5 => asio_link_host::tr!(STOP_TEXT),
         _ => return (format!("{number:02} Err"), 0xff9385),
     };
     (format!("{number:02} {status}"), DIM)
@@ -118,10 +118,13 @@ unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
         DI_NORMAL,
     );
 
-    let driver = a.drivers.iter().find(|d| Some(d.id) == a.driver).map_or(
-        asio_link_host::tr!("Драйвер не выбран", "No driver selected"),
-        |d| d.name.as_str(),
-    );
+    let driver = a
+        .drivers
+        .iter()
+        .find(|d| Some(d.id) == a.driver)
+        .map_or(asio_link_host::tr!(NO_DRIVER_SELECTED_HEADER), |d| {
+            d.name.as_str()
+        });
     let right = if crate::updates::available().is_some() {
         w - 540
     } else {
@@ -143,7 +146,7 @@ unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
         if a.preview.is_some() {
             d.label(
                 (493, split - 33, w - 26, split - 4),
-                asio_link_host::tr!("Маршруты профиля · просмотр", "Profile routes · read only"),
+                asio_link_host::tr!(PROFILE_ROUTES_READ_ONLY),
                 DIM,
                 0,
                 false,
@@ -555,8 +558,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
             .iter()
             .map(|p| p.iter().filter(|v| **v != 0.).count());
         asio_link_host::local_format!(
-            "Тест {}   ·   Host {}   Out {}   WDM {}",
-            "Test {}   ·   Host {}   Out {}   WDM {}",
+            FMT_TEST_HOST_OUT_WDM,
             src_label(a.source),
             counts.next().unwrap(),
             counts.next().unwrap(),
@@ -573,8 +575,8 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
     let (state, ink) = match a.live.as_ref() {
         Some(l) if l.waiting().is_some() => (l.waiting().unwrap(), 0xffc460),
         Some(l) if l.started => (if l.wdm { "● ASIO + WDM" } else { "● ASIO" }, MINT),
-        Some(_) => (asio_link_host::tr!("ASIO готов", "ASIO ready"), DIM),
-        None => (asio_link_host::tr!("ASIO остановлен", "ASIO stopped"), DIM),
+        Some(_) => (asio_link_host::tr!(ASIO_READY), DIM),
+        None => (asio_link_host::tr!(ASIO_STOPPED), DIM),
     };
     d.label((17, h - 44, right - 153, h), &status, status_ink, 0, false);
     d.label((right - 145, h - 44, right, h), state, ink, 1, true);

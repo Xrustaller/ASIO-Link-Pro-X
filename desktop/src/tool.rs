@@ -11,7 +11,10 @@ mod tests;
 pub use tests::{choose_test_driver, dialog_roundtrip, managed_dialog_test};
 
 use super::*;
-use asio_link_host::ToolConfig;
+use asio_link_host::{
+    i18n::{self, Language, LANGUAGES},
+    ToolConfig,
+};
 use std::cell::Cell;
 use std::io;
 use windows::core::GUID;
@@ -57,11 +60,7 @@ pub fn load(a: &mut App, restore: bool) -> bool {
         profile,
     }) = Prefs::decode(&b)
     else {
-        a.note = asio_link_host::tr!(
-            "Повреждены настройки Tool. Автозапуск отменён.",
-            "Invalid Tool settings. Auto start cancelled."
-        )
-        .into();
+        a.note = asio_link_host::tr!(INVALID_TOOL_SETTINGS_AUTO_START_CANCELLED).into();
         return false;
     };
     let auto = restore && prefs.auto;
@@ -91,11 +90,7 @@ pub(super) unsafe fn login(on: bool) -> Result<(), String> {
         .flat_map(u16::to_le_bytes)
         .collect();
     if on && bytes.len() > 520 {
-        return Err(asio_link_host::tr!(
-            "Слишком длинный путь EXE для запуска при входе",
-            "EXE path too long for Windows startup"
-        )
-        .into());
+        return Err(asio_link_host::tr!(EXE_PATH_TOO_LONG_FOR_WINDOWS_STARTUP).into());
     }
     let mut k = HKEY::default();
     RegCreateKeyExW(
@@ -144,7 +139,7 @@ pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
         return true;
     }
     let w = window();
-    let lang = asio_link_host::english();
+    let lang = i18n::language();
     load_language();
     if let Some(shared) = shared() {
         let old = app(|a| {
@@ -166,7 +161,7 @@ pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
     if !w.0.is_null() {
         check(w, 31, check_at_start());
         check(w, 33, embedded_enabled());
-        if lang != asio_link_host::english() {
+        if lang != i18n::language() {
             translate(w);
         }
         refresh(w);
@@ -190,26 +185,26 @@ pub unsafe fn load_language() {
     let saved = file()
         .ok()
         .and_then(|f| std::fs::read_to_string(f.with_file_name("Language.txt")).ok());
-    let en = match saved.as_deref() {
-        Some("en") => true,
-        Some("ru") => false,
-        _ => {
-            let mut buf = [0u16; 8];
-            let mut size = size_of_val(&buf) as u32;
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                w!(r"Software\ASIO Link Pro X"),
-                w!("Language"),
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr().cast()),
-                Some(&mut size),
-            )
-            .is_ok()
-                && buf.starts_with(&[101, 110, 0])
+    let language = Language::preferred(saved.as_deref(), || {
+        let mut buf = [0u16; 64];
+        let mut size = size_of_val(&buf) as u32;
+        if !RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"Software\ASIO Link Pro X"),
+            w!("Language"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+        {
+            return None;
         }
-    };
-    asio_link_host::set_english(en)
+        let end = buf.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&buf[..end]))
+    });
+    i18n::set_language(language);
 }
 pub fn check_at_start() -> bool {
     file()
@@ -243,20 +238,21 @@ unsafe fn translate(w: HWND) {
     layout::translate(w);
     let pick = selected(w, 10);
     driver_list(w, Some(pick));
-    send(w, 15, CB_SETCURSEL, asio_link_host::english() as usize, 0);
+    send(w, 15, CB_SETCURSEL, i18n::language().index(), 0);
     for id in [11, 12] {
         let current = selected(w, id);
         send(w, id, CB_DELETESTRING, 0, 0);
-        let s = HSTRING::from(asio_link_host::tr!("По выбору драйвера", "Driver default"));
+        let s = HSTRING::from(asio_link_host::tr!(DRIVER_DEFAULT));
         send(w, id, CB_INSERTSTRING, 0, s.as_ptr() as isize);
         send(w, id, CB_SETCURSEL, current, 0);
     }
 }
-unsafe fn change_language(w: HWND, main: HWND, en: bool) -> io::Result<()> {
+unsafe fn change_language(w: HWND, main: HWND, index: usize) -> io::Result<()> {
+    let language = Language::from_index(index).ok_or(io::ErrorKind::InvalidInput)?;
     let path = file()?.with_file_name("Language.txt");
     std::fs::create_dir_all(path.parent().unwrap())?;
-    profiles::replace(&path, if en { b"en" } else { b"ru" })?;
-    asio_link_host::set_english(en);
+    profiles::replace(&path, language.code().as_bytes())?;
+    i18n::set_language(language);
     translate(w);
     notify();
     refresh(w);
@@ -286,6 +282,14 @@ unsafe fn combo(w: HWND, id: i32, list: Vec<String>, pick: usize) {
     }
     send(w, id, CB_SETCURSEL, pick, 0);
 }
+// Keep pending edits in the menu when the DAW confirms a driver on retry.
+pub unsafe fn setup_finished() {
+    let w = window();
+    if !w.0.is_null() {
+        check(w, 20, app(|a| a.prefs.wdm));
+        driver_finished();
+    }
+}
 pub unsafe fn driver_finished() {
     let w = window();
     if !w.0.is_null() {
@@ -309,17 +313,14 @@ unsafe fn driver_list(w: HWND, preserve: Option<usize>) {
                 .map_or(0, |i| i + 1),
         )
     });
-    names.insert(
-        0,
-        asio_link_host::tr!("Выберите ASIO x64", "Select ASIO x64").into(),
-    );
+    names.insert(0, asio_link_host::tr!(SELECT_ASIO_X64).into());
     combo(w, 10, names, preserve.unwrap_or(pick));
 }
 unsafe fn fill(w: HWND, p: Prefs) {
     driver_list(w, None);
     let label = |n: i32| {
         if n == 0 {
-            asio_link_host::tr!("По выбору драйвера", "Driver default").into()
+            asio_link_host::tr!(DRIVER_DEFAULT).into()
         } else {
             n.to_string()
         }
@@ -347,10 +348,10 @@ unsafe fn fill(w: HWND, p: Prefs) {
 unsafe fn read(w: HWND) -> Result<Prefs, String> {
     let hz = *RATES
         .get(selected(w, 11))
-        .ok_or(asio_link_host::tr!("Частота", "Sample rate"))?;
+        .ok_or(asio_link_host::tr!(SAMPLE_RATE))?;
     let f = *sizes()
         .get(selected(w, 12))
-        .ok_or(asio_link_host::tr!("Буфер", "Buffer"))?;
+        .ok_or(asio_link_host::tr!(BUFFER))?;
     Prefs::parse(
         hz,
         f,
@@ -358,13 +359,7 @@ unsafe fn read(w: HWND) -> Result<Prefs, String> {
         selected(w, 14),
         std::array::from_fn(|i| checked(w, flag_id(i))),
     )
-    .ok_or(
-        asio_link_host::tr!(
-            "Выберите хотя бы один вход или выход.",
-            "Select at least one input or output."
-        )
-        .into(),
-    )
+    .ok_or(asio_link_host::tr!(SELECT_AT_LEAST_ONE_INPUT_OR_OUTPUT).into())
 }
 thread_local! { static WARNING: Cell<bool> = const {Cell::new(false)}; }
 
@@ -389,7 +384,7 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
             && (id.is_some() || a.drivers.iter().any(|d| Some(d.id) == a.driver))
     });
     if change && id.is_none() {
-        return Err(asio_link_host::tr!("Выберите ASIO-драйвер.", "Select an ASIO driver.").into());
+        return Err(asio_link_host::tr!(SELECT_ASIO_DRIVER_PROMPT).into());
     }
 
     if let Some((latest, _)) = &disk {
@@ -397,9 +392,7 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
     }
     let bytes = if standalone {
         if id.is_none() && p.auto {
-            return Err(
-                asio_link_host::tr!("Выберите драйвер ASIO.", "Select an ASIO driver.").into(),
-            );
+            return Err(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER).into());
         }
         let bytes = p.bytes(id, &app(|a| a.encode(false))?);
         if p.auto
@@ -407,28 +400,21 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
             && !confirm(
                 w,
                 &asio_link_host::local_format!(
-                    "Запускать ASIO с текущими маршрутами?{}{}",
-                    "Start ASIO with the current routes?{}{}",
+                    FMT_START_ASIO_WITH_THE_CURRENT_ROUTES,
                     if p.wdm && p.format {
-                        asio_link_host::tr!(
-                            "\nИзменится формат ASIOVADPRO.",
-                            "\nThe ASIOVADPRO format will change."
-                        )
+                        asio_link_host::tr!(THE_ASIOVADPRO_FORMAT_WILL_CHANGE)
                     } else {
                         ""
                     },
                     if p.wdm && p.default_audio {
-                        asio_link_host::tr!(
-                            "\nЕсли оба устройства ASIOVADPRO 01 доступны, они станут основными до остановки ASIO.",
-                            "\nIf both ASIOVADPRO 01 devices are available, they will be the defaults until ASIO stops."
-                        )
+                        asio_link_host::tr!(IF_BOTH_ASIOVADPRO_01_DEVICES_ARE_AVAILABLE)
                     } else {
                         ""
                     }
                 ),
             )
         {
-            return Err(asio_link_host::tr!("Автозапуск отменён", "Auto start cancelled").into());
+            return Err(asio_link_host::tr!(AUTO_START_CANCELLED).into());
         }
         bytes
     } else {
@@ -441,19 +427,13 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
         && !confirm(
             w,
             if p.login {
-                asio_link_host::tr!(
-                    "Добавить ASIO Link Pro X в автозагрузку?",
-                    "Start ASIO Link Pro X with Windows?"
-                )
+                asio_link_host::tr!(START_ASIO_LINK_PRO_X_WITH_WINDOWS)
             } else {
-                asio_link_host::tr!(
-                    "Убрать ASIO Link Pro X из автозагрузки?",
-                    "Remove ASIO Link Pro X from Windows startup?"
-                )
+                asio_link_host::tr!(REMOVE_ASIO_LINK_PRO_X_FROM_WINDOWS)
             },
         )
     {
-        return Err(asio_link_host::tr!("Изменения отменены", "Changes cancelled").into());
+        return Err(asio_link_host::tr!(CHANGES_CANCELLED).into());
     }
     if previous != Some(bytes.as_slice()) {
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -465,11 +445,7 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
         if stored(&path).map_err(|e| e.to_string())? != disk {
-            return Err(asio_link_host::tr!(
-                "Настройки изменились в другом окне. Повторите сохранение.",
-                "Settings changed in another window. Save again."
-            )
-            .into());
+            return Err(asio_link_host::tr!(SETTINGS_CHANGED_IN_ANOTHER_WINDOW_SAVE_AGAIN).into());
         }
         if was_login != p.login {
             login(p.login)?;
@@ -571,18 +547,9 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
                 && !confirm(
                     w,
                     match id {
-                        40 => asio_link_host::tr!(
-                            "Включить тон ASIO 440 Гц?",
-                            "Enable 440 Hz ASIO test tone?"
-                        ),
-                        41 => asio_link_host::tr!(
-                            "Направить входы на выходы? Возможна обратная связь.",
-                            "Route inputs to outputs? Feedback is possible."
-                        ),
-                        _ => asio_link_host::tr!(
-                            "Включить тон WDM 880 Гц?",
-                            "Enable 880 Hz WDM test tone?"
-                        ),
+                        40 => asio_link_host::tr!(ENABLE_440_HZ_ASIO_TEST_TONE),
+                        41 => asio_link_host::tr!(ROUTE_INPUTS_TO_OUTPUTS_FEEDBACK_IS_POSSIBLE),
+                        _ => asio_link_host::tr!(ENABLE_880_HZ_WDM_TEST_TONE),
                     },
                 )
             {
@@ -590,9 +557,7 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
             }
             devices::control(|l| {
                 if !l.started {
-                    return Err(
-                        asio_link_host::tr!("Сначала запустите ASIO", "Start ASIO first").into(),
-                    );
+                    return Err(asio_link_host::tr!(START_ASIO_FIRST_NOTICE).into());
                 }
                 if id == 42 {
                     l.wave = if on {
@@ -634,8 +599,8 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
             combo(
                 w,
                 15,
-                vec!["Русский".into(), "English".into()],
-                asio_link_host::english() as usize,
+                LANGUAGES.iter().map(|&(_, name)| name.to_owned()).collect(),
+                i18n::language().index(),
             );
             let version = vad_version::installed();
             let _ = SetDlgItemTextW(
@@ -657,11 +622,8 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
             if id == i32::from(theme::INFO_BUTTON) && (wp.0 >> 16) as u32 == BN_CLICKED {
                 parameter::notice(
                     w,
-                    asio_link_host::tr!("Режимы движка", "Engine modes"),
-                    asio_link_host::tr!(
-                        "Внутри DAW\n+ Экономит ресурсы процессора и память.\n− Зависание DAW может прервать весь звук.\n\nОтдельный процесс\n+ Другие маршруты могут работать при зависании DAW.\n− Требует больше ресурсов процессора и памяти.",
-                        "Inside DAW\n+ Lower CPU and memory use.\n− A DAW freeze can interrupt all audio.\n\nSeparate process\n+ Other routes can keep working if the DAW freezes.\n− Higher CPU and memory use."
-                    ),
+                    asio_link_host::tr!(ENGINE_MODES),
+                    asio_link_host::tr!(INSIDE_DAW_LOWER_CPU_AND_MEMORY_USE),
                     false,
                 );
                 return 1;
@@ -676,8 +638,8 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 return 1;
             }
             if id == 15 && (wp.0 >> 16) as u32 == CBN_SELCHANGE {
-                if let Err(e) = change_language(w, main, selected(w, 15) == 1) {
-                    send(w, 15, CB_SETCURSEL, asio_link_host::english() as usize, 0);
+                if let Err(e) = change_language(w, main, selected(w, 15)) {
+                    send(w, 15, CB_SETCURSEL, i18n::language().index(), 0);
                     alert(w, &e.to_string());
                 }
                 return 1;

@@ -69,17 +69,13 @@ impl Menu<'_> {
         }
     }
     fn asio(&mut self) {
-        self.label(
-            90,
-            [12, 8, 320, 12],
-            tr!("Драйвер и движок ASIO", "ASIO driver and engine"),
-        );
+        self.label(90, [12, 8, 320, 12], tr!(ASIO_DRIVER_AND_ENGINE));
         for (i, x, y, label) in [
-            (0, 12, 24, tr!("Драйвер", "Driver")),
-            (1, 12, 46, tr!("Частота, Гц", "Rate, Hz")),
-            (2, 177, 46, tr!("Буфер", "Buffer")),
-            (3, 12, 68, tr!("Входы", "Inputs")),
-            (4, 177, 68, tr!("Выходы", "Outputs")),
+            (0, 12, 24, tr!(DRIVER)),
+            (1, 12, 46, tr!(RATE_HZ)),
+            (2, 177, 46, tr!(BUFFER)),
+            (3, 12, 68, tr!(INPUTS)),
+            (4, 177, 68, tr!(OUTPUTS)),
         ] {
             self.label(80 + i, [x, y + 2, 57, 12], label);
             self.item(
@@ -93,135 +89,66 @@ impl Menu<'_> {
         self.checkbox(
             33,
             [12, 90, 290, 13],
-            tr!(
-                "Запускать движок внутри DAW (после перезапуска DAW)",
-                "Run engine inside DAW (restart DAW to apply)"
-            ),
+            tr!(RUN_ENGINE_INSIDE_DAW_RESTART_DAW_TO),
         );
-        self.button(
-            theme::INFO_BUTTON,
-            [310, 87, 22, 19],
-            tr!("Режимы движка", "Engine modes"),
-        );
+        self.button(theme::INFO_BUTTON, [310, 87, 22, 19], tr!(ENGINE_MODES));
         self.button(50, [12, 114, 157, 20], "");
-        self.button(
-            53,
-            [175, 114, 157, 20],
-            tr!("Панель драйвера ASIO…", "ASIO control panel…"),
-        );
+        self.button(53, [175, 114, 157, 20], tr!(ASIO_CONTROL_PANEL));
     }
     fn wdm(&mut self) {
         self.label(VAD_HEADER, [12, 151, 320, 12], "ASIOVADPRO / WDM");
         for (id, x, y, label) in [
-            (20, 12, 166, tr!("Включить ASIOVADPRO", "Enable ASIOVADPRO")),
-            (
-                29,
-                177,
-                166,
-                tr!("ASIOVADPRO 01 по умолчанию", "Use ASIOVADPRO 01 by default"),
-            ),
-            (
-                27,
-                12,
-                183,
-                tr!("Синхронизация по таймеру ASIO", "Use ASIO clock for WDM"),
-            ),
-            (
-                28,
-                177,
-                183,
-                tr!("Согласовать формат WDM с ASIO", "Match WDM format to ASIO"),
-            ),
-            (
-                30,
-                12,
-                202,
-                tr!("Разрешить 32-битный PCM", "Allow 32-bit PCM"),
-            ),
+            (20, 12, 166, tr!(ENABLE_ASIOVADPRO)),
+            (29, 177, 166, tr!(USE_ASIOVADPRO_01_BY_DEFAULT)),
+            (27, 12, 183, tr!(USE_ASIO_CLOCK_FOR_WDM)),
+            (28, 177, 183, tr!(MATCH_WDM_FORMAT_TO_ASIO)),
+            (30, 12, 202, tr!(ALLOW_32_BIT_PCM)),
         ] {
             self.checkbox(id, [x, y, 155, 13], label)
         }
-        self.button(
-            54,
-            [177, 199, 155, 18],
-            tr!("Звук Windows…", "Windows Sound…"),
-        );
+        self.button(54, [177, 199, 155, 18], tr!(WINDOWS_SOUND));
     }
     fn tabs(&mut self) {
-        self.label(
-            94,
-            [12, 231, 320, 12],
-            tr!("Вкладки маршрутизации", "Routing tabs"),
-        );
+        self.label(94, [12, 231, 320, 12], tr!(ROUTING_TABS));
         for (id, x, label) in [
-            (32, 12, tr!("Включить NETWORK", "Enable NETWORK")),
-            (25, 122, tr!("Включить LOOPER", "Enable LOOPER")),
-            (26, 228, tr!("Включить NETWORK 2", "Enable NETWORK 2")),
+            (32, 12, tr!(ENABLE_NETWORK)),
+            (25, 122, tr!(ENABLE_LOOPER_TAB)),
+            (26, 228, tr!(ENABLE_NETWORK_2)),
         ] {
             self.checkbox(id, [x, 247, 104, 13], label);
         }
     }
     fn startup(&mut self) {
-        self.label(
-            91,
-            [360, 8, 172, 12],
-            tr!("Запуск и интерфейс", "Startup and interface"),
-        );
+        self.label(91, [360, 8, 172, 12], tr!(STARTUP_AND_INTERFACE));
         for (id, y, label) in [
-            (
-                22,
-                24,
-                tr!("Запускать при входе в Windows", "Start with Windows"),
-            ),
-            (
-                21,
-                42,
-                tr!("Запускать ASIO автоматически", "Start ASIO automatically"),
-            ),
-            (23, 60, tr!("Запускать свёрнутым", "Start minimized")),
-            (
-                24,
-                78,
-                tr!(
-                    "Выводить на передний план при запуске",
-                    "Bring to front on startup"
-                ),
-            ),
+            (22, 24, tr!(START_WITH_WINDOWS)),
+            (21, 42, tr!(START_ASIO_AUTOMATICALLY)),
+            (23, 60, tr!(START_MINIMIZED)),
+            (24, 78, tr!(BRING_TO_FRONT_ON_STARTUP)),
         ] {
             self.checkbox(id, [360, y, 172, 13], label)
         }
-        self.label(85, [360, 103, 54, 13], tr!("Язык", "Language"));
+        self.label(85, [360, 103, 54, 13], tr!(LANGUAGE));
         self.item(0x85, 15, [416, 100, 116, 72], COMBO, "");
     }
     fn audio_test(&mut self) {
-        self.label(95, [360, 133, 172, 12], tr!("Проверка звука", "Audio test"));
+        self.label(95, [360, 133, 172, 12], tr!(AUDIO_TEST));
         for (id, y, label) in [
-            (40, 148, tr!("Сигнал ASIO (440 Гц)", "ASIO tone (440 Hz)")),
-            (42, 166, tr!("Сигнал WDM (880 Гц)", "WDM tone (880 Hz)")),
-            (
-                41,
-                184,
-                tr!("Направить вход на выход", "Route input to output"),
-            ),
+            (40, 148, tr!(ASIO_TONE_440_HZ)),
+            (42, 166, tr!(WDM_TONE_880_HZ)),
+            (41, 184, tr!(ROUTE_INPUT_TO_OUTPUT)),
         ] {
             self.checkbox(id, [360, y, 172, 13], label)
         }
     }
     fn updates(&mut self) {
-        self.label(96, [360, 209, 68, 12], tr!("Обновления", "Updates"));
+        self.label(96, [360, 209, 68, 12], tr!(UPDATES));
         self.label(72, [430, 209, 102, 12], "");
-        self.checkbox(
-            31,
-            [360, 226, 172, 13],
-            tr!(
-                "Проверять обновления при запуске",
-                "Check for updates at startup"
-            ),
-        );
+        self.checkbox(31, [360, 226, 172, 13], tr!(CHECK_FOR_UPDATES_AT_STARTUP));
         self.button(57, [360, 244, 172, 19], "");
     }
     fn monitor(&mut self) {
-        self.label(93, [12, 278, 78, 12], tr!("Мониторинг", "Monitoring"));
+        self.label(93, [12, 278, 78, 12], tr!(MONITORING));
         self.label(70, [94, 278, 438, 12], "");
         for (id, y) in [(71, 293), (74, 307), (73, 321)] {
             self.label(id, [12, y, 520, 12], "");
@@ -229,17 +156,17 @@ impl Menu<'_> {
     }
     fn actions(&mut self) {
         for (id, x, w, label) in [
-            (55, 12, 84, tr!("Сбросить", "Reset")),
-            (56, 102, 92, tr!("О программе", "About")),
-            (1, 342, 92, tr!("Применить", "Apply")),
+            (55, 12, 84, tr!(RESET)),
+            (56, 102, 92, tr!(ABOUT)),
+            (1, 342, 92, tr!(APPLY)),
             (
                 59,
                 440,
                 92,
                 if app(|a| a.daw.is_some()) {
-                    tr!("Закрыть меню", "Close menu")
+                    tr!(CLOSE_MENU)
                 } else {
-                    tr!("Выход", "Exit")
+                    tr!(EXIT)
                 },
             ),
         ] {

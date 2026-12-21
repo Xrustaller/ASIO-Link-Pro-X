@@ -124,13 +124,13 @@ impl Layout {
             (
                 (58, 10, 180, 43),
                 Tool,
-                asio_link_host::tr!("Меню  F4", "Menu  F4").into(),
+                asio_link_host::tr!(MENU_F4).into(),
                 !a.switching,
             ),
             (
                 (14, 59, 146, 88),
                 Devices,
-                asio_link_host::tr!("Инструменты ▾", "Tools ▾").into(),
+                asio_link_host::tr!(TOOLS).into(),
                 !a.switching,
             ),
             (
@@ -143,15 +143,15 @@ impl Layout {
                 (w - 170, 9, w - 16, 44),
                 Audio,
                 if a.switching {
-                    asio_link_host::tr!("Ожидание…", "Waiting…")
+                    asio_link_host::tr!(WAITING_BUTTON)
                 } else if crate::live::daw_running(a) {
                     "●  DAW"
                 } else if a.live.as_ref().is_some_and(|l| !l.started) {
-                    asio_link_host::tr!("▶  Старт", "▶  Start")
+                    asio_link_host::tr!(START_BUTTON)
                 } else if a.live.is_some() {
-                    asio_link_host::tr!("■  Стоп", "■  Stop")
+                    asio_link_host::tr!(STOP_BUTTON)
                 } else {
-                    asio_link_host::tr!("▶  Старт", "▶  Start")
+                    asio_link_host::tr!(START_BUTTON)
                 }
                 .into(),
                 crate::live::can_toggle(a),
@@ -176,7 +176,7 @@ impl Layout {
             c.push((
                 (w - 217, h - 36, w - 16, h - 8),
                 Gain,
-                asio_link_host::local_format!("Уровень  {}    ▾", "Level  {}    ▾", db(r.level)),
+                asio_link_host::local_format!(FMT_LEVEL, db(r.level)),
                 true,
             ))
         }
@@ -260,13 +260,13 @@ impl Layout {
                     ));
                 }
                 let label = match job {
-                    Some(j) if j.lost() != 0 => asio_link_host::tr!("Потери · стоп", "Loss · stop"),
+                    Some(j) if j.lost() != 0 => asio_link_host::tr!(LOSS_STOP),
                     Some(j) if j.status() == 3 => {
-                        asio_link_host::tr!("Ошибка · стоп", "Error · stop")
+                        asio_link_host::tr!(ERROR_STOP)
                     }
-                    Some(j) if j.status() == 1 => asio_link_host::tr!("● Стоп", "● Stop"),
-                    Some(_) => asio_link_host::tr!("Ожидание · стоп", "Waiting · stop"),
-                    None => asio_link_host::tr!("Сеть выкл. ▾", "Offline ▾"),
+                    Some(j) if j.status() == 1 => asio_link_host::tr!(STOP),
+                    Some(_) => asio_link_host::tr!(WAITING_STOP),
+                    None => asio_link_host::tr!(OFFLINE),
                 };
                 c.push(((w - 158, y + 28, w - 20, z - 9), Net(g), label.into(), true))
             }
