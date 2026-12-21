@@ -26,6 +26,9 @@
 ## Getting started
 
 1. Download the [x64 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) to register the ASIO DLL for your DAW. The ZIP lets you run the application without registration.
+
+   On first installation, Setup suggests the Windows display language or English if unavailable. The app uses the language you select in Setup until you change it in **Menu → Language**. Upgrades preserve your in-app choice.
+
 2. **In a DAW**, select **ASIO Link Pro X** in the DAW’s audio settings. On first use, select your interface’s ASIO driver and click **OK**. Setup continues automatically. The DAW controls when ASIO starts and stops, and the app remembers the driver for that DAW.
 3. **In standalone mode**, open **Menu** (**F4**), select the driver and channel counts, and click **Apply**. Then select **Start**.
 4. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **Enable ASIOVADPRO** before confirming the driver selection.

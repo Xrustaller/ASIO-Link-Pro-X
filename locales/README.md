@@ -14,4 +14,6 @@ The application and installer embed their translations at build time. The deskto
 
 Cargo discovers each folder containing `app.lang`. The English catalog defines the required keys. Duplicate, missing or unknown keys and incompatible placeholders stop the build. For formatted messages keep positional arguments in order. Named arguments can be moved.
 
-The app reads the saved user language first, then the installer preference. If neither exists, the original Russian default applies. An unsupported code with no usable alternative falls back to English. Only the language code is persisted, so reordering or adding languages does not change saved preferences.
+On first installation, Inno Setup suggests the Windows display language. It tries an exact match, then the primary language, then the first entry in `[Languages]`. Keep English first in both installer variants. Upgrades suggest the previous installation language. The user can change the selection before installing.
+
+The app reads the saved user language first, then the installer preference. It does not detect the Windows language at startup. If neither exists, the original Russian default applies. An unsupported code with no usable alternative falls back to English. Only the language code is persisted, so reordering or adding languages does not change saved preferences.
