@@ -208,7 +208,7 @@ pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String>
     Ok(())
 }
 pub fn title() -> HSTRING {
-    let mut caption = String::from(concat!("ASIO Link Pro X ", env!("CARGO_PKG_VERSION")));
+    let mut caption = String::from(concat!("ASIO Link Pro X v", env!("CARGO_PKG_VERSION")));
     app(|a| {
         if let Some(name) = a.daw.as_ref().and_then(|d| d.exe.file_name()) {
             caption.push_str(" - ");

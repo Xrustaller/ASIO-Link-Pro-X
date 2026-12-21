@@ -286,14 +286,20 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
         WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
         | WM_CTLCOLORLISTBOX => {
             let dc = HDC(wp.0 as _);
-            let bg = if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+            let static_id = if msg == WM_CTLCOLORSTATIC {
+                GetDlgCtrlID(HWND(lp.0 as _))
+            } else {
+                0
+            };
+            let bg = if (100..=106).contains(&static_id) {
+                0x35485d
+            } else if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                 FIELD
             } else {
                 PANEL
             };
             let _ = SetBkColor(dc, color(bg));
-            let heading =
-                msg == WM_CTLCOLORSTATIC && (90..=93).contains(&GetDlgCtrlID(HWND(lp.0 as _)));
+            let heading = (90..=96).contains(&static_id);
             let _ = SetTextColor(dc, color(if heading { MINT } else { TEXT }));
             let _ = SetDCBrushColor(dc, color(bg));
             Some(GetStockObject(DC_BRUSH).0 as isize)

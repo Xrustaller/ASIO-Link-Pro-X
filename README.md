@@ -26,14 +26,14 @@
 ## Getting started
 
 1. Download the [x64 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) to register the ASIO DLL for your DAW. The ZIP lets you run the application without registration.
-2. Open Settings (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **ASIO + ASIOVADPRO**.
+2. Open **Menu** (**F4**) and select your audio interface’s ASIO driver. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **ASIO + ASIOVADPRO**.
 3. Choose the input and output channel counts and select **Apply**.
 4. For standalone use, select **Start**. To use a DAW, select **ASIO Link Pro X** in its audio settings. The DAW then controls when ASIO starts and stops.
 5. Use the profile menu to create or open a profile. Drag between channels to connect them. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
 
 ## DAW engine modes
 
-By default, the engine and patchbay run in a separate process. To host both in your DAW, enable **Settings → Run engine inside DAW** and restart the DAW. Standalone operation stays separate. Both modes use the same profiles and routing.
+By default, the engine and patchbay run in a separate process. To host both in your DAW, enable **Menu → Run engine inside DAW** and restart the DAW. Standalone operation stays separate. Both modes use the same profiles and routing.
 
 In embedded mode the primary DAW receives the mix directly on the ASIO thread. A slow DAW callback delays the entire block. Keep the separate process for isolation from DAW stalls. Invited clients use buffered communication in both modes and disconnect when the primary session ends.
 
@@ -47,9 +47,9 @@ If the installer includes both driver versions, **2016 (2.4.3.1)** is the defaul
 
 ## Mixer and monitoring
 
-- A red border marks a peak above 0 dBFS. A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Devices → WDM diagnostics**.
-- In **Settings → Monitoring**, check processing times, period overruns and missed client blocks. If you hear crackling with a small buffer, try a larger buffer in the ASIO control panel.
-- Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately in Settings. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
+- A red border marks a peak above 0 dBFS. A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Tools → WDM diagnostics**.
+- In **Menu → Monitoring**, check processing times, period overruns and missed client blocks. If you hear crackling with a small buffer, try a larger buffer in the ASIO control panel.
+- Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately in **Menu**. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
 
 <details>
 <summary>LOOPER routing example</summary>
@@ -65,12 +65,14 @@ If the installer includes both driver versions, **2016 (2.4.3.1)** is the defaul
 
 </details>
 
-## Settings and updates
+## Menu and updates
 
-By default, the app checks GitHub for updates at startup. In Settings, you can clear **Check for updates at startup** or run a manual check. You install updates manually.
+**×** hides the main window in the system tray. Click the tray icon to restore it. Double-click the title bar to maximize or restore the window. To quit in standalone mode, choose **Menu → Exit**. When a DAW controls ASIO, **Close menu** leaves the session running.
+
+By default, the app checks GitHub for updates at startup. In **Menu**, you can clear **Check for updates at startup** or run a manual check. You install updates manually.
 
 <details>
-<summary>Settings · F4</summary>
+<summary>Menu · F4</summary>
 
 ![ASIO Link Pro X settings](docs/settings.png)
 
@@ -87,7 +89,7 @@ By default, the app checks GitHub for updates at startup. In Settings, you can c
 
 | Action | Shortcut |
 | --- | --- |
-| Settings and language | F4 |
+| Menu and language | F4 |
 | New / open profile | Ctrl+N / Ctrl+O |
 | Save / save as | Ctrl+S / Ctrl+Shift+S |
 | Undo (up to 20 changes) | Ctrl+Z |

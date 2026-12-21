@@ -532,7 +532,16 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
             let _ = InvalidateRect(Some(main), None, false);
             return Ok(());
         }
-        2 => {
+        59 if app(|a| a.daw.is_none()) => {
+            // Use the normal shutdown path for dirty profiles and pending FLAC writes.
+            if app(|a| a.dirty()) {
+                let _ = ShowWindow(main, SW_RESTORE);
+            }
+            let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return Ok(());
+        }
+        // IDCANCEL is also sent by Escape. It must never exit the application.
+        2 | 59 => {
             let _ = DestroyWindow(w);
             return Ok(());
         }
@@ -633,7 +642,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
             let _ = SetDlgItemTextW(
                 w,
                 92,
-                &HSTRING::from(format!(" ASIOVADPRO {}   /   WDM", version.label())),
+                &HSTRING::from(format!("ASIOVADPRO {}   /   WDM", version.label())),
             );
             let mut p = app(|a| a.prefs.clone());
             let c = app(|a| p.config(a.channels));
@@ -694,7 +703,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 refresh(w);
                 return 1;
             }
-            if !matches!(id,1|2|40..=42|50..=57) {
+            if !matches!(id,1|2|40..=42|50..=57|59) {
                 return 0;
             }
             if let Err(e) = command(w, main, id) {

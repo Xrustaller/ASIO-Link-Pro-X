@@ -20,7 +20,7 @@ pub unsafe fn managed_dialog_test(main: HWND) {
         assert!(!enabled(id), "control {id}");
     }
     for id in [
-        1, 2, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 53, 54, 56, 57,
+        1, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 53, 54, 56, 57, 59,
     ] {
         assert!(enabled(id), "control {id}");
     }
@@ -135,6 +135,7 @@ pub fn dialog_roundtrip() {
         assert_eq!(shown(10), "Выберите ASIO x64");
         assert_eq!(shown(70), "Выберите ASIO-драйвер.");
         assert_eq!(shown(57), "Проверить обновления");
+        assert_eq!(shown(59), "Выход");
         assert_eq!(shown(72), concat!("v", env!("CARGO_PKG_VERSION")));
         assert_eq!(shown(11), "По выбору драйвера");
         assert_eq!(shown(12), "По выбору драйвера");

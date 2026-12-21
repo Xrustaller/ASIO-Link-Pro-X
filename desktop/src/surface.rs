@@ -73,13 +73,7 @@ unsafe fn draw_region(dc: HDC, l: Layout, w: i32, h: i32, region: Option<HRGN>) 
     let _ = SetMapMode(dc, MM_ANISOTROPIC);
     let _ = SetWindowExtEx(dc, l.w, l.h, None);
     let _ = SetViewportExtEx(dc, w, h, None);
-    app(|a| {
-        if clipped {
-            draw_meters(dc, l, a)
-        } else {
-            draw(dc, l, a)
-        }
-    });
+    app(|a| draw_frame(dc, l, a, clipped, h));
     let _ = SetMapMode(dc, MM_TEXT);
     if clipped {
         let _ = SelectClipRgn(dc, None);

@@ -59,23 +59,33 @@ fn idle_and_paused_channels_are_not_lost() {
     }
     assert!(wdm_lost(1, true));
 }
+#[cfg(test)]
 pub unsafe fn draw(dc: HDC, l: Layout, a: &App) {
-    draw_frame(dc, l, a, false)
+    draw_frame(dc, l, a, false, l.h)
 }
-pub(crate) unsafe fn draw_meters(dc: HDC, l: Layout, a: &App) {
-    draw_frame(dc, l, a, true)
+fn frame_fonts(logical: i32, pixels: i32) -> [(i32, i32); 5] {
+    // Cancel only downscaling. Bound compensation for minimized windows.
+    let height = pixels.clamp(logical * 4 / 5, logical).max(1);
+    [(12, 400), (13, 600), (14, 600), (20, 700), (11, 500)]
+        .map(|(size, weight)| ((size * logical + height / 2) / height, weight))
 }
-unsafe fn draw_frame(dc: HDC, l: Layout, a: &App, meters_only: bool) {
+#[test]
+fn compact_fonts_keep_their_device_height() {
+    let normal = frame_fonts(628, 628);
+    assert_eq!(frame_fonts(628, 942), normal);
+    for height in 524..628 {
+        for ((size, _), (expected, _)) in frame_fonts(628, height).into_iter().zip(normal) {
+            assert_eq!((size * height + 314) / 628, expected);
+        }
+    }
+}
+pub(crate) unsafe fn draw_frame(dc: HDC, l: Layout, a: &App, meters_only: bool, height: i32) {
     let now = std::time::Instant::now();
     let saved = SaveDC(dc);
     if saved == 0 {
         return;
     }
-    let mut d = Canvas::new(
-        dc,
-        saved,
-        [(12, 400), (13, 600), (14, 600), (20, 700), (11, 500)],
-    );
+    let mut d = Canvas::new(dc, saved, frame_fonts(l.h, height));
     if !meters_only {
         draw_header(&mut d, l, a);
     }

@@ -122,7 +122,7 @@ pub(super) unsafe fn refresh(w: HWND) {
     } else if active && !running {
         asio_link_host::tr!("Освободить ASIO", "Release ASIO")
     } else {
-        "Init ASIO"
+        asio_link_host::tr!("Инициализировать ASIO", "Initialize ASIO")
     };
     refresh_text(w, 50, init);
     for (id, value) in [(40, tone), (41, through), (42, wave)] {

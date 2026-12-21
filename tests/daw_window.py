@@ -118,7 +118,28 @@ def shared_settings(daw_pid):
         saved=(Path.cwd()/"AsioLinkRust"/"Tool.bin").read_bytes()
         assert saved[23]==saved[25]==1
         assert not checked(restored,32) and saved[24]==2
-        assert u.PostMessageW(main,16,0,0)
+        # A DAW owns its session. Its menu button must only dismiss the dialog.
+        def caption(win):
+            buf=c.create_unicode_buffer(64)
+            u.GetDlgItemTextW(win,59,buf,len(buf))
+            return buf.value
+        assert caption(restored)==('Закрыть меню','Close menu')[1-lang]
+        click(restored,59)
+        wait_for(lambda:not dialog(daw_pid))
+        assert u.FindWindowW("AsioLinkProX-"+str(os.getpid()),None)
+        assert not u.GetWindowLongW(main,-16) & 0x20000
+        for zoom in (True,False):
+            assert u.PostMessageW(main,0xa3,2,0)
+            wait_for(lambda:bool(u.IsZoomed(main))==zoom)
+        # Escape closes the menu. Only the explicit exit button quits.
+        assert u.PostMessageW(main,0x100,115,0)
+        menu=wait_for(lambda:dialog(proc.pid))
+        assert caption(menu)==('Выход','Exit')[1-lang]
+        assert u.PostMessageW(P(u.GetDlgItem(menu,59)),0x100,27,0)
+        wait_for(lambda:not dialog(proc.pid))
+        assert proc.poll() is None
+        assert u.PostMessageW(main,0x100,115,0)
+        click(wait_for(lambda:dialog(proc.pid)),59)
         assert proc.wait(timeout=5)==0
     finally:
         if proc.poll() is None:
@@ -161,7 +182,7 @@ def worker():
     caption=c.create_unicode_buffer(256)
     u.GetWindowTextW(hwnd,caption,256)
     import re
-    assert re.fullmatch(r'ASIO Link Pro X \d+\.\d+\.\d+(?:[-+][^ ]+)? - '+re.escape(Path(sys.executable).name),caption.value,re.I),caption.value
+    assert re.fullmatch(r'ASIO Link Pro X v\d+\.\d+\.\d+(?:[-+][^ ]+)? - '+re.escape(Path(sys.executable).name),caption.value,re.I),caption.value
     # No hardware selected. init must return while setup is still open.
     thread.join(1)
     assert result==[0], "ASIO init blocked on manual setup"

@@ -1,7 +1,8 @@
 mod layout;
 mod render;
+#[cfg(test)]
 pub use render::draw;
-pub(crate) use render::{draw_meters, meter_cells};
+pub(crate) use render::{draw_frame, meter_cells};
 
 use crate::model::*;
 pub(crate) mod about;
@@ -273,8 +274,8 @@ fn hint(act: Action, a: &App) -> String {
         ),
         Audio => tr!("Запуск и остановка ASIO", "Start or stop ASIO"),
         Devices => tr!(
-            "Панели устройств, Multi-client и диагностика",
-            "Device panels, Multi-client and diagnostics"
+            "Панели устройств, маршруты и диагностика",
+            "Device panels, routing and diagnostics"
         ),
         Flow if a.flow => tr!("Скрыть связи", "Hide connections"),
         Flow => tr!("Показать связи", "Show connections"),

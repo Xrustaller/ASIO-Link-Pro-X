@@ -80,8 +80,8 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     let Some(exe) = choose(
         win,
         asio_link_host::tr!(
-            "Приложение x64 для Multi-client",
-            "Multi-client x64 application"
+            "Выберите приложение ASIO (x64)",
+            "Select ASIO application (x64)"
         ),
         if asio_link_host::english() {
             w!("Application\0*.exe\0")

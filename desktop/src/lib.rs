@@ -110,6 +110,16 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             let i = &mut *(lp.0 as *mut MINMAXINFO);
             i.ptMinTrackSize = POINT { x: 940, y: 570 };
         }
+        WM_NCLBUTTONDBLCLK if wp.0 == HTCAPTION as usize => {
+            let _ = ShowWindow(
+                win,
+                if IsZoomed(win).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                },
+            );
+        }
         WM_PAINT => paint(win),
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
@@ -478,7 +488,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         WINDOW_EX_STYLE(0),
         class,
         &daw::title(),
-        WS_OVERLAPPEDWINDOW,
+        // Windows draws the minimize/maximize buttons as a pair.
+        // Keep resizing and caption double-click with only Close visible.
+        WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         1240.min(GetSystemMetrics(SM_CXSCREEN) - 40),

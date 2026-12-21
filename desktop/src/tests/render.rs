@@ -3,12 +3,15 @@ pub(crate) unsafe fn preview(win: HWND, path: PathBuf) {
     capture(win, path, win == tool::window());
 }
 pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
+    capture_size(win, path, is_dialog, (1180, 704))
+}
+pub(super) unsafe fn capture_size(win: HWND, path: PathBuf, is_dialog: bool, size: (i32, i32)) {
     let (w, h) = if is_dialog {
         let mut r = RECT::default();
         GetWindowRect(win, &mut r).unwrap();
         (r.right - r.left, r.bottom - r.top)
     } else {
-        (1180, 704)
+        size
     };
     let screen = GetDC(Some(win));
     let dc = CreateCompatibleDC(Some(screen));
@@ -28,7 +31,15 @@ pub(crate) unsafe fn capture(win: HWND, path: PathBuf, is_dialog: bool) {
             )),
         );
     } else {
-        app(|a| draw(dc, Layout { w, h }, a));
+        surface::draw_scaled(
+            dc,
+            Layout {
+                w: w.max(1000),
+                h: h.max(628),
+            },
+            w,
+            h,
+        );
     }
     let _ = SelectObject(dc, old);
     let mut info = BITMAPINFO::default();
@@ -80,6 +91,29 @@ pub(super) unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(H
     let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(dc);
     ReleaseDC(Some(win), screen);
+}
+#[test]
+fn compact_channel_hit_targets() {
+    let mut a = App::example();
+    a.channels = 64;
+    let layout = Layout { w: 1000, h: 628 };
+    for expanded in [false, true] {
+        a.prefs.network = expanded;
+        for g in [6, 7] {
+            for i in 0..64 {
+                let p = Pin(g, i);
+                let (l, t, r, b) = layout.cell(p, &a);
+                let x = (l + r) * 924 / 2000;
+                let y = (t + b) * 531 / 1256;
+                for dx in -4..=4 {
+                    assert_eq!(
+                        layout.pin(((x + dx) * 1000 / 924, y * 628 / 531), &a),
+                        Some(p)
+                    );
+                }
+            }
+        }
+    }
 }
 #[test]
 fn undo_keeps_last_twenty_changes() {

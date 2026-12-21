@@ -114,17 +114,17 @@ impl Layout {
             (
                 (58, 10, 180, 43),
                 Tool,
-                asio_link_host::tr!("Настройки  F4", "Settings  F4").into(),
+                asio_link_host::tr!("Меню  F4", "Menu  F4").into(),
                 !a.switching,
             ),
             (
-                (14, 59, 126, 88),
+                (14, 59, 146, 88),
                 Devices,
-                asio_link_host::tr!("Устройства ▾", "Devices ▾").into(),
+                asio_link_host::tr!("Инструменты ▾", "Tools ▾").into(),
                 !a.switching,
             ),
             (
-                (134, 59, 171, 88),
+                (154, 59, 191, 88),
                 Record,
                 String::new(),
                 a.live.is_some() && a.finalizing.is_none(),
@@ -148,7 +148,7 @@ impl Layout {
             ),
             ((w - 146, 59, w - 109, 88), SaveAs, String::new(), true),
             (
-                (179, 59, w - 197, 88),
+                (199, 59, w - 197, 88),
                 Profiles,
                 format!("{}{}", if a.dirty() { "●  " } else { "" }, a.label()),
                 !a.switching,

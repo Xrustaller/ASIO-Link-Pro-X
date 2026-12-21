@@ -1,5 +1,8 @@
 mod clients;
+mod tools;
 use clients::clients;
+#[cfg(test)]
+pub(crate) use tools::check_tools;
 mod network;
 use network::network;
 mod auxiliary;
@@ -235,10 +238,11 @@ fn module_status(a: &App) -> String {
         None => state(false),
     };
     format!(
-        "ASIO     {}\nWDM     {}\nMulti-client     {}\nLOOPER     {}\n\
+        "ASIO     {}\nWDM     {}\n{}     {}\nLOOPER     {}\n\
          NETWORK IN / OUT     {} / {}\nNETWORK 2 IN / OUT     {} / {}\nFLAC     {}",
         state(l.started),
         state(l.wdm),
+        tr!("Клиенты ASIO", "ASIO clients"),
         l.clients.len(),
         state(l.looping),
         job(1),
@@ -268,95 +272,9 @@ pub unsafe fn handle(win: HWND, act: Action) {
         Action::Net(g) => network(win, g),
         Action::Record => record(win),
         Action::Devices => {
-            let mut items =
-                vec![asio_link_host::tr!("Панель звука Windows…", "Windows Sound…").into()];
-            app(|a| {
-                if let Some(l) = &a.live {
-                    items.push(asio_link_host::tr!("Панель ASIO…", "ASIO panel…").into());
-                    items.push(asio_link_host::local_format!(
-                        "Multi-client  ·  {} приложений…",
-                        "Multi-client  ·  {} apps…",
-                        l.clients.len()
-                    ));
-                    items.push(
-                        if l.looping {
-                            asio_link_host::tr!("LOOPER · выключить", "LOOPER · disable")
-                        } else {
-                            asio_link_host::tr!(
-                                "LOOPER · загрузить маршруты…",
-                                "LOOPER · load routes…"
-                            )
-                        }
-                        .into(),
-                    );
-                    items.push(
-                        if l.jobs[3].is_some() || l.jobs[4].is_some() {
-                            asio_link_host::tr!("NETWORK 2 · остановить", "NETWORK 2 · stop")
-                        } else {
-                            asio_link_host::tr!(
-                                "NETWORK 2 · загрузить маршруты…",
-                                "NETWORK 2 · load routes…"
-                            )
-                        }
-                        .into(),
-                    );
-                    items.push(
-                        if live::daw_running(a) {
-                            // The primary DAW handles resets. Keep the WDM menu IDs stable.
-                            ""
-                        } else if l.recover {
-                            asio_link_host::tr!(
-                                "Отключить восстановление ASIO",
-                                "Disable ASIO recovery"
-                            )
-                        } else {
-                            asio_link_host::tr!(
-                                "Восстановить ASIO при сбросе…",
-                                "Recover ASIO on reset…"
-                            )
-                        }
-                        .into(),
-                    );
-                    if l.wdm {
-                        items.push(
-                            asio_link_host::tr!("Диагностика WDM…", "WDM diagnostics…").into(),
-                        );
-                        items.push(asio_link_host::local_format!(
-                            "Короткие звуки · WASAPI ({})…",
-                            "Short sounds · WASAPI ({})…",
-                            l.warm.len()
-                        ));
-                    }
-                }
-            });
-            let offline = app(|a| a.live.is_none());
-            let tabs = app(|a| a.prefs.tabs().collect::<Vec<_>>());
-            if offline {
-                for &(id, label) in &tabs {
-                    let action = app(|a| {
-                        if a.rack == id {
-                            asio_link_host::tr!("открыто", "open")
-                        } else if a.has_pair(id) {
-                            asio_link_host::tr!("показать", "show")
-                        } else {
-                            asio_link_host::tr!("добавить в OAS", "add to OAS")
-                        }
-                    });
-                    items.push(format!("{label} · {action}"));
-                }
-            }
-            items.push(String::new());
-            let modules = items.len();
-            items.push(asio_link_host::tr!("Состояние модулей…", "Module status…").into());
-            if offline {
-                let test = app(|a| src_label(a.source));
-                items.push(asio_link_host::local_format!(
-                    "Тест маршрутов · {test}…",
-                    "Test routes · {test}…"
-                ));
-            }
-            match menu(win, items) {
-                Some(i) if i == modules => {
+            use tools::Command::*;
+            match tools::select(win) {
+                Some(Status) => {
                     let report = app(|a| module_status(a));
                     parameter::notice(
                         win,
@@ -366,26 +284,24 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     );
                     Ok(())
                 }
-                Some(i) if offline && i == modules + 1 => {
+                Some(Test) if app(|a| a.live.is_none()) => {
                     action(win, Action::Source);
                     Ok(())
                 }
-                Some(i @ 1..=3) if offline && i <= tabs.len() => {
-                    app(|a| a.show_pair(tabs[i - 1].0))
-                }
-                Some(0) => sound_panel(),
-                Some(1) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),
-                Some(2) => clients(win),
-                Some(3) => extra(win, false),
-                Some(4) => extra(win, true),
-                Some(5) if !app(|a| live::daw_running(a)) => {
+                Some(Rack(id)) if app(|a| a.live.is_none()) => app(|a| a.show_pair(id)),
+                Some(WindowsSound) => sound_panel(),
+                Some(AsioPanel) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),
+                Some(Clients) => clients(win),
+                Some(Looper) => extra(win, false),
+                Some(Network2) => extra(win, true),
+                Some(Recovery) if !app(|a| live::daw_running(a)) => {
                     let enabled = app(|a| a.live.as_ref().is_some_and(|l| l.recover));
                     if enabled
                         || confirm(
                             win,
                             asio_link_host::tr!(
-                                "Перезапустить ASIO при сбросе?",
-                                "Restart ASIO on reset?"
+                                "Автоматически перезапускать ASIO при сбросе?",
+                                "Automatically restart ASIO on reset?"
                             ),
                         )
                     {
@@ -397,8 +313,8 @@ pub unsafe fn handle(win: HWND, act: Action) {
                         Ok(())
                     }
                 }
-                Some(7) => keep_open(win),
-                Some(6) => {
+                Some(KeepOpen) => keep_open(win),
+                Some(Diagnostics) => {
                     let report = app(|a| {
                         let l = a.live.as_ref()?;
                         let stats = l.activity.wdm?;

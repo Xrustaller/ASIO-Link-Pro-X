@@ -21,6 +21,7 @@ fn desktop_roundtrip() {
         tool::dialog_roundtrip();
         let win = create_window().unwrap();
         assert!(!IsWindowVisible(win).as_bool());
+        tray::check_caption_close(win);
         assert!(!theme::icon(16).0.is_null());
         assert!(!theme::icon(32).0.is_null());
         for px in [16, 32] {
@@ -32,7 +33,7 @@ fn desktop_roundtrip() {
         let n = GetWindowTextW(win, &mut title);
         assert_eq!(
             String::from_utf16_lossy(&title[..n as usize]),
-            concat!("ASIO Link Pro X ", env!("CARGO_PKG_VERSION"))
+            concat!("ASIO Link Pro X v", env!("CARGO_PKG_VERSION"))
         );
         check_surface(win);
         theme::test_menu(win);
@@ -463,12 +464,14 @@ fn desktop_roundtrip() {
             live.check_busy_report();
             live::check_fast_read(&mut live);
             a.live = Some(live);
+            devices::check_tools(a, false);
         });
         let mut host = App::example();
         daw::load(&mut host, std::process::id()).unwrap();
         app(|a| {
             assert!(live::can_toggle(a));
             a.daw = host.daw.take();
+            devices::check_tools(a, true);
             let button = l
                 .controls(a)
                 .into_iter()
@@ -477,6 +480,35 @@ fn desktop_roundtrip() {
             assert!(!button.3 && button.2.contains("DAW"));
         });
         action(win, Action::Audio);
+        if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
+            let path = PathBuf::from(path);
+            let saved = app(|a| {
+                let old = (
+                    a.prefs.clone(),
+                    a.driver,
+                    a.path.clone(),
+                    std::mem::take(&mut a.note),
+                );
+                a.prefs.network = false;
+                a.prefs.looper = false;
+                a.prefs.net2 = false;
+                a.driver = a
+                    .drivers
+                    .iter()
+                    .find(|driver| driver.name == "UMC ASIO Driver")
+                    .or_else(|| a.drivers.first())
+                    .map(|driver| driver.id);
+                a.path = Some("Demo.OAS".into());
+                old
+            });
+            capture_size(win, path.with_file_name("compact.bmp"), false, (924, 531));
+            preview(win, path.with_file_name("normal.bmp"));
+            let channels = app(|a| std::mem::replace(&mut a.channels, 64));
+            capture_size(win, path.with_file_name("compact64.bmp"), false, (924, 531));
+            preview(win, path.with_file_name("normal64.bmp"));
+            app(|a| a.channels = channels);
+            app(|a| (a.prefs, a.driver, a.path, a.note) = saved);
+        }
         tool::managed_dialog_test(win);
         app(|a| {
             a.daw = None;

@@ -67,20 +67,9 @@ pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     if !available(win) {
         return false;
     }
-    if msg == WM_SYSCOMMAND {
-        match (wp.0 & 0xfff0) as u32 {
-            SC_MINIMIZE | SC_CLOSE => {
-                // Allow cancellation while a DAW is waiting for its first driver.
-                if (wp.0 & 0xfff0) as u32 == SC_CLOSE
-                    && app(|a| a.daw.is_some() && a.live.is_none())
-                {
-                    return false;
-                }
-                let _ = ShowWindow(win, SW_HIDE);
-                return true;
-            }
-            _ => return false,
-        }
+    if msg == WM_SYSCOMMAND && (wp.0 & 0xfff0) as u32 == SC_CLOSE {
+        let _ = ShowWindow(win, SW_HIDE);
+        return true;
     }
     if msg != CALLBACK || wp.0 != ID {
         return false;
@@ -112,6 +101,18 @@ pub unsafe fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         _ => {}
     }
     true
+}
+
+#[cfg(test)]
+pub(super) unsafe fn check_caption_close(win: HWND) {
+    // The test desktop has no Explorer. Simulate an installed icon for this window.
+    let close = WPARAM(SC_CLOSE as usize);
+    assert!(!handle(win, WM_SYSCOMMAND, close, LPARAM(0)));
+    OWNER.set(win);
+    assert!(handle(win, WM_SYSCOMMAND, close, LPARAM(0)));
+    assert!(IsWindow(Some(win)).as_bool());
+    assert!(!IsWindowVisible(win).as_bool());
+    OWNER.set(HWND::default());
 }
 
 #[cfg(test)]
