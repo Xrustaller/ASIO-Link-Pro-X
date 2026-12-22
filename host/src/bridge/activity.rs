@@ -7,6 +7,13 @@ impl Default for Meter {
     }
 }
 impl Meter {
+    pub(super) fn active_channels(&self) -> u64 {
+        self.0
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
+    }
+
     pub(crate) fn record(&mut self, samples: &[f64], frames: usize) {
         for (peak, channel) in self.0.iter_mut().zip(samples.chunks_exact(frames)) {
             // Independent maxima avoid a sample-by-sample dependency chain.
@@ -94,6 +101,20 @@ pub enum ResetReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_mask_tracks_short_peaks_at_both_ends_of_the_bus() {
+        let mut meter = Meter::default();
+        let mut block = [0.; 64 * 3];
+        block[0] = -0.5;
+        block[3] = -0.;
+        block[6] = f64::NAN;
+        block[191] = 1.25;
+        meter.record(&block, 3);
+        meter.record(&[0.; 64 * 3], 3);
+        assert_eq!(meter.active_channels(), 1 | (1 << 63));
+        assert_eq!(Meter::default().active_channels(), 0);
+    }
 
     #[test]
     fn peaks_match_scalar_across_blocks_and_channel_boundaries() {

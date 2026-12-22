@@ -449,7 +449,11 @@ impl Standalone {
                 peer.notify(bits);
             }
         }
+        // Keep the peaks and completed-block counter on the same boundary.
+        // The UI can build its masks while the next block is being rendered.
+        let blocks = g.processed;
         let (_, rows, aux_peaks) = self.meter_feed.take();
+        drop(guard);
         let reset_reason = match reset {
             0 => fault,
             CLOCK_RESET => Some(ResetReason::Clock),
@@ -461,16 +465,10 @@ impl Standalone {
             Activity {
                 timing,
                 wdm,
-                rows: rows.each_ref().map(|meter| {
-                    meter
-                        .0
-                        .iter()
-                        .enumerate()
-                        .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
-                }),
+                rows: rows.each_ref().map(Meter::active_channels),
                 peaks: rows,
                 aux_peaks,
-                blocks: g.processed,
+                blocks,
                 reset: reset_reason.is_some(),
                 reset_reason,
                 daw_progress,
