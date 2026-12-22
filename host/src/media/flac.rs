@@ -11,19 +11,34 @@ pub(super) struct File {
     format: u64,
     buf: Vec<u8>,
 }
-fn crc(data: &[u8], poly: u16) -> u16 {
-    let mut r = 0u16;
-    for &byte in data {
-        r ^= (byte as u16) << 8;
-        for _ in 0..8 {
+// FLAC uses MSB-first CRCs with a zero initial value. The header's CRC8
+// occupies the high byte so both checksums share one update operation.
+const HEADER_CRC: [u16; 256] = table(0x0700);
+const FRAME_CRC: [u16; 256] = table(0x8005);
+
+const fn table(poly: u16) -> [u16; 256] {
+    let mut result = [0; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut r = (index as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
             r = if r & 0x8000 != 0 {
                 (r << 1) ^ poly
             } else {
                 r << 1
-            }
+            };
+            bit += 1;
         }
+        result[index] = r;
+        index += 1;
     }
-    r
+    result
+}
+fn crc(data: &[u8], table: &[u16; 256]) -> u16 {
+    data.iter().fold(0, |r, &byte| {
+        (r << 8) ^ table[((r >> 8) as u8 ^ byte) as usize]
+    })
 }
 fn number(b: &mut Vec<u8>, n: u32) {
     let count = match n {
@@ -71,7 +86,7 @@ impl File {
         b.extend([0xff, 0xf8, 0x70, ((block.len() / self.f - 1) as u8) << 4]);
         number(b, self.number);
         b.extend(((self.f - 1) as u16).to_be_bytes());
-        b.push((crc(b, 0x0700) >> 8) as u8);
+        b.push((crc(b, &HEADER_CRC) >> 8) as u8);
         for lane in block.chunks_exact(self.f) {
             let constant = lane.iter().all(|&x| x == lane[0]);
             b.push(if constant { 0 } else { 2 });
@@ -80,7 +95,7 @@ impl File {
                 b.extend_from_slice(&v.to_be_bytes()[..3]);
             }
         }
-        b.extend(crc(b, 0x8005).to_be_bytes());
+        b.extend(crc(b, &FRAME_CRC).to_be_bytes());
         self.out.write_all(b)?;
         self.number += 1;
         Ok(())
@@ -96,6 +111,58 @@ impl File {
 }
 #[cfg(test)]
 mod tests {
+    use super::{crc, FRAME_CRC, HEADER_CRC};
+
+    fn bitwise(data: &[u8], poly: u16) -> u16 {
+        let mut r = 0u16;
+        for &byte in data {
+            r ^= (byte as u16) << 8;
+            for _ in 0..8 {
+                r = if r & 0x8000 != 0 {
+                    (r << 1) ^ poly
+                } else {
+                    r << 1
+                }
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn checksums_match_bitwise_encoder() {
+        let input: Vec<_> = (0..=255).cycle().take(6160).collect();
+        for (poly, table) in [(0x0700, &HEADER_CRC), (0x8005, &FRAME_CRC)] {
+            for n in (0..=256).chain([1552, 6160]) {
+                assert_eq!(crc(&input[..n], table), bitwise(&input[..n], poly));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "offline CRC timing only"]
+    fn measure_crc() {
+        for channels in [2, 8] {
+            let input: Vec<_> = (0..=255).cycle().take(16 + 256 * 3 * channels).collect();
+            for table in [false, true] {
+                let mut times = [0; 9];
+                for t in &mut times {
+                    let start = std::time::Instant::now();
+                    for _ in 0..256 {
+                        let data = std::hint::black_box(&input);
+                        std::hint::black_box(if table {
+                            crc(data, &FRAME_CRC)
+                        } else {
+                            bitwise(data, 0x8005)
+                        });
+                    }
+                    *t = start.elapsed().as_nanos() / 256;
+                }
+                times.sort_unstable();
+                println!("FLAC CRC {channels}ch table={table} {} ns", times[4]);
+            }
+        }
+    }
+
     #[test]
     fn frames() {
         let path = std::env::var_os("ASIO_FLAC_TEST").map(std::path::PathBuf::from);
