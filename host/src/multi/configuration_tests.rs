@@ -432,7 +432,7 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
             // Advance during primary work. The next request gets the full budget.
             assert!(source.process(|_, _, out| out[64] = 1.).unwrap());
         }
-        input.check_input_recovery();
+        input.check_input_recovery(expired);
         assert_eq!(input.input_misses, [1, 2, 0, 1, 0][i]);
         if matches!(i, 0 | 1 | 3) {
             assert!(source.process(|_, _, out| out[64] = 1.).unwrap());
@@ -448,6 +448,42 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
     input.publish(&mix, None, Callback::default(), None);
     assert!(input.collect_input(expired, &mut mix, None, None, false));
     assert_eq!(input.input_misses, 0);
+}
+
+#[test]
+fn recovery_probe_shares_the_original_deadline_and_never_renews_a_stuck_request() {
+    let expired = Instant::now() - Duration::from_secs(1);
+    for (rate, frames, interval) in [(96000., 64, 16u8), (48000., 256, 8)] {
+        let mut input = Peer::new(2, frames, rate, None).unwrap();
+        input.to_input = true;
+        let mut remote = Remote::open(input.key, 2, frames, rate, &direct_profile(2)).unwrap();
+        let mut mix = vec![0.; frames * 2];
+        input.publish(&mix, None, Callback::default(), None);
+        assert!(input.collect_input(expired, &mut mix, None, None, true));
+        signal(&input.pipe.done);
+        let seq = input.seq;
+        // A single outstanding request can span many callback periods.
+        // A stale event cannot satisfy it, even at a probe boundary.
+        for i in 0..=interval * 2 {
+            input.publish(&mix, None, Callback::default(), None);
+            assert!(input.collect_input(expired, &mut mix, None, None, true));
+            input.check_input_recovery(expired);
+            assert_eq!(input.seq, seq);
+            assert_eq!(input.input_misses, deadline::INPUT_BACKOFF + i % interval);
+        }
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle(&input.pipe.done), 0) },
+            WAIT_OBJECT_0
+        );
+        assert!(remote.process(|_, _, out| out.fill(1.)).unwrap());
+        input.check_input_recovery(expired);
+        assert_eq!(input.input_misses, 0);
+        assert!(mix.iter().all(|&x| x == 0.));
+        input.publish(&mix, None, Callback::default(), None);
+        assert!(remote.process(|_, _, out| out.fill(0.25)).unwrap());
+        assert!(!input.collect_input(expired, &mut mix, None, None, true));
+        assert!(mix.iter().all(|&x| x == 0.25));
+    }
 }
 
 #[test]

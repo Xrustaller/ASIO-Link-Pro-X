@@ -15,6 +15,9 @@ pub(super) fn return_budget(frames: usize, rate: f64) -> Duration {
     period - reserve
 }
 
+pub(super) const INPUT_BACKOFF: u8 = 2;
+const SHORT_WAIT: Duration = Duration::from_micros(500);
+
 pub(super) enum ReturnWait {
     Fixed(Duration),
     Realtime {
@@ -22,6 +25,7 @@ pub(super) enum ReturnWait {
         timer: Option<OwnedHandle>,
     },
 }
+
 impl ReturnWait {
     pub(super) fn wait(
         &self,
@@ -34,32 +38,46 @@ impl ReturnWait {
         match self {
             Self::Fixed(timeout) => wait(&pipe.done, started + *timeout),
             Self::Realtime { budget, timer } => {
-                if input_misses < 2 {
+                if input_misses < INPUT_BACKOFF {
                     return wait_return(pipe, seq, timer.as_ref(), started + *budget, missed);
                 }
-                // Reserve at least half the time for the primary callback.
-                // On short blocks a Windows timer can itself consume the whole
-                // budget. Check for recovery without blocking, with a bounded
-                // probe every eighth request so slower inputs can return too.
-                let limit = if *budget <= Duration::from_micros(500) {
-                    *budget / 2
-                } else {
-                    *budget / 3
-                };
-                let until = started + limit;
+                // Reserve two thirds of the budget for the primary callback.
+                // A short Windows timer can itself consume the whole budget.
+                // Probe for recovery after the primary instead.
+                let limit = *budget / 3;
                 if limit <= Duration::from_micros(250) {
-                    if seq.is_multiple_of(8) {
-                        while Instant::now() < until && pipe.get(CLAIM) == 1 {
-                            if pipe.get(FINISHED) == seq {
-                                return true;
-                            }
-                            std::hint::spin_loop();
-                        }
-                    }
                     return false;
                 }
-                wait_return(pipe, seq, timer.as_ref(), until, missed)
+                wait_return(pipe, seq, timer.as_ref(), started + limit, missed)
             }
+        }
+    }
+
+    // A fast primary may return before a healthy input can finish under
+    // backoff. Occasionally check the remainder of the original deadline.
+    // Count callbacks so one outstanding request cannot trigger a check on
+    // every block. Probe less often on short blocks to bound active polling.
+    pub(super) fn probe_recovery(&self, pipe: &Pipe, seq: u64, started: Instant, misses: &mut u8) {
+        let Self::Realtime { budget, timer } = self else {
+            return;
+        };
+        let interval = if *budget <= Duration::from_millis(1) {
+            16
+        } else {
+            8
+        };
+        if *misses < INPUT_BACKOFF + interval {
+            return;
+        }
+        *misses = INPUT_BACKOFF;
+        if pipe.get(FINISHED) == seq || pipe.get(CLAIM) != 1 {
+            return;
+        }
+        let until = started + *budget;
+        if until.saturating_duration_since(Instant::now()) <= SHORT_WAIT {
+            spin_until(pipe, seq, until);
+        } else {
+            wait_return(pipe, seq, timer.as_ref(), until, true);
         }
     }
 }
@@ -69,14 +87,23 @@ impl ReturnWait {
 // least 30 us of event wait when available and never move the deadline.
 // Longer waits already have enough margin and need no active polling.
 pub(super) fn timer_delay(remaining: Duration, missed: bool) -> Duration {
-    if remaining >= Duration::from_millis(3) || (!missed && remaining <= Duration::from_micros(500))
-    {
+    if remaining >= Duration::from_millis(3) || (!missed && remaining <= SHORT_WAIT) {
         return remaining;
     }
     let advance = remaining
         .saturating_sub(Duration::from_micros(30))
         .min(Duration::from_micros(300));
     remaining - advance
+}
+
+fn spin_until(pipe: &Pipe, seq: u64, until: Instant) -> bool {
+    while Instant::now() < until && pipe.get(CLAIM) == 1 {
+        if pipe.get(FINISHED) == seq {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
 }
 
 fn wait_return(
@@ -104,12 +131,7 @@ fn wait_return(
                     WaitForMultipleObjects(&handles, false, remaining.as_millis() as u32 + 1);
                 if delay < remaining && result.0 == WAIT_OBJECT_0.0 + 1 {
                     // Only the timer won. A normal event return never spins.
-                    while Instant::now() < until && pipe.get(CLAIM) == 1 {
-                        if pipe.get(FINISHED) == seq {
-                            return true;
-                        }
-                        std::hint::spin_loop();
-                    }
+                    return spin_until(pipe, seq, until);
                 }
                 return result == WAIT_OBJECT_0;
             }

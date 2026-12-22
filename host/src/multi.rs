@@ -596,8 +596,13 @@ impl Peer {
 
     // A client that caught up while the DAW rendered should get its normal
     // deadline back. Never mix that late return into a subsequent block.
-    pub fn check_input_recovery(&mut self) {
-        if self.input_misses >= 2 && self.has_return() {
+    pub fn check_input_recovery(&mut self, started: Instant) {
+        if self.input_misses < deadline::INPUT_BACKOFF {
+            return;
+        }
+        self.return_wait
+            .probe_recovery(&self.pipe, self.seq, started, &mut self.input_misses);
+        if self.has_return() {
             self.input_misses = 0;
         }
     }

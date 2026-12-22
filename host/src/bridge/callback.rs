@@ -237,7 +237,7 @@ impl Client {
                 }
             }
             for peer in self.peers.iter_mut().filter(|p| p.to_input) {
-                peer.check_input_recovery();
+                peer.check_input_recovery(callback_start);
             }
             self.timing.clients = start.elapsed().as_micros() as u64;
             self.timing.max_clients = self.timing.max_clients.max(self.timing.clients);
