@@ -54,9 +54,9 @@ With 64 inputs and outputs selected, all channels fit in a single view. Labels r
 
 ## DAW engine modes
 
-By default, the engine and patchbay run in a separate process. To host both in your DAW, enable **Menu → ASIO driver and engine → Run engine inside DAW** and restart the DAW. Standalone operation stays separate. Both modes use the same profiles and routing.
+By default, the engine and patchbay run inside your DAW. To use a separate process, clear **Menu → ASIO driver and engine → Run engine inside DAW** and restart the DAW. Updates preserve your saved choice. Standalone operation stays separate. Both modes use the same profiles and routing.
 
-In embedded mode the primary DAW receives the mix directly on the ASIO thread. A slow DAW callback delays the entire block. Keep the separate process for isolation from DAW stalls. Invited clients use buffered communication in both modes and disconnect when the primary session ends.
+In embedded mode the primary DAW receives the mix directly on the ASIO thread. A slow DAW callback delays the entire block. In a separate process, independent routes can keep working if the DAW stalls. Invited clients use buffered communication in both modes and disconnect when the primary session ends.
 
 In embedded mode a driver crash can also close the DAW. Stop recordings and save edits before quitting. Close the DAW before updating the DLL.
 

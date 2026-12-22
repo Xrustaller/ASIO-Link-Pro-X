@@ -214,11 +214,12 @@ pub fn check_at_start() -> bool {
         != Some(b"0")
 }
 pub fn embedded_enabled() -> bool {
-    file()
-        .ok()
-        .and_then(|p| std::fs::read(p.with_file_name("Engine.txt")).ok())
-        .as_deref()
-        == Some(b"1")
+    match file().and_then(|path| std::fs::read(path.with_file_name("Engine.txt"))) {
+        Ok(value) => value == b"1",
+        // Only a missing preference is a first run or reset. Keep isolation
+        // if an existing setting cannot be read.
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
 }
 fn save_switch(name: &str, on: bool) -> io::Result<()> {
     let path = file()?.with_file_name(name);

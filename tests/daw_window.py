@@ -255,8 +255,9 @@ def worker():
     # Closing the independent configuration window must still work.
     pid=w.DWORD()
     u.GetWindowThreadProcessId(hwnd,c.byref(pid))
-    embedded=sys.argv[-1]=='embedded'
-    assert (pid.value==os.getpid())==embedded
+    mode=sys.argv[-1]
+    embedded=mode in ('default','embedded')
+    assert (pid.value==os.getpid())==embedded,(mode,pid.value,os.getpid())
     shared_settings(pid.value)
     # Wait for the engine thread, never the test's own process.
     if embedded:
@@ -280,7 +281,7 @@ class Startup(c.Structure):
 class Process(c.Structure):
     _fields_=[('handle',P),('thread',P),('pid',w.DWORD),('tid',w.DWORD)]
 
-def main(mode='external'):
+def main(mode='default'):
     release=Path(os.environ['CARGO_TARGET_DIR'])/'release'
     with tempfile.TemporaryDirectory(prefix='asio-window-') as name:
         d=Path(name)
@@ -288,8 +289,9 @@ def main(mode='external'):
         shutil.copy(release/'asio_link_driver.dll',d/'asio_link_driver.dll')
         os.environ['LOCALAPPDATA']=name
         (d/'AsioLinkRust').mkdir()
-        if mode=='embedded':
-            (d/'AsioLinkRust'/'Engine.txt').write_bytes(b'1')
+        # A first launch has no preference file. Upgrades keep either saved choice.
+        if mode!='default':
+            (d/'AsioLinkRust'/'Engine.txt').write_bytes({'embedded':b'1','external':b'0'}[mode])
         if os.environ.get('ASIO_TEST_GITHUB')!='1':
             (d/'AsioLinkRust'/'Updates.txt').write_bytes(b"0")
         desktop='ASIO-test-'+uuid.uuid4().hex
@@ -315,7 +317,7 @@ def main(mode='external'):
     if os.environ.get("ASIO_TEST_RESUME_EXE"):
         print("PASS: DAW reconnected after cancelled close and first setup started ASIO")
         return
-    print("PASS: DAW and standalone settings sync, pending edits and persistence")
+    print(f"PASS: engine mode {mode}, DAW and standalone settings sync, pending edits and persistence")
     print("PASS: About opens and closes in both languages")
     print("PASS: startup update preference shared between DAW and standalone")
     print("PASS: first init waits for driver selection, cancel and retry, one DAW window, controlPanel and COM release")
@@ -329,4 +331,5 @@ if __name__=="__main__":
     else:
         main()
         if not os.environ.get("ASIO_TEST_RESUME_EXE"):
+            main('external')
             main('embedded')
