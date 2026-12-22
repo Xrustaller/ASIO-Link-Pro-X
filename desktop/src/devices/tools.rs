@@ -96,7 +96,7 @@ fn entries(a: &App) -> Vec<(Command, String)> {
         rows.push((Test, test_label(a.source)));
     }
     rows.push((Status, tr!(SHOW_MODULE_STATUS).into()));
-    if a.live.as_ref().is_some_and(|l| l.wdm) {
+    if a.last_wdm_failure.is_some() || a.live.as_ref().is_some_and(|l| l.wdm) {
         rows.push((Diagnostics, tr!(SHOW_WDM_DIAGNOSTICS).into()));
     }
     rows
@@ -146,6 +146,49 @@ pub(crate) fn check_tools(a: &mut App, managed: bool) {
             .any(|pair| pair == [Separator, Separator]));
     }
     a.live.as_mut().unwrap().wdm = original;
+}
+
+#[test]
+#[ignore = "isolated mock ASIO owner"]
+fn wdm_failure_survives_replacement_and_clean_stop() {
+    use asio_link_host::vad::TransferWaits;
+    let mut a = App::new();
+    let mut failed = Live::simulated(a.profile.clone());
+    failed.mock().silence().unwrap();
+    assert!(failed.tick(&a.profile));
+    failed.activity.wdm_waits = Some(TransferWaits {
+        pending: 23,
+        timeouts: 7,
+        cancel_requests: 7,
+        retired: 1,
+    });
+    failed.activity.timing.max_wdm_read = 22654;
+    failed.activity.timing.max_wdm_write = 177;
+    failed.activity.wdm.as_mut().unwrap().failed_reads = 7;
+    failed.activity.reset_reason = Some(asio_link_host::ResetReason::Wdm);
+    a.live = Some(failed);
+    drop(live::detach(&mut a));
+    let saved = wdm_diagnostics(&a);
+    assert!(saved.contains(&local_format!(FMT_WDM_WAITS, 23, 7, 7, 1)));
+    assert!(saved.contains(&local_format!(FMT_WDM_MAXIMUM, 22654, 177)));
+    assert!(saved.contains(&local_format!(FMT_WDM_ERRORS, 7, 0, 0)));
+    assert!(!saved.contains(tr!(WAITING_FOR_THE_FIRST_WDM_BLOCK)));
+    assert!(entries(&a).iter().any(|(c, _)| *c == Command::Diagnostics));
+    a.live = Some(Live::simulated(a.profile.clone()));
+    assert!(wdm_diagnostics(&a).contains(tr!(WAITING_FOR_THE_FIRST_WDM_BLOCK)));
+    let current = a.live.as_mut().unwrap();
+    current.mock().silence().unwrap();
+    assert!(current.tick(&a.profile));
+    current.activity.wdm_waits = Some(TransferWaits {
+        pending: 18,
+        ..Default::default()
+    });
+    let report = wdm_diagnostics(&a);
+    assert!(report.starts_with(&saved));
+    assert!(report.contains(tr!(WDM_CURRENT_SESSION)));
+    assert!(report.contains(&local_format!(FMT_WDM_WAITS, 18, 0, 0, 0)));
+    drop(live::detach(&mut a));
+    assert_eq!(wdm_diagnostics(&a), saved);
 }
 
 #[test]

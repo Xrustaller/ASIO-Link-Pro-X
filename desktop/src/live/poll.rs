@@ -23,7 +23,7 @@ unsafe fn negotiate(win: HWND) -> bool {
         let id = a.driver?;
         a.switching = true;
         Some((
-            Box::new(a.live.take().unwrap()),
+            Box::new(detach(a).unwrap()),
             change,
             prior,
             wdm,

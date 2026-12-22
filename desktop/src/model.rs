@@ -55,6 +55,7 @@ pub struct App {
     pub loop_signal: u64,
     pub(crate) probe: Option<Probe>,
     pub live: Option<crate::live::Live>,
+    pub last_wdm_failure: Option<crate::devices::WdmSummary>,
     pub finalizing: Option<crate::devices::Finalizing>,
     /// A failed stream stays marked until the next successful open. Value includes WDM.
     pub failed_stream: Option<bool>,
@@ -134,6 +135,7 @@ impl App {
             loop_signal: 0,
             probe: None,
             live: None,
+            last_wdm_failure: None,
             finalizing: None,
             failed_stream: None,
             switching: false,

@@ -551,6 +551,16 @@ fn wdm_delay_retry_uses_the_current_profile() {
 }
 
 const TIMER: usize = 71;
+// Only call when discarding or replacing the owner. Temporary moves for
+// control-panel calls must not count as ending a session.
+pub(crate) fn detach(a: &mut App) -> Option<Live> {
+    let live = a.live.take()?;
+    if let Some(summary) = devices::WdmSummary::failure(&live) {
+        a.last_wdm_failure = Some(summary);
+    }
+    Some(live)
+}
+
 pub unsafe fn stop(win: HWND) {
     meters::stop(win);
     tray::set_running(win, false);
@@ -559,7 +569,7 @@ pub unsafe fn stop(win: HWND) {
     let live = app(|a| {
         a.switching = true;
         a.preview = None;
-        a.live.take()
+        detach(a)
     });
     let mut issue = None;
     if let Some(mut live) = live {

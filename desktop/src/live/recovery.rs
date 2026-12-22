@@ -8,12 +8,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     let _ = KillTimer(Some(win), TIMER);
     let (mut old, profile, id, channels) = app(|a| {
         a.switching = true;
-        (
-            a.live.take().unwrap(),
-            a.profile.clone(),
-            a.driver,
-            a.channels,
-        )
+        (detach(a).unwrap(), a.profile.clone(), a.driver, a.channels)
     });
     let mut warnings = Vec::new();
     let recording = old.jobs[0].is_some();

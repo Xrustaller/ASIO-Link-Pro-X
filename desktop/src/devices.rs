@@ -180,6 +180,139 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     profiles::remember_recording(&path);
     Ok(())
 }
+// Retain the numbers only. Opening diagnostics after a recovery or language
+// change must never depend on the old driver's lifetime or locale.
+pub(crate) struct WdmSummary {
+    rate: f64,
+    frames: i32,
+    max_read: u64,
+    max_write: u64,
+    waits: Option<asio_link_host::vad::TransferWaits>,
+    reads: u64,
+    writes: u64,
+    formats: u64,
+}
+
+impl WdmSummary {
+    fn read(l: &Live) -> Option<Self> {
+        let stats = l.activity.wdm.as_ref().filter(|_| l.wdm)?;
+        let timing = l.activity.timing;
+        Some(Self {
+            rate: l.stream().rate(),
+            frames: l.stream().frames(),
+            max_read: timing.max_wdm_read,
+            max_write: timing.max_wdm_write,
+            waits: l.activity.wdm_waits,
+            reads: stats.failed_reads,
+            writes: stats.failed_writes,
+            formats: stats.invalid_formats,
+        })
+    }
+
+    pub(crate) fn failure(l: &Live) -> Option<Self> {
+        // Pending I/O alone is normal for an overlapped device.
+        Self::read(l).filter(|s| {
+            s.reads != 0
+                || s.writes != 0
+                || s.formats != 0
+                || s.waits
+                    .is_some_and(|w| w.timeouts != 0 || w.cancel_requests != 0 || w.retired != 0)
+                || l.activity.reset_reason == Some(asio_link_host::ResetReason::Wdm)
+        })
+    }
+
+    fn report(&self) -> String {
+        use asio_link_host::local_format;
+        let mut text = local_format!(FMT_WDM_MAXIMUM, self.max_read, self.max_write);
+        if let Some(w) = self.waits {
+            text.push_str(&local_format!(
+                FMT_WDM_WAITS,
+                w.pending,
+                w.timeouts,
+                w.cancel_requests,
+                w.retired
+            ));
+        }
+        text.push_str(&local_format!(
+            FMT_WDM_ERRORS,
+            self.reads,
+            self.writes,
+            self.formats
+        ));
+        text
+    }
+}
+
+fn current_wdm(l: &Live) -> Option<String> {
+    let summary = WdmSummary::read(l)?;
+    let stats = l.activity.wdm.as_ref()?;
+    let mut text = format!(
+        "{}\n{}\n",
+        summary.report(),
+        asio_link_host::tr!(WDM_FIRST_SIGNAL)
+    );
+    for (i, r) in stats.runs[..stats.devices].iter().enumerate() {
+        if let Some(hz) = stats.mix_mismatched_hz[i] {
+            text.push_str(&format!(
+                "\nMIX {:02}   {hz} Hz · ASIO {} Hz",
+                i + 1,
+                summary.rate
+            ));
+        } else if stats.streams[1][i].code >= 0x80000000 {
+            text.push_str(&format!(
+                "\nMIX {:02}   0x{:08X}",
+                i + 1,
+                stats.streams[1][i].code
+            ));
+        }
+        if let Some(hz) = stats.mismatched_hz[i] {
+            text.push_str(&asio_link_host::local_format!(
+                FMT_AUDIO_SKIPPED_WDM_HZ_ASIO_HZ,
+                i + 1,
+                summary.rate,
+                hz = hz
+            ));
+            continue;
+        }
+        if r.starts == 0 {
+            continue;
+        }
+        let t = r
+            .first
+            .map(|v| asio_link_host::local_format!(FMT_MS, v as f64 * 1000. / summary.rate))
+            .unwrap_or(asio_link_host::tr!(SILENCE).into());
+        text.push_str(&asio_link_host::local_format!(
+            FMT_STARTS_SILENT,
+            i + 1,
+            if r.running {
+                asio_link_host::tr!(ACTIVE)
+            } else {
+                asio_link_host::tr!(PAUSED)
+            },
+            t,
+            r.starts,
+            r.silent_runs
+        ));
+    }
+    Some(text)
+}
+
+fn wdm_diagnostics(a: &App) -> String {
+    use asio_link_host::{local_format, tr};
+    let previous = a.last_wdm_failure.as_ref().map(|s| {
+        let title = local_format!(FMT_WDM_LAST_FAILURE, s.rate, s.frames);
+        format!("{title}\n{}", s.report())
+    });
+    let Some(l) = a.live.as_ref().filter(|l| l.wdm) else {
+        return previous.unwrap_or_default();
+    };
+    let current = wdm_report(&l.policy_warnings, current_wdm(l));
+    match previous {
+        Some(old) => format!("{old}\n\n{}\n{current}", tr!(WDM_CURRENT_SESSION)),
+        None => current,
+    }
+}
+
 fn wdm_report(warnings: &[String], stats: Option<String>) -> String {
     let stats =
         stats.unwrap_or_else(|| asio_link_host::tr!(WAITING_FOR_THE_FIRST_WDM_BLOCK).into());
@@ -289,93 +422,8 @@ pub unsafe fn handle(win: HWND, act: Action) {
                 }
                 Some(KeepOpen) => keep_open(win),
                 Some(Diagnostics) => {
-                    let report = app(|a| {
-                        let l = a.live.as_ref()?;
-                        let stats = l.activity.wdm?;
-                        let timing = l.activity.timing;
-                        let mut text = asio_link_host::local_format!(
-                            FMT_WDM_MAXIMUM,
-                            timing.max_wdm_read,
-                            timing.max_wdm_write
-                        );
-                        if let Some(w) = l.activity.wdm_waits {
-                            text.push_str(&asio_link_host::local_format!(
-                                FMT_WDM_WAITS,
-                                w.pending,
-                                w.timeouts,
-                                w.cancel_requests,
-                                w.retired
-                            ));
-                        }
-                        text.push_str(&asio_link_host::local_format!(
-                            FMT_READ_ERRORS_WRITE_ERRORS_FORMAT_ERRORS_TIME,
-                            stats.failed_reads,
-                            stats.failed_writes,
-                            stats.invalid_formats
-                        ));
-                        for (i, r) in stats.runs[..stats.devices].iter().enumerate() {
-                            if let Some(hz) = stats.mix_mismatched_hz[i] {
-                                text.push_str(&format!(
-                                    "\nMIX {:02}   {hz} Hz · ASIO {} Hz",
-                                    i + 1,
-                                    l.stream().rate()
-                                ));
-                            } else if stats.streams[1][i].code >= 0x80000000 {
-                                text.push_str(&format!(
-                                    "\nMIX {:02}   0x{:08X}",
-                                    i + 1,
-                                    stats.streams[1][i].code
-                                ));
-                            }
-                            if let Some(hz) = stats.mismatched_hz[i] {
-                                text.push_str(&asio_link_host::local_format!(
-                                    FMT_AUDIO_SKIPPED_WDM_HZ_ASIO_HZ,
-                                    i + 1,
-                                    l.stream().rate(),
-                                    hz = hz
-                                ));
-                                continue;
-                            }
-                            if r.starts == 0 {
-                                continue;
-                            }
-                            let t = r
-                                .first
-                                .map(|v| {
-                                    asio_link_host::local_format!(
-                                        FMT_MS,
-                                        v as f64 * 1000. / l.stream().rate()
-                                    )
-                                })
-                                .unwrap_or(asio_link_host::tr!(SILENCE).into());
-                            text.push_str(&asio_link_host::local_format!(
-                                FMT_STARTS_SILENT,
-                                i + 1,
-                                if r.running {
-                                    asio_link_host::tr!(ACTIVE)
-                                } else {
-                                    asio_link_host::tr!(PAUSED)
-                                },
-                                t,
-                                r.starts,
-                                r.silent_runs
-                            ));
-                        }
-                        Some(text)
-                    });
-                    parameter::notice(
-                        win,
-                        asio_link_host::tr!(WDM_DIAGNOSTICS),
-                        &app(|a| {
-                            wdm_report(
-                                a.live
-                                    .as_ref()
-                                    .map_or(&[], |l| l.policy_warnings.as_slice()),
-                                report,
-                            )
-                        }),
-                        false,
-                    );
+                    let report = app(|a| wdm_diagnostics(a));
+                    parameter::notice(win, asio_link_host::tr!(WDM_DIAGNOSTICS), &report, false);
                     Ok(())
                 }
                 _ => Ok(()),
