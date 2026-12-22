@@ -17,6 +17,21 @@ try {
     New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
     cargo test --release --locked -j 1
     if($LASTEXITCODE){throw 'Rust tests failed'}
+    # These regression tests share the mock ASIO owner or simulate a full
+    # minute of audio. Keep hardware probes and timing benchmarks opt-in.
+    $hostChecks = @(
+        'media::resample::tests::drift_and_first_impulse'
+        'warm::tests::first_sample_after_idle'
+    )
+    $desktopChecks = @(
+        'devices::tools::wdm_failure_survives_replacement_and_clean_stop'
+        'live::wdm_delay_retry_uses_the_current_profile'
+        'live::refresh::tests::service_matches_full_frame'
+    )
+    cargo test --release --locked -j 1 -p asio-link-host --lib -- --ignored --exact --test-threads=1 @hostChecks
+    if($LASTEXITCODE){throw 'Offline audio regression tests failed'}
+    cargo test --release --locked -j 1 -p asio-desktop --lib -- --ignored --exact --test-threads=1 @desktopChecks
+    if($LASTEXITCODE){throw 'Isolated desktop regression tests failed'}
     python -B tests/bridge.py @paths
     if($LASTEXITCODE){throw 'ASIO/WDM bridge tests failed'}
     python -B tests/daw_window.py
