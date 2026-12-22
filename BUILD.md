@@ -48,6 +48,19 @@ Run `./check-audio.ps1` to test without packaging. The optional `-Profiles` para
 
 The installer updates existing installations in place and supports reinstalling the same version. Close ASIO Link Pro X and DAWs using its DLL first. Updates keep user settings and profiles. The bundled installer defaults to leaving the WDM driver unchanged during an upgrade.
 
+## Audio regression checks and timings
+
+`./check-audio.ps1` runs the isolated checks for WDM recovery, pending delay edits, mixer repaints, network clock drift and the first impulse after a minute of simulated silence. These tests run separately from the main suite because some share a mock ASIO device.
+
+To measure individual stages, run the following release tests one at a time on an idle machine. They use synthetic audio and require no driver registration.
+
+```powershell
+cargo test --locked --release -p asio-link-host --lib -- --ignored --test-threads=1 --nocapture measure_desktop_mixer measure_direct_roundtrip measure_looper measure_receive measure_crc
+cargo test --locked --release -p asio-link-core --test wdm -- --ignored --test-threads=1 --nocapture measure_sparse_capture
+```
+
+Compare runs on the same machine with matching sample rates, buffer sizes and channel counts. The IPC round trip here excludes thread scheduling. For a live session, also check missed returns, processing overruns and WDM timeouts in both engine modes.
+
 ## Bundle ASIOVADPRO
 
 The packaging script downloads ASIOVADPRO 2016 and 2017 with both 16 × 2 and 4 × 8 layouts by default. For an untagged local build without drivers, use `./package-desktop.ps1 -WithoutVad`. To prefetch the files and provide the package directory explicitly, run the following commands.
