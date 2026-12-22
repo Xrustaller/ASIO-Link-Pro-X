@@ -1,0 +1,258 @@
+//! Control-thread ownership of pending audio work. Stop requests are sent
+//! before polling, and no UI state borrow crosses a dialog or COM callback.
+use super::*;
+use asio_link_host::{
+    media::Job,
+    warm::{Endpoint, KeepOpen, PolicySession},
+};
+
+pub const FINISH_TIMER: usize = 78;
+#[derive(Default)]
+pub struct Finalizing {
+    job: Option<Job>,
+    warm: Vec<KeepOpen>,
+    // Restore provisional format changes on this COM thread only after
+    // the initialized but never started session's WASAPI clients have closed.
+    rollback: Option<PolicySession>,
+    pub closing: bool,
+}
+
+impl App {
+    pub fn saving_flac(&self) -> bool {
+        self.finalizing.as_ref().is_some_and(|f| f.job.is_some())
+    }
+
+    pub fn restoring_audio(&self) -> bool {
+        self.finalizing
+            .as_ref()
+            .is_some_and(|f| f.rollback.is_some())
+    }
+
+    pub(super) fn output_busy(&self, d: &Endpoint) -> bool {
+        self.live
+            .as_ref()
+            .is_none_or(|l| !l.wdm || l.warm.iter().any(|w| w.matches(d)))
+            || self
+                .finalizing
+                .as_ref()
+                .is_some_and(|f| f.warm.iter().any(|w| w.matches(d)))
+    }
+}
+
+unsafe fn finish_timer(win: HWND) -> bool {
+    app(|a| a.finalizing.is_some()) || SetTimer(Some(win), FINISH_TIMER, 40, None) != 0
+}
+
+// The worker owns the file and queued blocks. Keep it outside Live so a
+// device restart can proceed while the old file is still being flushed.
+pub unsafe fn stop_record(win: HWND, l: &mut Live) -> Result<(), String> {
+    let Some(mut job) = l.jobs[0].take() else {
+        return Ok(());
+    };
+    l.stream().stop_record();
+    job.request_stop();
+    if !finish_timer(win) {
+        // Never abandon a recording if Windows cannot allocate a timer.
+        return complete(&mut job);
+    }
+    app(|a| a.finalizing.get_or_insert_with(Default::default).job = Some(job));
+    let _ = InvalidateRect(Some(win), None, false);
+    Ok(())
+}
+
+// Signal the whole batch before waiting for any worker, including when a
+// device restart fails or the window is exiting alongside FLAC finalization.
+pub unsafe fn stop_outputs(win: HWND, mut outputs: Vec<KeepOpen>, rollback: Option<PolicySession>) {
+    if outputs.is_empty() {
+        return;
+    }
+    for w in &outputs {
+        w.request_stop();
+    }
+    if finish_timer(win) {
+        app(|a| {
+            let tasks = a.finalizing.get_or_insert_with(Default::default);
+            tasks.warm.append(&mut outputs);
+            if rollback.is_some() {
+                debug_assert!(tasks.rollback.is_none());
+                tasks.rollback = rollback;
+            }
+        });
+    } else {
+        // A failed timer must not detach a worker or lose its COM cleanup.
+        for mut w in outputs {
+            if let Err(e) = w.close() {
+                alert(win, &format!("WASAPI · {} · {e}", w.name));
+            }
+        }
+    }
+}
+
+fn poll_outputs(outputs: &mut Vec<KeepOpen>, errors: &mut Vec<String>) {
+    outputs.retain_mut(|w| match w.poll() {
+        None => true,
+        Some(result) => {
+            if let Err(e) = result {
+                errors.push(format!("WASAPI · {} · {e}", w.name));
+            }
+            false
+        }
+    });
+}
+
+pub fn poll_warm(a: &mut App) {
+    if let Some(l) = &mut a.live {
+        let mut errors = Vec::new();
+        poll_outputs(&mut l.warm, &mut errors);
+        if !errors.is_empty() {
+            a.note = errors.join("\n");
+            for error in errors {
+                if !l.policy_warnings.contains(&error) {
+                    l.policy_warnings.push(error);
+                }
+            }
+        }
+    }
+}
+
+/// Values removed from App before calling code which can pump Win32 messages.
+struct Completed {
+    job: Option<Job>,
+    rollback: Option<PolicySession>,
+    errors: Vec<String>,
+    done: bool,
+    closing: bool,
+}
+
+impl Finalizing {
+    fn poll(&mut self, switching: bool) -> Option<Completed> {
+        // Driver shutdown can dispatch nested timer messages before Live is
+        // fully disposed. Wait for the next tick before restoring policy.
+        if switching && !self.closing {
+            return None;
+        }
+        // On exit, stop the timer before a rollback or error dialog can
+        // dispatch a second tick and destroy the owner window underneath us.
+        if self.closing
+            && (self.job.as_ref().is_some_and(|job| !job.is_finished())
+                || self.warm.iter().any(|w| !w.is_finished()))
+        {
+            return None;
+        }
+
+        let mut errors = Vec::new();
+        poll_outputs(&mut self.warm, &mut errors);
+        let job = self.job.take_if(|job| job.is_finished());
+        let rollback = if self.warm.is_empty() {
+            self.rollback.take()
+        } else {
+            None
+        };
+        let done = self.job.is_none() && self.warm.is_empty();
+        Some(Completed {
+            job,
+            rollback,
+            errors,
+            done,
+            closing: self.closing,
+        })
+    }
+}
+
+fn collect_finished() -> Option<Completed> {
+    STATE.with(|slot| {
+        let mut state = slot.try_borrow_mut().ok()?;
+        let a = state.as_mut()?;
+        let completed = a.finalizing.as_mut()?.poll(a.switching)?;
+        if completed.done {
+            a.finalizing = None;
+        }
+        Some(completed)
+    })
+}
+
+pub unsafe fn poll_finalizers(win: HWND) {
+    let Some(Completed {
+        job,
+        rollback,
+        mut errors,
+        done,
+        closing,
+    }) = collect_finished()
+    else {
+        return;
+    };
+    if done {
+        let _ = KillTimer(Some(win), FINISH_TIMER);
+    }
+    let redraw = job.is_some() || rollback.is_some() || !errors.is_empty();
+    if rollback.is_some() {
+        // A COM call may pump window messages. Never borrow STATE across it.
+        let busy = app(|a| std::mem::replace(&mut a.switching, true));
+        drop(rollback);
+        app(|a| a.switching = busy);
+    }
+    if let Some(mut job) = job {
+        if let Err(e) = complete(&mut job) {
+            errors.push(format!("FLAC · {e}"));
+        }
+    }
+    if !errors.is_empty() {
+        let message = errors.join("\n");
+        app(|a| a.note = message.clone());
+        if closing {
+            alert(win, &message);
+        }
+    }
+    if done && closing {
+        let _ = DestroyWindow(win);
+    } else if redraw {
+        let _ = InvalidateRect(Some(win), None, false);
+    }
+}
+
+pub fn finish(l: &mut Live, i: usize) -> Result<(), String> {
+    debug_assert_ne!(i, 0);
+    let Some(mut job) = l.jobs[i].take() else {
+        return Ok(());
+    };
+    job.request_stop();
+    if i >= 3 {
+        for other in l.jobs[3..].iter().flatten() {
+            other.request_stop()
+        }
+        l.stream().secondary(None).map_err(|e| format!("{e:?}"))?
+    } else {
+        l.stream().stop_net(i == 1)
+    }
+    complete(&mut job)
+}
+fn complete(job: &mut Job) -> Result<(), String> {
+    job.finish().map_err(|e| e.to_string())?;
+    if job.lost() > 0 {
+        return Err(asio_link_host::local_format!(
+            FMT_DROPPED_BLOCKS,
+            job.lost()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_ticks_wait_for_switching_unless_closing() {
+    let mut tasks = Finalizing::default();
+    assert!(tasks.poll(true).is_none());
+    tasks.closing = true;
+    let completed = tasks.poll(true).unwrap();
+    assert!(completed.done && completed.closing);
+    assert!(completed.errors.is_empty());
+}
+
+#[test]
+fn non_recording_cleanup_does_not_claim_the_recorder() {
+    let mut a = App::new();
+    a.finalizing = Some(Finalizing::default());
+    assert_eq!(recording(&a), Recording::Idle);
+    assert!(!a.saving_flac());
+    assert!(!a.restoring_audio());
+}
