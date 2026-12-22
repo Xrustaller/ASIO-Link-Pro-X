@@ -31,7 +31,7 @@ impl Layout {
             + 13 * (i32::from(i > 0) + i32::from(i > 4))
             + bar * i32::from(i >= 5)
     }
-    pub(super) fn row(self, g: u32, a: &App) -> (i32, i32) {
+    pub(crate) fn row(self, g: u32, a: &App) -> (i32, i32) {
         let i = ROWS.iter().position(|&x| x == g).unwrap() as i32;
         let strip = i == 4 && a.prefs.tabs().next().is_some();
         (self.top(i, a), self.top(i + 1, a) - 40 * i32::from(strip))

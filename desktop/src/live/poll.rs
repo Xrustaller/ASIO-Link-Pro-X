@@ -193,6 +193,6 @@ pub unsafe fn tick(win: HWND, id: usize) {
         }),
     );
     if sync_timer(win) {
-        let _ = InvalidateRect(Some(win), None, false);
+        refresh::service(win);
     }
 }

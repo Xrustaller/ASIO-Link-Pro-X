@@ -2,6 +2,7 @@ mod restart_limit;
 use restart_limit::{RestartLimit, MAX_RESTARTS};
 mod meters;
 mod poll;
+mod refresh;
 #[cfg(test)]
 pub(crate) use meters::check_fast_read;
 pub(crate) use meters::sync_timer;

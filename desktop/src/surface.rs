@@ -66,14 +66,14 @@ impl Drop for Surface {
 }
 
 pub(super) unsafe fn draw_scaled(dc: HDC, l: Layout, w: i32, h: i32) {
-    draw_region(dc, l, w, h, None)
+    draw_region(dc, l, w, h, None, false)
 }
-unsafe fn draw_region(dc: HDC, l: Layout, w: i32, h: i32, region: Option<HRGN>) {
+unsafe fn draw_region(dc: HDC, l: Layout, w: i32, h: i32, region: Option<HRGN>, meters_only: bool) {
     let clipped = region.is_some() && SelectClipRgn(dc, region) != RGN_ERROR;
     let _ = SetMapMode(dc, MM_ANISOTROPIC);
     let _ = SetWindowExtEx(dc, l.w, l.h, None);
     let _ = SetViewportExtEx(dc, w, h, None);
-    app(|a| draw_frame(dc, l, a, clipped, h));
+    app(|a| draw_frame(dc, l, a, clipped && meters_only, h));
     let _ = SetMapMode(dc, MM_TEXT);
     if clipped {
         let _ = SelectClipRgn(dc, None);
@@ -81,7 +81,11 @@ unsafe fn draw_region(dc: HDC, l: Layout, w: i32, h: i32, region: Option<HRGN>) 
 }
 
 pub(super) unsafe fn refresh_meters(win: HWND, changes: [u64; 12]) {
-    if changes == [0; 12] {
+    refresh_areas(win, changes, &[]);
+}
+
+pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]) {
+    if changes == [0; 12] && areas.is_empty() {
         return;
     }
     // Never narrow a pending edit, resize or system repaint to a meter update.
@@ -95,7 +99,7 @@ pub(super) unsafe fn refresh_meters(win: HWND, changes: [u64; 12]) {
     let mut valid = !region.0.is_null() && !cell.0.is_null();
     let mut dirty = false;
     app(|a| {
-        meter_cells(a, l, changes, |(left, top, right, bottom)| {
+        let mut mark = |(left, top, right, bottom): Area| {
             dirty = true;
             valid = valid
                 && SetRectRgn(
@@ -107,16 +111,27 @@ pub(super) unsafe fn refresh_meters(win: HWND, changes: [u64; 12]) {
                 )
                 .as_bool()
                 && CombineRgn(Some(region), Some(region), Some(cell), RGN_OR) != RGN_ERROR;
-        })
+        };
+        meter_cells(a, l, changes, &mut mark);
+        for &area in areas {
+            mark(area);
+        }
     });
     let _ = DeleteObject(cell.into());
-    if dirty && !(valid && blit_meters(win, l, w, h, region)) {
+    if dirty && !(valid && blit_region(win, l, w, h, region, areas.is_empty())) {
         let _ = InvalidateRect(Some(win), None, false);
     }
     let _ = DeleteObject(region.into());
 }
 
-unsafe fn blit_meters(win: HWND, l: Layout, w: i32, h: i32, region: HRGN) -> bool {
+unsafe fn blit_region(
+    win: HWND,
+    l: Layout,
+    w: i32,
+    h: i32,
+    region: HRGN,
+    meters_only: bool,
+) -> bool {
     let screen = GetDC(Some(win));
     if screen.0.is_null() {
         return false;
@@ -125,7 +140,7 @@ unsafe fn blit_meters(win: HWND, l: Layout, w: i32, h: i32, region: HRGN) -> boo
         let Some(s) = slot.as_ref().filter(|s| s.size == (w, h)) else {
             return false;
         };
-        draw_region(s.dc, l, w, h, Some(region));
+        draw_region(s.dc, l, w, h, Some(region), meters_only);
         SelectClipRgn(screen, Some(region)) != RGN_ERROR
             && BitBlt(screen, 0, 0, w, h, Some(s.dc), 0, 0, SRCCOPY).is_ok()
     });

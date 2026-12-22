@@ -9,6 +9,8 @@ const IDLE_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct Display {
+    pub(super) service_changes: [u64; 12],
+    pub(super) previous: Option<refresh::Frame>,
     levels: [Meter; 12],
     // Fast reads drain the host. Return their maxima to the next service poll.
     pending: [Meter; 12],
@@ -69,7 +71,7 @@ impl Display {
     }
 
     pub(super) fn service(&mut self, activity: &mut Activity, now: Instant) {
-        self.update(
+        self.service_changes = self.update(
             activity.peaks.iter().chain(&activity.aux_peaks),
             activity.blocks,
             now,
@@ -138,6 +140,9 @@ pub(crate) unsafe fn sync_timer(win: HWND) -> bool {
         };
         let display = &mut live.meters;
         let now = Instant::now();
+        if !visible {
+            display.previous = None;
+        }
         if !visible || !live.started {
             if display.interval != 0 {
                 stop(win);
