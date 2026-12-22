@@ -1,17 +1,20 @@
 //! Optional, user-selected ASIOVADPRO endpoint. No startup or registry hooks.
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::sync_channel,
     Arc,
 };
-use std::time::Duration;
 use windows::{
-    core::HSTRING,
+    core::{HSTRING, PCWSTR},
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::PROPERTYKEY,
+        Foundation::{HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::*,
-        System::Com::{StructuredStorage::*, *},
+        System::{
+            Com::{StructuredStorage::*, *},
+            Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
+        },
     },
 };
 #[derive(Clone)]
@@ -78,7 +81,80 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
 }
 struct State {
     stop: AtomicBool,
+    cancel: OwnedHandle,
     empty: AtomicU64,
+}
+
+fn event(manual: bool) -> windows::core::Result<OwnedHandle> {
+    unsafe {
+        Ok(OwnedHandle::from_raw_handle(
+            CreateEventW(None, manual, false, PCWSTR::null())?.0,
+        ))
+    }
+}
+
+impl State {
+    fn new() -> windows::core::Result<Self> {
+        Ok(Self {
+            stop: AtomicBool::new(false),
+            cancel: event(true)?,
+            empty: AtomicU64::new(0),
+        })
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        unsafe {
+            let _ = SetEvent(HANDLE(self.cancel.as_raw_handle()));
+        }
+    }
+}
+
+struct Wake<'a> {
+    audio: Option<&'a OwnedHandle>,
+    poll_ms: u32,
+}
+
+impl<'a> Wake<'a> {
+    fn new(audio: Option<&'a OwnedHandle>) -> Self {
+        Self { audio, poll_ms: 5 }
+    }
+
+    fn wait(&mut self, state: &State) -> windows::core::Result<bool> {
+        if state.stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let cancel = HANDLE(state.cancel.as_raw_handle());
+        let result = if let Some(audio) = self.audio {
+            // A missing event must not starve the 100 ms silent buffer.
+            unsafe { WaitForMultipleObjects(&[cancel, HANDLE(audio.as_raw_handle())], false, 40) }
+        } else {
+            unsafe { WaitForSingleObject(cancel, self.poll_ms) }
+        };
+        match result {
+            WAIT_OBJECT_0 => Ok(false),
+            WAIT_TIMEOUT => {
+                self.audio = None;
+                Ok(true)
+            }
+            other if other.0 == WAIT_OBJECT_0.0 + 1 => Ok(true),
+            _ => Err(windows::core::Error::from_thread()),
+        }
+    }
+
+    fn observe(&mut self, pending: u32, frames: u32, rate: u32) {
+        // The timer fallback can back off only while at least half the full
+        // 100 ms buffer is still queued. Return to 5 ms under pressure.
+        self.poll_ms = if enough_frames(frames, rate) && pending >= frames.div_ceil(2) {
+            10
+        } else {
+            5
+        };
+    }
+}
+
+fn enough_frames(frames: u32, rate: u32) -> bool {
+    rate != 0 && frames >= rate.div_ceil(10)
 }
 pub struct KeepOpen {
     id: String,
@@ -103,10 +179,7 @@ impl KeepOpen {
             + Send
             + 'static,
     ) -> Result<Self, String> {
-        let state = Arc::new(State {
-            stop: AtomicBool::new(false),
-            empty: AtomicU64::new(0),
-        });
+        let state = Arc::new(State::new().map_err(|e| e.to_string())?);
         let thread_state = state.clone();
         let name = endpoint.name.clone();
         let id = endpoint.id.clone();
@@ -137,7 +210,7 @@ impl KeepOpen {
         self.worker.as_ref().is_some_and(|w| w.is_finished())
     }
     pub fn close(&mut self) -> Result<(), String> {
-        self.state.stop.store(true, Ordering::Release);
+        self.state.request_stop();
         if let Some(w) = self.worker.take() {
             w.join().map_err(|_| crate::tr!(WASAPI_FAILED))??
         }
@@ -161,38 +234,27 @@ unsafe fn pump(
             windows::Win32::Foundation::E_INVALIDARG,
         ));
     }
-    let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-    let fmt = client.GetMixFormat()?;
-    let init = client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_NOPERSIST,
-        1_000_000,
-        0,
-        fmt,
-        None,
-    );
-    CoTaskMemFree(Some(fmt.cast()));
-    init?;
-    let sink: IAudioRenderClient = client.GetService()?;
-    let frames = client.GetBufferSize()?;
-    let fill = |n: u32| -> windows::core::Result<()> {
-        if n > 0 {
-            sink.GetBuffer(n)?;
-            sink.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-        }
-        Ok(())
+    // Keep the event alive until the sink and client have been released.
+    let audio = event(false).ok();
+    let result = audio.as_ref().and_then(|e| open(&d, Some(e)).ok());
+    let mut wake = Wake::new(if result.is_some() {
+        audio.as_ref()
+    } else {
+        None
+    });
+    let (client, sink, frames, rate) = match result {
+        Some(active) => active,
+        None => open(&d, None)?,
     };
-    fill(frames)?;
-    client.Start()?;
     let _ = ready.send(());
     let result = (|| -> windows::core::Result<()> {
-        while !state.stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(5));
+        while wake.wait(state)? {
             let pending = client.GetCurrentPadding()?;
             if pending == 0 {
                 state.empty.fetch_add(1, Ordering::Relaxed);
             }
-            fill(frames.saturating_sub(pending))?;
+            fill(&sink, frames.saturating_sub(pending))?;
+            wake.observe(pending, frames, rate);
         }
         Ok(())
     })();
@@ -200,9 +262,186 @@ unsafe fn pump(
     result.and(stopped)
 }
 
+unsafe fn open(
+    d: &IMMDevice,
+    audio: Option<&OwnedHandle>,
+) -> windows::core::Result<(IAudioClient, IAudioRenderClient, u32, u32)> {
+    let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+    let fmt = client.GetMixFormat()?;
+    let rate = (*fmt).nSamplesPerSec;
+    // Shared event mode requires a zero requested duration and period.
+    let (flags, duration) = if audio.is_some() {
+        (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0)
+    } else {
+        (0, 1_000_000)
+    };
+    let init = client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_NOPERSIST | flags,
+        duration,
+        0,
+        fmt,
+        None,
+    );
+    CoTaskMemFree(Some(fmt.cast()));
+    init?;
+    if let Some(e) = audio {
+        client.SetEventHandle(HANDLE(e.as_raw_handle()))?;
+    }
+    let frames = client.GetBufferSize()?;
+    if audio.is_some() && !enough_frames(frames, rate) {
+        // Do not trade away the existing queue depth to reduce wakeups.
+        return Err(windows::core::Error::from(AUDCLNT_E_BUFFER_SIZE_ERROR));
+    }
+    let sink: IAudioRenderClient = client.GetService()?;
+    fill(&sink, frames)?;
+    client.Start()?;
+    Ok((client, sink, frames, rate))
+}
+
+unsafe fn fill(sink: &IAudioRenderClient, n: u32) -> windows::core::Result<()> {
+    if n > 0 {
+        sink.GetBuffer(n)?;
+        sink.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    #[ignore = "one minute of simulated WDM audio; no WASAPI endpoints"]
+    fn first_sample_after_idle() {
+        use asio_link_core::oas::{Profile, Route};
+        let mut profile = Profile::empty();
+        profile
+            .set(Route {
+                group: 2,
+                bank: 1,
+                row: 0,
+                column: 0,
+                level: 256,
+            })
+            .unwrap();
+        let mut probe = crate::probe::Probe::new(profile).unwrap();
+        for _ in 0..(60 * 48000 / 256) {
+            assert_eq!(probe.wdm_block(Some([0; 256])).unwrap()[32], 0.);
+        }
+        let mut impulse = [0; 256];
+        impulse[0] = 32767;
+        assert_eq!(probe.wdm_block(Some(impulse)).unwrap()[32], 1.);
+    }
+
+    #[test]
+    fn keep_buffer_depth_and_recover_missing_events() {
+        assert!(enough_frames(4410, 44100));
+        assert!(!enough_frames(4799, 48000));
+        let state = State::new().unwrap();
+        let audio = event(false).unwrap();
+        let mut wake = Wake::new(Some(&audio));
+        unsafe {
+            SetEvent(HANDLE(audio.as_raw_handle())).unwrap();
+        }
+        assert!(wake.wait(&state).unwrap());
+        assert!(wake.audio.is_some());
+        assert!(wake.wait(&state).unwrap());
+        assert!(wake.audio.is_none());
+        wake.observe(2400, 4800, 48000);
+        assert_eq!(wake.poll_ms, 10);
+        wake.observe(2399, 4800, 48000);
+        assert_eq!(wake.poll_ms, 5);
+        wake.observe(479, 480, 48000);
+        assert_eq!(wake.poll_ms, 5);
+        state.request_stop();
+        assert!(!wake.wait(&state).unwrap());
+        assert!(!Wake::new(Some(&audio)).wait(&state).unwrap());
+    }
+
+    #[test]
+    #[ignore = "synthetic 10 ms render events; does not open audio hardware"]
+    fn measure_wakes() {
+        use std::{thread, time::Instant};
+        // Count only worker-thread CPU cycles; the synthetic event source runs separately.
+        fn cycles() -> u64 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+            }
+            let mut value = 0;
+            unsafe {
+                assert_ne!(
+                    QueryThreadCycleTime(
+                        windows::Win32::System::Threading::GetCurrentThread(),
+                        &mut value
+                    ),
+                    0
+                );
+            }
+            value
+        }
+        for count in [1, 4, 16] {
+            for mode in ["5ms", "event", "adaptive"] {
+                let mut sessions = vec![];
+                for _ in 0..count {
+                    let state = Arc::new(State::new().unwrap());
+                    let cancel = Arc::clone(&state);
+                    let event = Arc::new(event(false).unwrap());
+                    let audio = Arc::clone(&event);
+                    let worker = thread::spawn(move || {
+                        let mut wake = Wake::new((mode == "event").then_some(&audio));
+                        let start = cycles();
+                        let mut previous = Instant::now();
+                        let (mut calls, mut empty) = (0, 0);
+                        loop {
+                            if mode == "5ms" {
+                                if cancel.stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            } else if !wake.wait(&cancel).unwrap() {
+                                break;
+                            }
+                            let now = Instant::now();
+                            let elapsed = (now - previous).as_millis() as u32;
+                            let pending = 4800u32.saturating_sub(elapsed * 48);
+                            previous = now;
+                            calls += 1;
+                            empty += usize::from(pending == 0);
+                            wake.observe(pending, 4800, 48000);
+                        }
+                        (calls, cycles() - start, empty)
+                    });
+                    sessions.push((state, event, worker));
+                }
+                let start = Instant::now();
+                for _ in 0..200 {
+                    thread::sleep(Duration::from_millis(10));
+                    if mode == "event" {
+                        for (_, e, _) in &sessions {
+                            unsafe {
+                                SetEvent(HANDLE(e.as_raw_handle())).unwrap();
+                            }
+                        }
+                    }
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                for (s, _, _) in &sessions {
+                    s.request_stop();
+                }
+                let (mut calls, mut cpu, mut empty) = (0, 0, 0);
+                for (_, _, w) in sessions {
+                    let (n, c, e) = w.join().unwrap();
+                    calls += n;
+                    cpu += c;
+                    empty += e;
+                }
+                println!("WARM {count} {mode} {:.1} wakes/s, {:.2} Mcycles/s, {empty} simulated underruns",calls as f64/elapsed, cpu as f64/elapsed/1e6);
+            }
+        }
+    }
     fn endpoint(id: &str) -> Endpoint {
         Endpoint {
             name: "ASIOVADPRO".into(),
