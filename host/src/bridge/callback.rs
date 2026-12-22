@@ -119,6 +119,36 @@ impl Client {
                 peer.publish(&self.mix, None, callback, None);
             }
         }
+        if self.buffer_use == BufferUse::Mixer {
+            if let Some(tool) = &self.tool {
+                tool.add(position, f, &self.mix, output);
+                // A zero-filled PCM return used to add positive zero to these
+                // channels. Keep signed-zero semantics for downstream sends.
+                for x in &mut output[..tool.config.outputs * f] {
+                    *x += 0.;
+                }
+            }
+        } else if self.process_pcm(half, t, direct, position, output).is_err() {
+            return;
+        }
+        // Input rows are final after the to_input peers. Measure them while
+        // the primary DAW works, before waiting for its output.
+        if let Some(rows) = &mut self.activity {
+            rows[1].record(source, f);
+            rows[6].record(&self.mix, f);
+        }
+        self.finish_returns(callback, callback_start, clients_start, ready, output);
+    }
+
+    unsafe fn process_pcm(
+        &mut self,
+        half: usize,
+        t: Ptr,
+        direct: i32,
+        position: u64,
+        output: &mut [f64],
+    ) -> Result<()> {
+        let f = self.frames;
         for lane in self.channels.iter_mut().filter(|l| l.input) {
             let start = lane.index * f;
             let raw = std::slice::from_raw_parts_mut(
@@ -130,7 +160,7 @@ impl Client {
                 .encode(&self.mix[start..start + f], raw, 256, None)
                 .is_err()
             {
-                return;
+                return Err(Error::BadBuffers);
             }
         }
         if let Some(cb) = self
@@ -154,18 +184,25 @@ impl Client {
                 .decode(raw, &mut self.tmp, 256, false, None)
                 .is_err()
             {
-                return;
+                return Err(Error::BadBuffers);
             }
             for (dst, sample) in output[start..start + f].iter_mut().zip(&self.tmp) {
                 *dst += sample;
             }
         }
-        // Input rows are final after the to_input peers. Measure them while
-        // the primary DAW works, before waiting for its output.
-        if let Some(rows) = &mut self.activity {
-            rows[1].record(source, f);
-            rows[6].record(&self.mix, f);
-        }
+        Ok(())
+    }
+    unsafe fn finish_returns(
+        &mut self,
+        callback: multi::Callback,
+        callback_start: Instant,
+        clients_start: Option<Instant>,
+        ready: bool,
+        output: &mut [f64],
+    ) {
+        let stamp = callback.stamp;
+        let f = self.frames;
+        let mut looper = self.ports.as_mut().and_then(media::Ports::loop_samples);
         if let Some(start) = clients_start {
             let mut capture = self
                 .endpoint

@@ -61,18 +61,33 @@ impl Standalone {
     /// The bridge must own a fresh IASIO object on the calling thread.
     /// Keep COM and the parent window alive until drop. No driver rate changes.
     pub unsafe fn open(bridge: Bridge, window: Ptr) -> Result<Self> {
+        Self::open_with(bridge, window, BufferUse::Mixer)
+    }
+    pub(crate) unsafe fn open_with(
+        bridge: Bridge,
+        window: Ptr,
+        buffer_use: BufferUse,
+    ) -> Result<Self> {
         let config = ToolConfig {
             inputs: bridge.count,
             outputs: bridge.count,
             ..Default::default()
         };
-        let mut stream = Self::prepare(bridge, window, config)?;
+        let mut stream = Self::prepare_with(bridge, window, config, buffer_use)?;
         stream.begin()?;
         Ok(stream)
     }
     /// # Safety
     /// As for open. The caller must explicitly begin after configuration.
     pub unsafe fn prepare(bridge: Bridge, window: Ptr, config: ToolConfig) -> Result<Self> {
+        Self::prepare_with(bridge, window, config, BufferUse::Mixer)
+    }
+    unsafe fn prepare_with(
+        bridge: Bridge,
+        window: Ptr,
+        config: ToolConfig,
+        buffer_use: BufferUse,
+    ) -> Result<Self> {
         if config.inputs.max(config.outputs) != bridge.count || bridge.count > 64 {
             return Err(Error::InvalidConfig);
         }
@@ -119,12 +134,7 @@ impl Standalone {
             rate: None,
             message: Some(standalone_message),
         };
-        bridge.create(
-            buffers.as_mut_ptr(),
-            buffers.len() as i32,
-            frames,
-            &callbacks,
-        )?;
+        bridge.create_buffers(&mut buffers, frames, callbacks, buffer_use)?;
         let session = (*bridge.session.get()).as_ref().ok_or(Error::Init)?;
         let rate = session.sample_rate();
         let physical = session.physical_channels();

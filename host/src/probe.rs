@@ -1,6 +1,8 @@
 //! One isolated ASIO host session. Only explicit calls to measure() advance
 //! the double buffer. No device discovery, COM activation, timers or audio I/O.
 use super::*;
+#[cfg(test)]
+mod mixer_tests;
 use asio_link_core::{oas::Profile, wdm::HEADER, LegacyDeviceLayout};
 use std::{
     cell::{Cell, UnsafeCell},
@@ -173,7 +175,7 @@ impl Probe {
                 LegacyDeviceLayout::SixteenStereo,
                 vad::Link::attach(Box::new(MemoryPort(hz, frames))).map_err(|_| Error::Init)?,
             );
-            let stream = Standalone::open(bridge, null_mut())?;
+            let stream = Standalone::open_with(bridge, null_mut(), bridge::BufferUse::Client)?;
             Ok(Self {
                 stream,
                 device,
@@ -361,6 +363,7 @@ fn check_daw_queries(stream: &Standalone) {
 
 #[cfg(test)]
 pub(crate) fn check_tool() {
+    mixer_tests::compare_paths();
     let bytes = crate::tests::profile_fixture(0);
     for (inputs, outputs, hz) in [(0, 2, 44100), (2, 0, 44100), (3, 7, 44100), (7, 3, 96000)] {
         let (_table, d) = simulated_device(48000, 256);

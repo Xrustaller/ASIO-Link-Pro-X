@@ -42,6 +42,14 @@ pub struct ClientCallbacks {
     pub(super) timed: Option<unsafe extern "system" fn(Ptr, i32, i32) -> Ptr>,
 }
 
+/// Only public IASIO clients and the offline probe consume virtual PCM.
+/// The desktop mixer and both DAW transports operate on the f64 planes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BufferUse {
+    Mixer,
+    Client,
+}
+
 pub(super) struct ClientChannel {
     pub input: bool,
     pub index: usize,
@@ -98,6 +106,7 @@ impl CallbackClock {
 
 pub(super) struct Client {
     pub channels: Vec<ClientChannel>,
+    buffer_use: BufferUse,
     input: Matrix,
     mix: Vec<f64>,
     tmp: Vec<f64>,
@@ -376,12 +385,25 @@ impl Bridge {
         if callbacks.plain.is_none() && callbacks.timed.is_none() {
             return Err(Error::InvalidConfig);
         }
+        let descriptors = std::slice::from_raw_parts_mut(ptr, n as usize);
+        self.create_buffers(descriptors, frames, callbacks, BufferUse::Client)
+    }
+
+    unsafe fn create_buffers(
+        &self,
+        descriptors: &mut [Buffer],
+        frames: i32,
+        callbacks: ClientCallbacks,
+        buffer_use: BufferUse,
+    ) -> Result<()> {
+        if descriptors.is_empty() || frames <= 0 {
+            return Err(Error::InvalidConfig);
+        }
         let desc = self.describe()?;
         let mut channels: Vec<ClientChannel> = Vec::new();
         channels
-            .try_reserve_exact(n as usize)
+            .try_reserve_exact(descriptors.len())
             .map_err(|_| Error::Allocation)?;
-        let descriptors = std::slice::from_raw_parts_mut(ptr, n as usize);
         let f = frames as usize;
         for b in descriptors.iter() {
             let input = b.input == 1;
@@ -400,7 +422,10 @@ impl Bridge {
                 format,
                 stride: format.width(),
             };
-            let words = (f * codec.stride).div_ceil(8);
+            let words = match buffer_use {
+                BufferUse::Client => (f * codec.stride).div_ceil(8),
+                BufferUse::Mixer => 0,
+            };
             channels.push(ClientChannel {
                 input,
                 index,
@@ -414,9 +439,13 @@ impl Bridge {
         };
         let client = Client {
             channels,
+            buffer_use,
             input: matrix(0)?,
             mix: zeros(f * self.count)?,
-            tmp: zeros(f)?,
+            tmp: match buffer_use {
+                BufferUse::Client => zeros(f)?,
+                BufferUse::Mixer => Vec::new(),
+            },
             frames: f,
             callbacks,
             endpoint: None,
@@ -471,8 +500,10 @@ impl Bridge {
                 .and_then(|g| g.client.as_mut())
                 .ok_or(Error::Init)?;
             c.endpoint = endpoint;
-            for (d, l) in descriptors.iter_mut().zip(&mut c.channels) {
-                d.halves = [l.data[0].as_mut_ptr().cast(), l.data[1].as_mut_ptr().cast()];
+            if buffer_use == BufferUse::Client {
+                for (d, l) in descriptors.iter_mut().zip(&mut c.channels) {
+                    d.halves = [l.data[0].as_mut_ptr().cast(), l.data[1].as_mut_ptr().cast()];
+                }
             }
         }
         settings.active_rate = Some(session.rate);
