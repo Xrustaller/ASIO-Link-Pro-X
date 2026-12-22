@@ -225,9 +225,13 @@ impl Bridge {
     /// Register only after createBuffers. The key belongs to one client
     /// and is invalidated on removal or disposal of this buffer set.
     pub fn add_peer(&self, timeout_ms: u32) -> Result<multi::Key> {
-        self.join_peer(Some(timeout_ms), false)
+        self.join_peer(Some(timeout_ms), None)
     }
-    fn join_peer(&self, timeout_ms: Option<u32>, primary: bool) -> Result<multi::Key> {
+    fn join_peer(
+        &self,
+        timeout_ms: Option<u32>,
+        daw: Option<multi::Capabilities>,
+    ) -> Result<multi::Key> {
         let settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
         let rate = settings.active_rate.ok_or(Error::Init)?;
         let frames = {
@@ -235,7 +239,12 @@ impl Bridge {
             guard.as_ref().ok_or(Error::Init)?.frames
         };
         let mut peer = multi::Peer::new(self.count, frames, rate, timeout_ms)?;
-        peer.primary = primary;
+        // Publish the entire invitation in one graph update. No extra locking
+        // or partially configured primary between registration and notification.
+        if let Some(capabilities) = daw {
+            peer.primary = true;
+            peer.capabilities(capabilities);
+        }
         let key = peer.key;
         let (mut li, mut lo) = (0, 0);
         let rc = unsafe { call!(self.object,10,i32,*mut i32=>&mut li,*mut i32=>&mut lo) };
@@ -252,7 +261,7 @@ impl Bridge {
         if let Some(tool) = &c.tool {
             peer.widths(tool.config.inputs, tool.config.outputs);
         }
-        if primary && c.peers.iter().any(|p| p.primary) {
+        if peer.primary && c.peers.iter().any(|p| p.primary) {
             return Err(Error::Busy);
         }
         c.peers.try_reserve(1).map_err(|_| Error::Allocation)?;

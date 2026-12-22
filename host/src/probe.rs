@@ -69,6 +69,8 @@ unsafe extern "system" fn sizes(
     preferred: *mut i32,
     step: *mut i32,
 ) -> i32 {
+    #[cfg(test)]
+    SIZE_QUERIES.set(SIZE_QUERIES.get() + 1);
     *min = 64;
     *max = 1024;
     *preferred = (*p.cast::<Device>()).frames as i32;
@@ -76,6 +78,10 @@ unsafe extern "system" fn sizes(
     0
 }
 thread_local! {
+    #[cfg(test)]
+    static SIZE_QUERIES: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static RATE_QUERIES: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     static WDM_STAMP: Cell<Option<u64>> = const { Cell::new(None) };
     #[cfg(test)]
@@ -316,6 +322,8 @@ fn simulated_device(hz: u32, frames: usize) -> (Rc<[Ptr; 24]>, Rc<UnsafeCell<Dev
 }
 
 unsafe extern "system" fn can_rate(_: Ptr, hz: f64) -> i32 {
+    #[cfg(test)]
+    RATE_QUERIES.set(RATE_QUERIES.get() + 1);
     if hz == 44100. || hz == 48000. {
         0
     } else {
@@ -326,6 +334,31 @@ unsafe extern "system" fn set_rate(p: Ptr, hz: f64) -> i32 {
     (*p.cast::<Device>()).hz = hz as u32;
     0
 }
+#[cfg(test)]
+fn check_daw_queries(stream: &Standalone) {
+    let queries = || (SIZE_QUERIES.take(), RATE_QUERIES.take());
+    queries();
+    {
+        let _guard = GRAPH.lock().unwrap();
+        assert_eq!(
+            stream.add_realtime_daw_with_retries(true, true, 20, std::time::Duration::ZERO),
+            Err(Error::Busy)
+        );
+        assert_eq!(queries(), (1, multi::RATES.len()));
+    }
+    let key = stream.add_realtime_daw(true, true).unwrap();
+    assert_eq!(queries(), (1, multi::RATES.len()));
+    let remote = multi::Remote::reserve(key, N, F, 48000., &Profile::empty()).unwrap();
+    let caps = remote.capabilities();
+    assert!(caps.supports(44100.) && !caps.supports(96000.));
+    assert!(caps.accepts(512) && !caps.accepts(257));
+    drop(remote);
+    stream.remove_peer(key).unwrap();
+    let key = stream.add_realtime_daw(false, false).unwrap();
+    assert_eq!(queries(), (0, 0));
+    stream.remove_peer(key).unwrap();
+}
+
 #[cfg(test)]
 pub(crate) fn check_tool() {
     let bytes = crate::tests::profile_fixture(0);
@@ -412,6 +445,7 @@ pub(crate) fn check_tool() {
         .unwrap();
     check_callback_clock(&profile);
     let mut probe = Probe::new(profile.clone()).unwrap();
+    check_daw_queries(probe.stream());
     let key = probe.stream().add_realtime_peer().unwrap();
     let remote = super::multi::Remote::open(key, N, F, 48000., &profile).unwrap();
     probe.measure(64).unwrap();

@@ -278,20 +278,35 @@ impl Standalone {
         auto_rate: bool,
         auto_size: bool,
     ) -> Result<multi::Key> {
-        self.join_daw(Some(timeout), auto_rate, auto_size)
+        let caps = self.daw_capabilities(auto_rate, auto_size);
+        self.bridge.join_peer(Some(timeout), Some(caps))
     }
     pub fn add_realtime_peer(&self) -> Result<multi::Key> {
-        self.bridge.join_peer(None, false)
+        self.bridge.join_peer(None, None)
     }
     pub fn add_realtime_daw(&self, auto_rate: bool, auto_size: bool) -> Result<multi::Key> {
-        self.join_daw(None, auto_rate, auto_size)
+        self.add_realtime_daw_with_retries(auto_rate, auto_size, 0, Duration::ZERO)
     }
-    fn join_daw(
+    /// Owner thread only. Reuse device queries for this invitation, never
+    /// across a restart, rate change or a new connection to the same driver.
+    pub fn add_realtime_daw_with_retries(
         &self,
-        timeout: Option<u32>,
         auto_rate: bool,
         auto_size: bool,
+        retries: u8,
+        interval: Duration,
     ) -> Result<multi::Key> {
+        let caps = self.daw_capabilities(auto_rate, auto_size);
+        for _ in 0..retries {
+            match self.bridge.join_peer(None, Some(caps)) {
+                Err(Error::Busy) => std::thread::sleep(interval),
+                result => return result,
+            }
+        }
+        self.bridge.join_peer(None, Some(caps))
+    }
+
+    fn daw_capabilities(&self, auto_rate: bool, auto_size: bool) -> multi::Capabilities {
         let [min, max, step] = if auto_size {
             let (mut min, mut max, mut preferred, mut step) = (0, 0, 0, 0);
             let p = self.bridge.object;
@@ -316,21 +331,12 @@ impl Standalone {
                 }
             }
         }
-        let key = self.bridge.join_peer(timeout, true)?;
-        // Publish capabilities before the ticket can be read by the client.
-        let mut guard = GRAPH.lock().map_err(|_| Error::Init)?;
-        let peer = guard
-            .as_mut()
-            .and_then(|g| g.client.as_mut())
-            .and_then(|c| c.peers.iter().find(|p| p.key == key))
-            .ok_or(Error::Init)?;
-        peer.capabilities(multi::Capabilities {
+        multi::Capabilities {
             min,
             max,
             step,
             rates,
-        });
-        Ok(key)
+        }
     }
     pub fn change_request(&self, key: multi::Key, allowed: bool) -> Option<(u32, i32)> {
         self.with_peer(key, |p| Ok(p.change(allowed)))

@@ -173,17 +173,14 @@ pub fn attach(a: &App, l: &mut live::Live) -> Result<(), String> {
 pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String> {
     let Some(d) = &a.daw else { return Ok(()) };
     let s = l.stream();
-    let mut retries = 20;
-    let key = loop {
-        match s.add_realtime_daw(a.prefs.hz == 0, a.prefs.frames == 0) {
-            Ok(k) => break k,
-            Err(asio_link_host::Error::Busy) if retries > 0 => {
-                retries -= 1;
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) => return Err(asio_link_host::local_format!(FMT_ASIO_ERROR, e = e)),
-        }
-    };
+    let key = s
+        .add_realtime_daw_with_retries(
+            a.prefs.hz == 0,
+            a.prefs.frames == 0,
+            20,
+            Duration::from_millis(2),
+        )
+        .map_err(|e| asio_link_host::local_format!(FMT_ASIO_ERROR, e = e))?;
     let invite = Invite {
         key,
         rate: s.rate(),
