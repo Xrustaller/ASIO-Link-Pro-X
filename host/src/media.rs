@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod flac;
+#[cfg(test)]
+mod looper_tests;
 pub mod net;
 mod resample;
 pub struct Sender {
@@ -261,11 +263,15 @@ impl Ports {
         if let Some(l) = &mut self.looping {
             // The previous block has already been consumed. Add this host's
             // contribution to this block's completed client returns (x64 18001aeae).
-            l.plan
-                .combine(self.f, host, driver, &mut l.scratch, &mut l.local);
-            for (dst, x) in l.last.iter_mut().zip(&l.local) {
+            let n = l.plan.output_len(self.f, l.local.len());
+            if n > 0 {
+                l.plan
+                    .combine(self.f, host, driver, &mut l.scratch, &mut l.local[..n]);
+            }
+            for (dst, x) in l.last[..n].iter_mut().zip(&l.local) {
                 *dst += *x;
             }
+            add_silence(&mut l.last[n..]);
             self.aux_peaks[1].record(&l.last, self.f);
         }
         if let Some(net) = &mut self.secondary {
@@ -309,19 +315,38 @@ impl Loop {
             .mix(f, &self.last, host, driver, &mut self.scratch)
     }
     pub(crate) fn render(&mut self, f: usize, host: &[f64], driver: &[f64]) {
-        self.plan
-            .combine(f, host, driver, &mut self.scratch, &mut self.last)
+        let n = self.plan.output_len(f, self.last.len());
+        if n > 0 {
+            self.plan
+                .combine(f, host, driver, &mut self.scratch, &mut self.last[..n]);
+        }
+        self.last[n..].fill(0.);
+    }
+}
+// An empty bank still adds positive zero. Preserve the sign change for -0.0.
+fn add_silence(dst: &mut [f64]) {
+    for x in dst {
+        *x += 0.;
     }
 }
 impl Plan {
+    fn output_len(&self, f: usize, limit: usize) -> usize {
+        self.0[2]
+            .destination_count()
+            .max(self.0[3].destination_count())
+            .min(limit / f)
+            * f
+    }
     fn mix(&self, f: usize, b: &[f64], host: &mut [f64], driver: &mut [f64], scratch: &mut [f64]) {
         for (m, dst) in self.0[..2].iter().zip([host, driver]) {
-            let tmp = &mut scratch[..dst.len()];
-            if m.render(f, b, tmp).is_ok() {
-                for (x, y) in dst.iter_mut().zip(tmp) {
+            let n = m.destination_count().min(dst.len() / f) * f;
+            let tmp = &mut scratch[..n];
+            if n > 0 && m.render(f, b, tmp).is_ok() {
+                for (x, y) in dst[..n].iter_mut().zip(tmp) {
                     *x += *y
                 }
             }
+            add_silence(&mut dst[n..]);
         }
     }
     fn combine(
@@ -332,6 +357,19 @@ impl Plan {
         scratch: &mut [f64],
         out: &mut [f64],
     ) {
+        if self.0[2].is_empty() || self.0[3].is_empty() {
+            let (m, src) = if self.0[2].is_empty() {
+                (&self.0[3], driver)
+            } else {
+                (&self.0[2], host)
+            };
+            if m.is_empty() || m.render(f, src, out).is_err() {
+                out.fill(0.);
+            } else {
+                add_silence(out);
+            }
+            return;
+        }
         let tmp = &mut scratch[..out.len()];
         if self.0[2].render(f, host, out).is_err() || self.0[3].render(f, driver, tmp).is_err() {
             out.fill(0.);

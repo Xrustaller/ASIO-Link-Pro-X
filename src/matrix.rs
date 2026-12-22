@@ -77,6 +77,13 @@ impl Matrix {
     pub fn is_empty(&self) -> bool {
         self.connections.is_empty()
     }
+    /// Length of the destination prefix covering all routes (including holes).
+    /// This does not bound the sources visited by render_metered for idle gain.
+    pub fn destination_count(&self) -> usize {
+        self.connections
+            .last()
+            .map_or(0, |&(_, dst, _)| dst.saturating_add(1))
+    }
     // OAS has 64 sources. Keep the public Matrix API valid for arbitrary
     // source indices without allocating scratch space on the audio thread.
     fn already_metered(&self, seen: u64, src: usize, before: usize) -> bool {
