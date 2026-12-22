@@ -92,7 +92,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     }
     match msg {
         WM_TIMER if wp.0 == endpoint_names::TIMER => {
-            if app(|a| a.endpoints.tick(win)) {
+            if app(|a| a.endpoints.tick(win, a.wdm_width())) {
                 redraw()
             }
         }
@@ -252,8 +252,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 } else if let Some(d) = &mut a.drag {
                     std::mem::replace(&mut d.xy, xy) != xy
                 } else {
-                    let control = l.controls(a).into_iter().find(|c| inside(xy, c.0));
-                    let hand = control.as_ref().is_some_and(|c| c.1.is_reset() && c.3);
+                    let (hit, hand) = l.hover(a, xy);
                     if (hand || a.pressed_reset.is_some()) && IsWindowVisible(win).as_bool() {
                         if let Ok(cursor) =
                             LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW })
@@ -261,7 +260,6 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             let _ = SetCursor(Some(cursor));
                         }
                     }
-                    let hit = control.map(|c| c.1);
                     let pin = if hit.is_none() { l.pin(xy, a) } else { None };
                     let bus = pin.filter(|p| a.flow && p.bus());
                     let wdm = pin.filter(|p| matches!(p.0, 2 | 3));

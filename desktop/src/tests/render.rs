@@ -150,6 +150,85 @@ fn compact_channel_hit_targets() {
     }
 }
 #[test]
+fn hover_matches_control_bounds_and_save_state() {
+    let mut a = App::new();
+    a.prefs.looper = true;
+    a.prefs.net2 = true;
+    let layout = Layout { w: 1180, h: 704 };
+    for edit in [None, Some(6), Some(8), None] {
+        if let Some(rack) = edit {
+            a.show_pair(rack).unwrap();
+        } else {
+            while !a.undo.is_empty() {
+                a.undo();
+            }
+        }
+        let controls = layout.controls(&a);
+        assert_eq!(
+            controls.iter().find(|c| c.1 == Action::Save).unwrap().3,
+            edit.is_some()
+        );
+        assert_eq!(
+            controls
+                .iter()
+                .find(|c| c.1 == Action::Profiles)
+                .unwrap()
+                .2
+                .starts_with("●"),
+            edit.is_some()
+        );
+        for &((x, y, r, b), _, _, _) in &controls {
+            for point in [(x, y), ((x + r) / 2, (y + b) / 2), (r, b)] {
+                let expected = controls.iter().find(|c| inside(point, c.0));
+                assert_eq!(
+                    layout.hover(&a, point),
+                    (
+                        expected.map(|c| c.1),
+                        expected.is_some_and(|c| c.1.is_reset() && c.3)
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated control hit testing benchmark"]
+fn measure_hover() {
+    use std::{hint::black_box, time::Instant};
+    let mut a = App::new();
+    a.prefs.looper = true;
+    a.prefs.net2 = true;
+    let layout = Layout { w: 1180, h: 704 };
+    for rack in [4, 6, 8] {
+        a.show_pair(rack).unwrap();
+        for optimized in [false, true] {
+            let mut times = [0; 5];
+            for t in &mut times {
+                let start = Instant::now();
+                for i in 0..2000 {
+                    let point = (i % 1180, i % 704);
+                    let hit = if optimized {
+                        layout.hover(black_box(&a), point).0
+                    } else {
+                        // The former mouse path built labels and checked dirty twice.
+                        black_box(black_box(&a).dirty());
+                        layout
+                            .controls(black_box(&a))
+                            .into_iter()
+                            .find(|c| inside(point, c.0))
+                            .map(|c| c.1)
+                    };
+                    black_box(hit);
+                }
+                *t = start.elapsed().as_nanos() / 2000;
+            }
+            times.sort_unstable();
+            println!("rack {rack} optimized={optimized} ns/hit: {times:?}");
+        }
+    }
+}
+#[test]
 fn undo_keeps_last_twenty_changes() {
     let mut a = App::new();
     let mut expected = Vec::new();

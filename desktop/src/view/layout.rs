@@ -16,7 +16,7 @@ impl Layout {
             && inside(xy, (14, self.top(0, a), self.w - 14, self.top(7, a)))
             && self.pin(xy, a).is_none()
             && self.wire(xy, a).is_none()
-            && !self.controls(a).iter().any(|c| inside(xy, c.0))
+            && self.hover(a, xy).0.is_none()
     }
     pub(super) fn top(self, i: i32, a: &App) -> i32 {
         let expanded = a.tab_visible(a.tab());
@@ -115,180 +115,209 @@ impl Layout {
         best
     }
     pub fn controls(self, a: &App) -> Vec<(Area, Action, String, bool)> {
+        let mut items = Vec::new();
+        self.visit_controls(a, |area, action, label, enabled| {
+            items.push((area, action, label(), enabled()));
+        });
+        items
+    }
+
+    // Mouse movement needs only hit areas and whether a reset button is live.
+    // Avoid formatting text and comparing an entire OAS document for every pixel.
+    pub fn hover(self, a: &App, xy: Pt) -> (Option<Action>, bool) {
+        let mut result = (None, false);
+        self.visit_controls(a, |area, action, _, enabled| {
+            if result.0.is_none() && inside(xy, area) {
+                result = (Some(action), action.is_reset() && enabled());
+            }
+        });
+        result
+    }
+
+    fn visit_controls(
+        self,
+        a: &App,
+        mut add: impl FnMut(Area, Action, &dyn Fn() -> String, &dyn Fn() -> bool),
+    ) {
+        use asio_link_host::tr;
+        use std::cell::LazyCell;
         use Action::*;
-        let w = self.w;
-        let h = self.h;
-        let idle = a.live.is_none() && !a.switching;
-        let primary = a.live.as_ref().filter(|l| l.primary.is_some());
-        let mut c = vec![
-            (
-                (58, 10, 180, 43),
-                Tool,
-                asio_link_host::tr!(MENU_F4).into(),
-                !a.switching,
-            ),
-            (
-                (14, 59, 146, 88),
-                Devices,
-                asio_link_host::tr!(TOOLS).into(),
-                !a.switching,
-            ),
-            (
-                (154, 59, 191, 88),
-                Record,
-                String::new(),
-                a.live.is_some() && a.finalizing.is_none(),
-            ),
-            (
-                (w - 170, 9, w - 16, 44),
-                Audio,
+        let (w, h) = (self.w, self.h);
+        let ready = || !a.switching;
+        let always = || true;
+        let dirty = LazyCell::new(|| a.dirty());
+        add((58, 10, 180, 43), Tool, &|| tr!(MENU_F4).into(), &ready);
+        add((14, 59, 146, 88), Devices, &|| tr!(TOOLS).into(), &ready);
+        add((154, 59, 191, 88), Record, &String::new, &|| {
+            a.live.is_some() && a.finalizing.is_none()
+        });
+        add(
+            (w - 170, 9, w - 16, 44),
+            Audio,
+            &|| {
                 if a.switching {
-                    asio_link_host::tr!(WAITING_BUTTON)
+                    tr!(WAITING_BUTTON)
                 } else if crate::live::daw_running(a) {
                     "●  DAW"
-                } else if a.live.as_ref().is_some_and(|l| !l.started) {
-                    asio_link_host::tr!(START_BUTTON)
-                } else if a.live.is_some() {
-                    asio_link_host::tr!(STOP_BUTTON)
+                } else if a.live.as_ref().is_some_and(|l| l.started) {
+                    tr!(STOP_BUTTON)
                 } else {
-                    asio_link_host::tr!(START_BUTTON)
+                    tr!(START_BUTTON)
                 }
-                .into(),
-                crate::live::can_toggle(a),
-            ),
-            ((w - 146, 59, w - 109, 88), SaveAs, String::new(), true),
-            (
-                (199, 59, w - 197, 88),
-                Profiles,
-                format!("{}{}", if a.dirty() { "●  " } else { "" }, a.label()),
-                !a.switching,
-            ),
-            ((w - 189, 59, w - 152, 88), Save, String::new(), a.dirty()),
-            ((w - 96, 59, w - 59, 88), Flow, String::new(), !a.switching),
-            (
-                (w - 53, 59, w - 16, 88),
-                Undo,
-                String::new(),
-                !a.undo.is_empty(),
-            ),
-        ];
+                .into()
+            },
+            &|| crate::live::can_toggle(a),
+        );
+        add((w - 146, 59, w - 109, 88), SaveAs, &String::new, &always);
+        add(
+            (199, 59, w - 197, 88),
+            Profiles,
+            &|| format!("{}{}", if *dirty { "●  " } else { "" }, a.label()),
+            &ready,
+        );
+        add((w - 189, 59, w - 152, 88), Save, &String::new, &|| *dirty);
+        add((w - 96, 59, w - 59, 88), Flow, &String::new, &ready);
+        add((w - 53, 59, w - 16, 88), Undo, &String::new, &|| {
+            !a.undo.is_empty()
+        });
         if let Some(r) = a.selected {
-            c.push((
+            add(
                 (w - 217, h - 36, w - 16, h - 8),
                 Gain,
-                asio_link_host::local_format!(FMT_LEVEL, db(r.level)),
-                true,
-            ))
+                &|| asio_link_host::local_format!(FMT_LEVEL, db(r.level)),
+                &always,
+            )
         }
         if let Some(tag) = crate::updates::available() {
-            c.push((
+            add(
                 (w - 530, 10, w - 385, 43),
                 Update,
-                format!("↑  {tag}"),
-                !a.switching,
-            ));
+                &|| format!("↑  {tag}"),
+                &ready,
+            );
         }
-        if let Some(live) = primary {
-            let ready = live.started
-                && !a.switching
-                && live.requested_driver().is_none()
-                && matches!(live.activity.daw_progress, Some((1, _)));
-            c.push(((w - 217, 10, w - 181, 43), ResetAsio, "R".into(), ready));
+        if let Some(live) = a.live.as_ref().filter(|l| l.primary.is_some()) {
+            add(
+                (w - 217, 10, w - 181, 43),
+                ResetAsio,
+                &|| "R".into(),
+                &|| {
+                    live.started
+                        && !a.switching
+                        && live.requested_driver().is_none()
+                        && matches!(live.activity.daw_progress, Some((1, _)))
+                },
+            );
         }
         let y = self.row(4, a).0;
-        let mut counts = [0usize; 3];
-        for (id, _) in a.tab_routes() {
-            counts[usize::from((id - 4) / 2)] += 1;
-        }
+        let counts = LazyCell::new(|| {
+            let mut counts = [0usize; 3];
+            for (id, _) in a.tab_routes() {
+                counts[usize::from((id - 4) / 2)] += 1;
+            }
+            counts
+        });
         for (i, (id, label)) in a.prefs.tabs().enumerate() {
             let x = 16 + i as i32 * 156;
-            let n = counts[usize::from((id - 4) / 2)];
-            c.push((
+            add(
                 (x, y - 33, x + 150, y - 4),
                 Rack(id),
-                if n == 0 {
-                    label.into()
-                } else {
-                    format!("{label}   ·   {n}")
+                &|| {
+                    let n = counts[usize::from((id - 4) / 2)];
+                    if n == 0 {
+                        label.into()
+                    } else {
+                        format!("{label}   ·   {n}")
+                    }
                 },
-                !a.switching && a.tab() != id && (a.has_pair(id) || idle),
-            ));
+                &|| !a.switching && a.tab() != id && (a.has_pair(id) || a.live.is_none()),
+            );
         }
         for g in 1..=if a.tab_visible(a.tab()) { 5 } else { 3 } {
             let (y, z) = self.row(g, a);
             if matches!(g, 4 | 5) && a.preview.is_some() {
                 continue;
             }
-            c.push((
+            add(
                 (w - 302, y + 2, w - 208, y + 23),
                 Master(g),
-                db(a.profile.group_level(g).unwrap()),
-                true,
-            ));
+                &|| db(a.profile.group_level(g).unwrap()),
+                &always,
+            );
             for k in 0..2 {
                 let x = w - 202 + 96 * k;
-                c.push((
+                add(
                     (x, y + 2, x + 90, y + 23),
                     Map(g, k as u8),
-                    if k == 0 {
-                        "IN MIX   ▾"
-                    } else {
-                        "OUT MIX   ▾"
-                    }
-                    .into(),
-                    true,
-                ))
+                    &|| {
+                        if k == 0 {
+                            "IN MIX   ▾"
+                        } else {
+                            "OUT MIX   ▾"
+                        }
+                        .into()
+                    },
+                    &always,
+                );
             }
-            if matches!(g, 4 | 5) && a.tab() != 6 && a.preview.is_none() {
+            if matches!(g, 4 | 5) && a.tab() != 6 {
                 let job = a
                     .live
                     .as_ref()
                     .and_then(|l| l.jobs[(g - 3) as usize].as_ref());
                 if g == 4 {
                     let delay = a.delay(4, 0);
-                    c.push((
+                    add(
                         (w - 441, y + 2, w - 344, y + 23),
                         Delay(4, 0),
-                        format!("{delay:.1} ms"),
-                        delay.is_finite(),
-                    ));
-                    c.push((
+                        &|| format!("{delay:.1} ms"),
+                        &|| delay.is_finite(),
+                    );
+                    add(
                         (w - 340, y + 2, w - 308, y + 23),
                         ResetNetwork,
-                        "R".into(),
-                        !a.switching && delay.is_finite() && job.is_some_and(|j| j.status() == 1),
-                    ));
+                        &|| "R".into(),
+                        &|| {
+                            !a.switching
+                                && delay.is_finite()
+                                && job.is_some_and(|j| j.status() == 1)
+                        },
+                    );
                 }
-                let label = match job {
-                    Some(j) if j.lost() != 0 => asio_link_host::tr!(LOSS_STOP),
-                    Some(j) if j.status() == 3 => {
-                        asio_link_host::tr!(ERROR_STOP)
-                    }
-                    Some(j) if j.status() == 1 => asio_link_host::tr!(STOP),
-                    Some(_) => asio_link_host::tr!(WAITING_STOP),
-                    None => asio_link_host::tr!(OFFLINE),
-                };
-                c.push(((w - 158, y + 28, w - 20, z - 9), Net(g), label.into(), true))
+                add(
+                    (w - 158, y + 28, w - 20, z - 9),
+                    Net(g),
+                    &|| {
+                        match job {
+                            Some(j) if j.lost() != 0 => tr!(LOSS_STOP),
+                            Some(j) if j.status() == 3 => tr!(ERROR_STOP),
+                            Some(j) if j.status() == 1 => tr!(STOP),
+                            Some(_) => tr!(WAITING_STOP),
+                            None => tr!(OFFLINE),
+                        }
+                        .into()
+                    },
+                    &always,
+                );
             }
             if matches!(g, 2 | 3) {
-                let count = 32 / i32::from(a.wdm_width());
-                let step = 32 / count;
-                for j in 0..count {
-                    let x = self.x(j * step);
-                    let d = a.delay(g, j as usize);
-                    c.push((
-                        (x, z - 31, self.x((j + 1) * step), z - 1),
+                let step = i32::from(a.wdm_width());
+                for j in 0..32 / step {
+                    add(
+                        (self.x(j * step), z - 31, self.x((j + 1) * step), z - 1),
                         Delay(g, j as usize),
-                        if d.is_finite() {
-                            format!("{}ms", (d * 100.).round() / 100.)
-                        } else {
-                            "—".into()
+                        &|| {
+                            let d = a.delay(g, j as usize);
+                            if d.is_finite() {
+                                format!("{}ms", (d * 100.).round() / 100.)
+                            } else {
+                                "—".into()
+                            }
                         },
-                        true,
-                    ))
+                        &always,
+                    )
                 }
             }
         }
-        c
     }
 }

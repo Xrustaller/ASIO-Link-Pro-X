@@ -124,7 +124,17 @@ impl Hover {
             let _ = SetTimer(Some(win), TIMER, 180, None);
         }
     }
-    pub unsafe fn tick(&mut self, win: HWND) -> bool {
+    fn update_names(&mut self, group: u32, names: Names, width: u8) -> bool {
+        let current = &mut self.names[(group - 2) as usize];
+        let changed = self.pin.is_some_and(|Pin(g, i)| {
+            let slot = usize::from(i / width);
+            group == g && current[slot] != names[slot]
+        });
+        *current = names;
+        changed
+    }
+
+    pub unsafe fn tick(&mut self, win: HWND, width: u8) -> bool {
         let Some(Pin(group, _)) = self.pin else {
             return false;
         };
@@ -134,12 +144,12 @@ impl Hover {
                 let _ = SetTimer(Some(win), TIMER, 50, None);
                 return false;
             }
-            if let Ok(names) = job.join() {
-                self.names[(g - 2) as usize] = names;
-            }
+            let changed = job
+                .join()
+                .is_ok_and(|names| self.update_names(g, names, width));
             if g == group {
                 let _ = SetTimer(Some(win), TIMER, 1200, None);
-                return true;
+                return changed;
             }
         }
         if let Ok(job) = std::thread::Builder::new()
@@ -150,6 +160,25 @@ impl Hover {
             let _ = SetTimer(Some(win), TIMER, 50, None);
         }
         false
+    }
+}
+#[test]
+fn redraw_only_when_hovered_alias_changes() {
+    let mut h = Hover::default();
+    h.pin = Some(Pin(2, 29));
+    for (width, slot) in [(2, 14), (8, 3)] {
+        let mut names = Names::default();
+        names[slot] = Some("First".into());
+        assert!(h.update_names(2, names.clone(), width));
+        assert!(!h.update_names(2, names.clone(), width));
+        names[0] = Some("Other".into());
+        assert!(!h.update_names(2, names.clone(), width));
+        names[slot] = Some("Renamed".into());
+        assert!(!h.update_names(3, names.clone(), width));
+        assert!(h.update_names(2, names, width));
+        assert!(h.label(width).unwrap().starts_with("Renamed"));
+        assert!(h.update_names(2, Names::default(), width));
+        assert!(h.label(width).is_none());
     }
 }
 #[test]
