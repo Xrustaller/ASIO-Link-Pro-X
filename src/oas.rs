@@ -170,6 +170,24 @@ impl Profile {
                 a[..end] == b[..end]
             })
     }
+    /// Edit one SPEAKERS or MIX delay without replacing the underlying document.
+    /// Preserve the exact float representation, including values restored by Undo.
+    pub fn set_wdm_delay(&mut self, group: u32, pair: usize, ms: f64) -> Result<(), &'static str> {
+        if !matches!(group, 2 | 3) || pair >= 16 {
+            return Err("Invalid WDM delay slot");
+        }
+        let block = self
+            .0
+            .as_chunks_mut::<SIZE>()
+            .0
+            .iter_mut()
+            .find(|b| word(&b[8..]) == group)
+            .ok_or("Unknown group")?;
+        let start = WDM_DELAYS + pair * 8;
+        block[start..start + 8].copy_from_slice(&ms.to_le_bytes());
+        Ok(())
+    }
+
     /// WDM timing arrays start at offset 0x80a8 in each OAS group.
     pub fn wdm_offsets(&self, group: u32, rate: u32) -> Option<[i32; 16]> {
         let divisor = match group {
@@ -241,6 +259,26 @@ mod tests {
             b[8..12].copy_from_slice(&(i as u32 + 1).to_le_bytes());
         }
         data
+    }
+    #[test]
+    fn wdm_delay_edit_is_local_and_respects_record_order() {
+        let mut bytes = fixture();
+        bytes.rotate_left(2 * SIZE);
+        let mut profile = Profile::parse(bytes.clone()).unwrap();
+        let address = profile.bytes().as_ptr();
+        for (group, index) in [(2, 4), (3, 0)] {
+            for pair in 0..16 {
+                let value = pair as f64 - 7.5;
+                let begin = index * SIZE + WDM_DELAYS + 8 * pair;
+                bytes[begin..begin + 8].copy_from_slice(&value.to_le_bytes());
+                profile.set_wdm_delay(group, pair, value).unwrap();
+                assert_eq!(profile.bytes(), bytes);
+                assert_eq!(profile.bytes().as_ptr(), address);
+            }
+        }
+        assert!(profile.set_wdm_delay(2, 16, 0.).is_err());
+        assert!(profile.set_wdm_delay(4, 0, 0.).is_err());
+        assert_eq!(profile.bytes(), bytes);
     }
     #[test]
     fn integer_group_volume_and_shared_input() {

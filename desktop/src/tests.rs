@@ -181,6 +181,14 @@ fn desktop_roundtrip() {
         proc(win, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
         app(|a| assert_eq!(a.delay(3, 0), 25.));
         proc(win, WM_LBUTTONDOWN, WPARAM(1), k(0));
+        proc(win, WM_MOUSEMOVE, WPARAM(1), k(-12));
+        app(|a| assert_eq!(a.delay(3, 0), 21.));
+        proc(win, WM_KEYDOWN, WPARAM(27), LPARAM(0));
+        app(|a| {
+            assert_eq!(a.delay(3, 0), 25.);
+            assert!(a.undo.is_empty());
+        });
+        proc(win, WM_LBUTTONDOWN, WPARAM(1), k(0));
         proc(win, WM_LBUTTONUP, WPARAM(0), k(-300));
         app(|a| assert_eq!(a.delay(3, 0), -50.));
         proc(win, WM_RBUTTONDOWN, WPARAM(0), k(0));

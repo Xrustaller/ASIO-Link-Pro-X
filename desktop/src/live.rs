@@ -278,6 +278,9 @@ impl Live {
     }
     pub fn apply(&mut self, profile: &Profile) {
         let result = self.stream().update(profile.clone());
+        self.update_result(result);
+    }
+    fn update_result(&mut self, result: Result<(), Error>) {
         self.pending = matches!(result, Err(Error::Busy));
         self.rejected = result.is_err() && !self.pending;
     }
@@ -526,6 +529,25 @@ impl Live {
             .unwrap_or_default();
         asio_link_host::local_format!(FMT_HZ_SAMPLES, s.rate(), s.frames(), delay, warm = warm)
     }
+}
+
+#[test]
+#[ignore = "isolated mock ASIO and injected update failure"]
+fn wdm_delay_retry_uses_the_current_profile() {
+    let mut profile = Profile::empty();
+    let mut l = Live::simulated(profile.clone());
+    profile.set_wdm_delay(2, 0, 7.).unwrap();
+    l.update_result(Err(Error::Busy));
+    assert!(l.pending && !l.rejected);
+    assert!(l.tick(&profile));
+    assert!(!l.pending && !l.rejected);
+    l.update_result(Err(Error::Busy));
+    let mut replacement = Profile::empty();
+    replacement.set_wdm_delay(3, 15, 11.).unwrap();
+    l.switch_profile(&replacement).unwrap();
+    assert!(!l.pending && !l.rejected);
+    assert!(l.tick(&replacement));
+    assert!(!l.pending && !l.rejected);
 }
 
 const TIMER: usize = 71;

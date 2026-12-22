@@ -112,7 +112,11 @@ impl App {
         b
     }
     fn write_knob(&mut self, k: Knob, value: f64) {
-        self.profile = Profile::parse(self.knob_bytes(k, value)).unwrap();
+        if let (2 | 3, Some(pair)) = (k.group, k.pair) {
+            self.profile.set_wdm_delay(k.group, pair, value).unwrap();
+        } else {
+            self.profile = Profile::parse(self.knob_bytes(k, value)).unwrap();
+        }
         if k.group != 4 || k.pair.is_none() {
             self.measure();
         }
@@ -269,5 +273,49 @@ impl App {
         self.profile.set(r).unwrap();
         self.commit(old);
         self.selected = Some(r)
+    }
+}
+
+#[test]
+#[ignore = "isolated mock ASIO delay edit benchmark"]
+fn measure_wdm_delay_step() {
+    use std::{hint::black_box, time::Instant};
+    let mut a = App::new();
+    a.live = Some(crate::live::Live::simulated(a.profile.clone()));
+    let k = Knob {
+        group: 2,
+        pair: Some(0),
+        y: 0,
+        initial: 0.,
+    };
+    let mut times = [[0; 7]; 2];
+    for pass in 0..7 {
+        for optimized in [false, true] {
+            let original = a.profile.bytes().as_ptr();
+            let start = Instant::now();
+            for i in 0..4000 {
+                let value = black_box((i % 51) as f64);
+                if optimized {
+                    a.write_knob(k, value);
+                } else {
+                    a.profile = Profile::parse(a.knob_bytes(k, value)).unwrap();
+                    a.measure();
+                }
+            }
+            times[usize::from(optimized)][pass] = start.elapsed().as_nanos() / 4000;
+            if optimized {
+                assert_eq!(a.profile.bytes().as_ptr(), original);
+            }
+            assert_eq!(a.delay(2, 0), (3999 % 51) as f64);
+            assert!(!a.live.as_ref().unwrap().rejected);
+        }
+    }
+    for (i, t) in times.iter_mut().enumerate() {
+        t.sort_unstable();
+        println!(
+            "WDM optimized={} ns/step {t:?}; profile bytes copied/step {}",
+            i == 1,
+            (2 - i) * PROFILE_SIZE
+        );
     }
 }
