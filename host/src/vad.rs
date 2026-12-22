@@ -513,6 +513,50 @@ mod tests {
     }
 
     #[test]
+    fn late_audio_completion_cannot_reuse_the_replacement_port() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+
+        let (mut stalled, mut old_writer) = pending_read();
+        let started = Instant::now();
+        // Model a driver that ignores cancellation past the audio timeout.
+        // Keep the original request outstanding while opening its replacement.
+        assert_eq!(
+            stalled.wait_pending(TRANSFER, |_| {}),
+            Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
+        );
+        assert_eq!(
+            stalled.waits(),
+            TransferWaits {
+                pending: 1,
+                timeouts: 1,
+                cancel_requests: 1,
+                retired: 1,
+            }
+        );
+        assert_eq!(stalled.prepare(12), Err(Fault::Busy));
+        drop(stalled);
+
+        let (mut current, mut writer) = pending_read();
+        std::thread::sleep(Duration::from_millis(25).saturating_sub(started.elapsed()));
+        old_writer.write_all(&[0x11; 12]).unwrap();
+        let event = current.request.as_ref().unwrap().event();
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        writer.write_all(&[0x22; 12]).unwrap();
+        current.wait_pending(TRANSFER, Request::cancel).unwrap();
+        assert_eq!(current.request.as_ref().unwrap().packet, [0x22; 12]);
+        assert_eq!(
+            current.waits(),
+            TransferWaits {
+                pending: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
     fn delayed_completion_survives_port_shutdown() {
         use std::{
             io::Write,
