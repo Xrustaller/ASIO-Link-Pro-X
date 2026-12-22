@@ -600,8 +600,12 @@ impl Peer {
         if self.input_misses < deadline::INPUT_BACKOFF {
             return;
         }
-        self.return_wait
-            .probe_recovery(&self.pipe, self.seq, started, &mut self.input_misses);
+        // A previous block still owns the slot. Observe its completion, but
+        // never spend this block's budget waiting for that stale response.
+        if !self.skipped {
+            self.return_wait
+                .probe_recovery(&self.pipe, self.seq, started, &mut self.input_misses);
+        }
         if self.has_return() {
             self.input_misses = 0;
         }
@@ -618,7 +622,8 @@ impl Peer {
             self.input_misses = 0;
         }
         if !self.pending {
-            self.missed_last_return = std::mem::take(&mut self.skipped);
+            // publish() resets this marker at the beginning of each block.
+            self.missed_last_return = self.skipped;
             return self.missed_last_return;
         }
         self.pending = false;

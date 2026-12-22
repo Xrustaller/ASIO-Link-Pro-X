@@ -451,7 +451,41 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
 }
 
 #[test]
-fn recovery_probe_shares_the_original_deadline_and_never_renews_a_stuck_request() {
+fn stalled_input_never_waits_again_for_an_unpublished_block() {
+    let mut input = Peer::new(2, 256, 48000., None).unwrap();
+    input.to_input = true;
+    let mut remote = Remote::open(input.key, 2, 256, 48000., &direct_profile(2)).unwrap();
+    let mut mix = [0.; 512];
+    input.publish(&mix, None, Callback::default(), None);
+    let seq = input.seq;
+    let expired = Instant::now() - Duration::from_secs(1);
+    assert!(input.collect_input(expired, &mut mix, None, None, true));
+
+    // A live deadline and a stale auto-reset event make any accidental wait
+    // observable without relying on elapsed time or scheduler precision.
+    signal(&input.pipe.done);
+    for _ in 0..32 {
+        input.publish(&mix, None, Callback::default(), None);
+        assert_eq!(input.seq, seq);
+        assert!(input.collect_input(Instant::now(), &mut mix, None, None, true));
+        input.check_input_recovery(Instant::now());
+    }
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle(&input.pipe.done), 0) },
+        WAIT_OBJECT_0
+    );
+    assert!(remote.process(|_, _, out| out.fill(1.)).unwrap());
+    input.check_input_recovery(Instant::now());
+    assert_eq!(input.input_misses, 0);
+    assert!(mix.iter().all(|&x| x == 0.));
+    input.publish(&mix, None, Callback::default(), None);
+    assert!(remote.process(|_, _, out| out.fill(0.25)).unwrap());
+    assert!(!input.collect_input(expired, &mut mix, None, None, true));
+    assert!(mix.iter().all(|&x| x == 0.25));
+}
+
+#[test]
+fn recovery_probe_for_fresh_requests_shares_the_original_deadline() {
     let expired = Instant::now() - Duration::from_secs(1);
     for (rate, frames, interval) in [(96000., 64, 16u8), (48000., 256, 8)] {
         let mut input = Peer::new(2, frames, rate, None).unwrap();
@@ -460,29 +494,22 @@ fn recovery_probe_shares_the_original_deadline_and_never_renews_a_stuck_request(
         let mut mix = vec![0.; frames * 2];
         input.publish(&mix, None, Callback::default(), None);
         assert!(input.collect_input(expired, &mut mix, None, None, true));
-        signal(&input.pipe.done);
-        let seq = input.seq;
-        // A single outstanding request can span many callback periods.
-        // A stale event cannot satisfy it, even at a probe boundary.
+        // A late return between callbacks frees the slot but must never
+        // extend the next block's deadline or enter its mix.
         for i in 0..=interval * 2 {
+            assert!(remote.process(|_, _, out| out.fill(1.)).unwrap());
             input.publish(&mix, None, Callback::default(), None);
             assert!(input.collect_input(expired, &mut mix, None, None, true));
+            signal(&input.pipe.done);
             input.check_input_recovery(expired);
-            assert_eq!(input.seq, seq);
+            assert_eq!(input.seq, u64::from(i) + 2);
             assert_eq!(input.input_misses, deadline::INPUT_BACKOFF + i % interval);
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle(&input.pipe.done), 0) },
+                WAIT_OBJECT_0
+            );
         }
-        assert_eq!(
-            unsafe { WaitForSingleObject(handle(&input.pipe.done), 0) },
-            WAIT_OBJECT_0
-        );
-        assert!(remote.process(|_, _, out| out.fill(1.)).unwrap());
-        input.check_input_recovery(expired);
-        assert_eq!(input.input_misses, 0);
         assert!(mix.iter().all(|&x| x == 0.));
-        input.publish(&mix, None, Callback::default(), None);
-        assert!(remote.process(|_, _, out| out.fill(0.25)).unwrap());
-        assert!(!input.collect_input(expired, &mut mix, None, None, true));
-        assert!(mix.iter().all(|&x| x == 0.25));
     }
 }
 
