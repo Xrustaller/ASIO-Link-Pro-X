@@ -292,12 +292,27 @@ pub unsafe fn handle(win: HWND, act: Action) {
                     let report = app(|a| {
                         let l = a.live.as_ref()?;
                         let stats = l.activity.wdm?;
+                        let timing = l.activity.timing;
                         let mut text = asio_link_host::local_format!(
+                            FMT_WDM_MAXIMUM,
+                            timing.max_wdm_read,
+                            timing.max_wdm_write
+                        );
+                        if let Some(w) = l.activity.wdm_waits {
+                            text.push_str(&asio_link_host::local_format!(
+                                FMT_WDM_WAITS,
+                                w.pending,
+                                w.timeouts,
+                                w.cancel_requests,
+                                w.retired
+                            ));
+                        }
+                        text.push_str(&asio_link_host::local_format!(
                             FMT_READ_ERRORS_WRITE_ERRORS_FORMAT_ERRORS_TIME,
                             stats.failed_reads,
                             stats.failed_writes,
                             stats.invalid_formats
-                        );
+                        ));
                         for (i, r) in stats.runs[..stats.devices].iter().enumerate() {
                             if let Some(hz) = stats.mix_mismatched_hz[i] {
                                 text.push_str(&format!(

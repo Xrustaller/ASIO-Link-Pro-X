@@ -400,13 +400,13 @@ impl Standalone {
             Error::Busy
         })?;
         let g = guard.as_mut().ok_or(Error::Init)?;
-        let wdm = g
-            .client
-            .as_ref()
-            .and_then(|c| c.endpoint.as_ref())
-            .map(|e| e.bus.monitor());
-        let timing = g.client.as_ref().ok_or(Error::Init)?.timing;
         let client = g.client.as_mut().ok_or(Error::Init)?;
+        let timing = client.timing;
+        let wdm = client.endpoint.as_ref().map(|e| e.bus.monitor());
+        let wdm_waits = client.endpoint.as_ref().and_then(|e| match &e.send {
+            Transport::Native(link) => link.waits(),
+            Transport::Callback(_) => None,
+        });
         let daw_progress = client
             .peers
             .iter()
@@ -471,6 +471,7 @@ impl Standalone {
             Activity {
                 timing,
                 wdm,
+                wdm_waits,
                 rows: rows.each_ref().map(Meter::active_channels),
                 peaks: rows,
                 aux_peaks,

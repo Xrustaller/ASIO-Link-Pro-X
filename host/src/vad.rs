@@ -20,6 +20,7 @@ use windows::{
         Devices::DeviceAndDriverInstallation::*,
         Foundation::{
             FreeLibrary, ERROR_IO_PENDING, ERROR_TIMEOUT, HANDLE, HMODULE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         },
         System::{
             LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS},
@@ -127,7 +128,20 @@ pub fn discover() -> Result<Discovery> {
         })
     }
 }
+/// Cumulative native audio requests for this port. START, STOP and other
+/// control calls are excluded. Cancellation may race successful completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferWaits {
+    pub pending: u64,
+    pub timeouts: u64,
+    pub cancel_requests: u64,
+    pub retired: u64,
+}
+
 pub(crate) trait Port: Send {
+    fn waits(&self) -> TransferWaits {
+        TransferWaits::default()
+    }
     fn prepare(&mut self, _bytes: usize) -> Result<()> {
         Ok(())
     }
@@ -144,7 +158,10 @@ struct Request {
 // SAFETY: the Link mutex serializes access. The only other owner is the
 // completion callback, which takes exclusive ownership after a timeout.
 unsafe impl Send for Request {}
-struct WindowsPort(Option<Request>);
+struct WindowsPort {
+    request: Option<Request>,
+    waits: TransferWaits,
+}
 impl Request {
     fn new(file: File) -> Result<Self> {
         let event = unsafe {
@@ -222,31 +239,54 @@ fn timeout_ms(code: u32) -> u32 {
     }
 }
 impl WindowsPort {
-    fn wait_pending(&mut self, ms: u32, cancel: impl FnOnce(&Request)) -> Result<()> {
-        let req = self.0.as_ref().ok_or(Fault::Busy)?;
+    fn new(request: Request) -> Self {
+        Self {
+            request: Some(request),
+            waits: TransferWaits::default(),
+        }
+    }
+    fn wait_pending(&mut self, code: u32, cancel: impl FnOnce(&Request)) -> Result<()> {
+        let req = self.request.as_ref().ok_or(Fault::Busy)?;
+        let audio = code == TRANSFER;
+        if audio {
+            self.waits.pending = self.waits.pending.saturating_add(1);
+        }
         unsafe {
-            if WaitForSingleObject(req.event(), ms) == WAIT_OBJECT_0 {
+            let result = WaitForSingleObject(req.event(), timeout_ms(code));
+            if result == WAIT_OBJECT_0 {
                 return Ok(());
+            }
+            if audio {
+                if result == WAIT_TIMEOUT {
+                    self.waits.timeouts = self.waits.timeouts.saturating_add(1);
+                }
+                self.waits.cancel_requests = self.waits.cancel_requests.saturating_add(1);
             }
             // ERROR_NOT_FOUND can race normal completion. Only the event
             // permits reuse, regardless of the cancellation result.
             cancel(req);
             if WaitForSingleObject(req.event(), 2) != WAIT_OBJECT_0 {
-                self.0.take().unwrap().retire();
+                if audio {
+                    self.waits.retired = self.waits.retired.saturating_add(1);
+                }
+                self.request.take().unwrap().retire();
             }
         }
         Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
     }
 }
 impl Port for WindowsPort {
+    fn waits(&self) -> TransferWaits {
+        self.waits
+    }
     fn prepare(&mut self, bytes: usize) -> Result<()> {
-        let req = self.0.as_mut().ok_or(Fault::Busy)?;
+        let req = self.request.as_mut().ok_or(Fault::Busy)?;
         req.packet.resize(bytes.max(12), 0);
         Ok(())
     }
     fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
         let size = u32::try_from(data.len()).map_err(|_| Fault::Packet)?;
-        let req = self.0.as_mut().ok_or(Fault::Busy)?;
+        let req = self.request.as_mut().ok_or(Fault::Busy)?;
         req.packet
             .get_mut(..data.len())
             .ok_or(Fault::Packet)?
@@ -274,13 +314,13 @@ impl Port for WindowsPort {
                 if e.code() != ERROR_IO_PENDING.to_hresult() {
                     return Err(e.into());
                 }
-                self.wait_pending(timeout_ms(code), Request::cancel)?;
+                self.wait_pending(code, Request::cancel)?;
             }
             GetOverlappedResult(handle, op, &mut done, false)?;
         }
         let n = done as usize;
         if output && n <= data.len() {
-            data[..n].copy_from_slice(&self.0.as_ref().unwrap().packet[..n]);
+            data[..n].copy_from_slice(&self.request.as_ref().unwrap().packet[..n]);
         }
         Ok(n)
     }
@@ -324,8 +364,11 @@ impl Link {
             })?;
         Ok((
             d.layout,
-            Self::attach(Box::new(WindowsPort(Some(Request::new(file)?))))?,
+            Self::attach(Box::new(WindowsPort::new(Request::new(file)?)))?,
         ))
+    }
+    pub(crate) fn waits(&self) -> Option<TransferWaits> {
+        Some(self.0.try_lock().ok()?.port.waits())
     }
     pub(crate) fn prepare(&self, frames: usize) -> Result<()> {
         let bytes = frames
@@ -419,7 +462,32 @@ mod tests {
             let mut r = Request::new(file).unwrap();
             let result = ReadFile(server, Some(&mut r.packet), None, Some(r.op.get()));
             assert_eq!(result.unwrap_err().code(), ERROR_IO_PENDING.to_hresult());
-            (WindowsPort(Some(r)), writer)
+            (WindowsPort::new(r), writer)
+        }
+    }
+
+    #[test]
+    fn completed_io_counts_only_pending_audio_requests() {
+        use std::{io::Write, time::Duration};
+        for (code, delay) in [(STOP, 0), (TRANSFER, 100), (TRANSFER, 1000)] {
+            let (mut port, mut writer) = pending_read();
+            std::thread::scope(|scope| {
+                let (started, ready) = std::sync::mpsc::sync_channel(0);
+                scope.spawn(move || {
+                    started.send(()).unwrap();
+                    std::thread::sleep(Duration::from_micros(delay));
+                    writer.write_all(&[1; 12]).unwrap();
+                });
+                ready.recv().unwrap();
+                port.wait_pending(code, Request::cancel).unwrap();
+            });
+            assert_eq!(
+                port.waits(),
+                TransferWaits {
+                    pending: u64::from(code == TRANSFER),
+                    ..Default::default()
+                }
+            );
         }
     }
 
@@ -429,10 +497,14 @@ mod tests {
         use windows::Win32::Foundation::ERROR_OPERATION_ABORTED;
         let (mut port, _writer) = pending_read();
         let start = Instant::now();
-        let result = port.wait_pending(timeout_ms(TRANSFER), Request::cancel);
+        let result = port.wait_pending(TRANSFER, Request::cancel);
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(result, Err(Fault::System(ERROR_TIMEOUT.to_hresult().0)));
-        if let Some(req) = port.0 {
+        assert_eq!(port.waits().pending, 1);
+        assert_eq!(port.waits().timeouts, 1);
+        assert_eq!(port.waits().cancel_requests, 1);
+        assert_eq!(port.waits().retired, u64::from(port.request.is_none()));
+        if let Some(req) = port.request {
             let mut done = 0;
             let err = unsafe { GetOverlappedResult(req.handle(), req.op.get(), &mut done, false) }
                 .unwrap_err();
@@ -453,9 +525,11 @@ mod tests {
         struct Stalled(WindowsPort);
         impl Port for Stalled {
             fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
-                if self.0 .0.is_some() {
+                if self.0.request.is_some() {
                     assert_eq!(code, STOP);
-                    self.0.wait_pending(timeout_ms(code), |_| {})?;
+                    let result = self.0.wait_pending(code, |_| {});
+                    assert_eq!(self.0.waits(), TransferWaits::default());
+                    result?;
                     unreachable!();
                 }
                 self.0.invoke(code, data, output)

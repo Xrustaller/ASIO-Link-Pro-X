@@ -167,6 +167,9 @@ fn overrun_uses_exact_period_and_keeps_counters() {
     use std::time::Duration;
     let mut timing = bridge::Timing::default();
     let period = Duration::from_secs_f64(256. / 48000.);
+    timing.wdm_read = 24;
+    timing.wdm_write = 35;
+    timing.finish(Duration::from_micros(80), period);
     for (elapsed, count) in [
         (period, 0),
         (period + Duration::from_nanos(1), 1),
@@ -176,6 +179,8 @@ fn overrun_uses_exact_period_and_keeps_counters() {
         timing.finish(elapsed, period);
         assert_eq!(timing.overruns, count);
         assert_eq!(timing.max_processing, 5333);
+        assert_eq!((timing.wdm_read, timing.wdm_write), (0, 0));
+        assert_eq!((timing.max_wdm_read, timing.max_wdm_write), (24, 35));
     }
 }
 

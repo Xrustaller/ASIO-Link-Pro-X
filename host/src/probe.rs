@@ -453,6 +453,8 @@ pub(crate) fn check_tool() {
     println!("WDM with silent client: {timing:?}");
     assert_eq!(timing.missed, 1);
     assert!(timing.wdm_read > 0 && timing.wdm_write > 0 && timing.output > 0);
+    assert!(timing.max_wdm_read >= timing.wdm_read);
+    assert!(timing.max_wdm_write >= timing.wdm_write);
     assert!(timing.clients > 0);
     assert!(
         timing.processing
@@ -466,6 +468,8 @@ pub(crate) fn check_tool() {
     probe.stream().remove_peer(key).unwrap();
     probe.silence().unwrap();
     let next = probe.stream().poll().unwrap().timing;
+    assert!(next.max_wdm_read >= timing.max_wdm_read);
+    assert!(next.max_wdm_write >= timing.max_wdm_write);
     assert_eq!(next.clients, 0);
     assert_eq!(next.max_clients, timing.clients);
 

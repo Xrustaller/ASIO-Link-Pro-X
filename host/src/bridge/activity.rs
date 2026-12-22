@@ -51,6 +51,8 @@ pub struct Timing {
     pub graph_wait: u64,
     pub wdm_read: u64,
     pub wdm_write: u64,
+    pub max_wdm_read: u64,
+    pub max_wdm_write: u64,
     pub output: u64,
     pub overruns: u64,
     pub clients: u64,
@@ -70,6 +72,8 @@ impl Timing {
     pub(crate) fn finish(&mut self, elapsed: Duration, period: Duration) {
         self.processing = elapsed.as_micros() as u64;
         self.max_processing = self.max_processing.max(self.processing);
+        self.max_wdm_read = self.max_wdm_read.max(self.wdm_read);
+        self.max_wdm_write = self.max_wdm_write.max(self.wdm_write);
         if elapsed > period {
             self.overruns = self.overruns.saturating_add(1);
         }
@@ -80,6 +84,7 @@ impl Timing {
 pub struct Activity {
     pub timing: Timing,
     pub wdm: Option<asio_link_core::wdm::Monitor>,
+    pub wdm_waits: Option<crate::vad::TransferWaits>,
     pub rows: [u64; 8],
     pub peaks: [Meter; 8],
     pub aux_peaks: [Meter; 4],
