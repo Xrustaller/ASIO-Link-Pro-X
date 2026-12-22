@@ -288,9 +288,10 @@ fn measure_wdm_delay_step() {
         y: 0,
         initial: 0.,
     };
-    let mut times = [[0; 7]; 2];
-    for pass in 0..7 {
-        for optimized in [false, true] {
+    let mut baseline = [0; 7];
+    let mut edited = [0; 7];
+    for (before, after) in baseline.iter_mut().zip(&mut edited) {
+        for (optimized, elapsed) in [(false, before), (true, after)] {
             let original = a.profile.bytes().as_ptr();
             let start = Instant::now();
             for i in 0..4000 {
@@ -307,7 +308,7 @@ fn measure_wdm_delay_step() {
                         .unwrap();
                 }
             }
-            times[usize::from(optimized)][pass] = start.elapsed().as_nanos() / 4000;
+            *elapsed = start.elapsed().as_nanos() / 4000;
             if optimized {
                 assert_eq!(a.profile.bytes().as_ptr(), original);
             }
@@ -315,12 +316,8 @@ fn measure_wdm_delay_step() {
             assert!(!a.live.as_ref().unwrap().rejected);
         }
     }
-    for (i, t) in times.iter_mut().enumerate() {
+    for (optimized, mut t) in [(false, baseline), (true, edited)] {
         t.sort_unstable();
-        println!(
-            "WDM optimized={} ns/step {t:?}; full profile copies/step {}",
-            i == 1,
-            if i == 1 { 0 } else { 2 }
-        );
+        println!("WDM optimized={optimized} ns/step {t:?}");
     }
 }

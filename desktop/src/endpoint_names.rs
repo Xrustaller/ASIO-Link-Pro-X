@@ -308,8 +308,10 @@ fn windows_alias_watch() {
 
 #[test]
 fn redraw_only_when_hovered_alias_changes() {
-    let mut h = Hover::default();
-    h.pin = Some(Pin(2, 29));
+    let mut h = Hover {
+        pin: Some(Pin(2, 29)),
+        ..Default::default()
+    };
     for (width, slot) in [(2, 14), (8, 3)] {
         let mut names = Names::default();
         names[slot] = Some("First".into());
