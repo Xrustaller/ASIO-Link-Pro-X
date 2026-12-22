@@ -81,6 +81,7 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
 }
 struct State {
     stop: AtomicBool,
+    started: AtomicBool,
     cancel: OwnedHandle,
     empty: AtomicU64,
 }
@@ -97,6 +98,7 @@ impl State {
     fn new() -> windows::core::Result<Self> {
         Ok(Self {
             stop: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             cancel: event(true)?,
             empty: AtomicU64::new(0),
         })
@@ -163,8 +165,20 @@ pub struct KeepOpen {
     worker: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 impl KeepOpen {
+    /// Blocking compatibility entry point. Desktop uses start_async instead.
     pub fn start(endpoint: Endpoint) -> Result<Self, String> {
-        Self::spawn(endpoint, |endpoint, state, ready| unsafe {
+        Self::launch(endpoint, true)
+    }
+    /// Returns as soon as the worker exists. Inspect starting() and poll()
+    /// on the control thread, including while a stop is pending.
+    pub fn start_async(endpoint: Endpoint) -> Result<Self, String> {
+        Self::launch(endpoint, false)
+    }
+    fn launch(endpoint: Endpoint, wait: bool) -> Result<Self, String> {
+        Self::spawn(endpoint, wait, |endpoint, state, ready| unsafe {
+            if state.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             CoInitializeEx(None, COINIT_APARTMENTTHREADED)
                 .ok()
                 .map_err(|e| e.to_string())?;
@@ -175,9 +189,8 @@ impl KeepOpen {
     }
     fn spawn(
         endpoint: Endpoint,
-        run: impl FnOnce(&Endpoint, &State, std::sync::mpsc::SyncSender<()>) -> Result<(), String>
-            + Send
-            + 'static,
+        wait: bool,
+        run: impl FnOnce(&Endpoint, &State, &dyn Fn()) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
         let state = Arc::new(State::new().map_err(|e| e.to_string())?);
         let thread_state = state.clone();
@@ -186,7 +199,12 @@ impl KeepOpen {
         let (ready, rx) = sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("asio-wdm-silence".into())
-            .spawn(move || run(&endpoint, &thread_state, ready))
+            .spawn(move || {
+                run(&endpoint, &thread_state, &|| {
+                    thread_state.started.store(true, Ordering::Release);
+                    let _ = ready.try_send(());
+                })
+            })
             .map_err(|e| e.to_string())?;
         let mut session = Self {
             name,
@@ -194,7 +212,7 @@ impl KeepOpen {
             state,
             worker: Some(worker),
         };
-        if rx.recv().is_err() {
+        if wait && rx.recv().is_err() {
             session.close()?;
             return Err(crate::tr!(WASAPI_STREAM_NOT_STARTED).into());
         }
@@ -203,14 +221,42 @@ impl KeepOpen {
     pub fn matches(&self, d: &Endpoint) -> bool {
         self.id == d.id
     }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn starting(&self) -> bool {
+        !self.state.started.load(Ordering::Acquire) && !self.stopping()
+    }
+    pub fn stopping(&self) -> bool {
+        self.state.stop.load(Ordering::Acquire)
+    }
+    pub fn request_stop(&self) {
+        self.state.request_stop();
+    }
     pub fn empty(&self) -> u64 {
         self.state.empty.load(Ordering::Acquire)
     }
     pub fn failed(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| w.is_finished())
+        !self.stopping() && self.is_finished()
+    }
+    pub fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(|w| w.is_finished())
+    }
+    /// Reap a completed worker once. Never wait for activation, Stop or COM release.
+    pub fn poll(&mut self) -> Option<Result<(), String>> {
+        if !self.worker.as_ref()?.is_finished() {
+            return None;
+        }
+        let cancelled = self.stopping();
+        let result = self.close();
+        Some(if result.is_ok() && !cancelled {
+            Err(crate::tr!(WASAPI_STREAM_NOT_STARTED).into())
+        } else {
+            result
+        })
     }
     pub fn close(&mut self) -> Result<(), String> {
-        self.state.request_stop();
+        self.request_stop();
         if let Some(w) = self.worker.take() {
             w.join().map_err(|_| crate::tr!(WASAPI_FAILED))??
         }
@@ -222,11 +268,7 @@ impl Drop for KeepOpen {
         let _ = self.close();
     }
 }
-unsafe fn pump(
-    endpoint: &Endpoint,
-    state: &State,
-    ready: std::sync::mpsc::SyncSender<()>,
-) -> windows::core::Result<()> {
+unsafe fn pump(endpoint: &Endpoint, state: &State, ready: &dyn Fn()) -> windows::core::Result<()> {
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let d = en.GetDevice(&HSTRING::from(&endpoint.id))?;
     if property(&d.OpenPropertyStore(STGM_READ)?, &PKEY_Device_FriendlyName)? != endpoint.name {
@@ -236,7 +278,10 @@ unsafe fn pump(
     }
     // Keep the event alive until the sink and client have been released.
     let audio = event(false).ok();
-    let result = audio.as_ref().and_then(|e| open(&d, Some(e)).ok());
+    if state.stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let result = audio.as_ref().and_then(|e| open(&d, Some(e), state).ok());
     let mut wake = Wake::new(if result.is_some() {
         audio.as_ref()
     } else {
@@ -244,9 +289,13 @@ unsafe fn pump(
     });
     let (client, sink, frames, rate) = match result {
         Some(active) => active,
-        None => open(&d, None)?,
+        None if state.stop.load(Ordering::Acquire) => return Ok(()),
+        None => match open(&d, None, state) {
+            Err(_) if state.stop.load(Ordering::Acquire) => return Ok(()),
+            result => result?,
+        },
     };
-    let _ = ready.send(());
+    ready();
     let result = (|| -> windows::core::Result<()> {
         while wake.wait(state)? {
             let pending = client.GetCurrentPadding()?;
@@ -265,8 +314,14 @@ unsafe fn pump(
 unsafe fn open(
     d: &IMMDevice,
     audio: Option<&OwnedHandle>,
+    state: &State,
 ) -> windows::core::Result<(IAudioClient, IAudioRenderClient, u32, u32)> {
     let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+    if state.stop.load(Ordering::Acquire) {
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_ABORT,
+        ));
+    }
     let fmt = client.GetMixFormat()?;
     let rate = (*fmt).nSamplesPerSec;
     // Shared event mode requires a zero requested duration and period.
@@ -295,6 +350,11 @@ unsafe fn open(
     }
     let sink: IAudioRenderClient = client.GetService()?;
     fill(&sink, frames)?;
+    if state.stop.load(Ordering::Acquire) {
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_ABORT,
+        ));
+    }
     client.Start()?;
     Ok((client, sink, frames, rate))
 }
@@ -469,10 +529,100 @@ mod tests {
         }
     }
     #[test]
+    fn slow_activation_and_stop_do_not_block_the_owner() {
+        let timeout = Duration::from_secs(3);
+        let (release, gate) = sync_channel(1);
+        let (started, running) = sync_channel(1);
+        let (stopped, cancelled) = sync_channel(2);
+        let mut outputs = Vec::new();
+        let mut releases = Vec::new();
+        for id in ["one", "two"] {
+            let (done, closing) = sync_channel(1);
+            let stopped = stopped.clone();
+            let mut w = KeepOpen::spawn(endpoint(id), false, move |_, s, ready| {
+                ready();
+                while Wake::new(None).wait(s).unwrap() {}
+                stopped.send(()).unwrap();
+                closing.recv_timeout(timeout).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            assert!(w.poll().is_none());
+            outputs.push(w);
+            releases.push(done);
+        }
+        let mut slow = KeepOpen::spawn(endpoint("slow"), false, move |_, state, ready| {
+            started.send(()).unwrap();
+            gate.recv_timeout(timeout).unwrap();
+            if !state.stop.load(Ordering::Acquire) {
+                ready();
+                return Err("started after cancellation".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        running.recv_timeout(timeout).unwrap();
+        assert!(slow.starting() && slow.poll().is_none());
+        slow.request_stop();
+        assert!(slow.stopping() && !slow.starting() && slow.poll().is_none());
+        for w in &outputs {
+            w.request_stop();
+        }
+        // Both workers have reached their delayed Stop before either is joined.
+        for _ in 0..2 {
+            cancelled.recv_timeout(timeout).unwrap();
+        }
+        for w in &mut outputs {
+            assert!(w.poll().is_none());
+        }
+        for finish in releases {
+            finish.send(()).unwrap();
+        }
+        release.send(()).unwrap();
+        outputs.push(slow);
+        for w in &mut outputs {
+            assert_eq!(poll_finished(w), Ok(()));
+            assert!(w.poll().is_none());
+        }
+    }
+
+    fn poll_finished(w: &mut KeepOpen) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(result) = w.poll() {
+                return result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn activation_and_stop_errors_reach_the_owner_once() {
+        let mut failed =
+            KeepOpen::spawn(endpoint("bad"), false, |_, _, _| Err("activate".into())).unwrap();
+        assert_eq!(poll_finished(&mut failed), Err("activate".into()));
+        assert!(failed.poll().is_none());
+        let (tx, rx) = sync_channel(1);
+        let mut w = KeepOpen::spawn(endpoint("stop"), false, move |_, s, ready| {
+            ready();
+            tx.send(()).unwrap();
+            while Wake::new(None).wait(s).unwrap() {}
+            Err("stop".into())
+        })
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!w.starting() && !w.stopping());
+        w.request_stop();
+        assert_eq!(poll_finished(&mut w), Err("stop".into()));
+        assert!(w.poll().is_none());
+    }
+
+    #[test]
     fn independent_outputs_and_failed_open() {
         let start = |id| {
-            KeepOpen::spawn(endpoint(id), |_, s, ready| {
-                ready.send(()).unwrap();
+            KeepOpen::spawn(endpoint(id), true, |_, s, ready| {
+                ready();
                 while !s.stop.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -483,7 +633,9 @@ mod tests {
         let mut a = start("one");
         let b = start("two");
         assert!(a.matches(&endpoint("one")) && !a.matches(&endpoint("two")));
-        assert!(KeepOpen::spawn(endpoint("bad"), |_, _, _| Err("unavailable".into())).is_err());
+        assert!(
+            KeepOpen::spawn(endpoint("bad"), true, |_, _, _| Err("unavailable".into())).is_err()
+        );
         a.close().unwrap();
         a.close().unwrap();
         assert!(!b.failed() && !b.state.stop.load(Ordering::Acquire));

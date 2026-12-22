@@ -250,7 +250,7 @@ pub(crate) enum Recording {
     Drops,
 }
 pub(crate) fn recording(a: &App) -> Recording {
-    if a.finalizing.is_some() {
+    if a.saving_flac() {
         return Recording::Saving;
     }
     match a.live.as_ref().and_then(|l| l.jobs[0].as_ref()) {

@@ -55,8 +55,8 @@ unsafe fn confirm(win: HWND, msg: &str) -> bool {
 #[cfg(test)]
 thread_local! { static REDRAW_REQUESTED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_TIMER && wp.0 == devices::FLAC_TIMER {
-        devices::poll_record(win);
+    if msg == WM_TIMER && wp.0 == devices::FINISH_TIMER {
+        devices::poll_finalizers(win);
         return LRESULT(0);
     }
     if tool::sync(win, msg, wp) || tray::handle(win, msg, wp, lp) {

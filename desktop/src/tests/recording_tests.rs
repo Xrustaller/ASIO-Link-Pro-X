@@ -8,7 +8,7 @@ pub(super) unsafe fn wait_flac(win: HWND) {
         );
         let mut msg = MSG::default();
         if PeekMessageW(&mut msg, Some(win), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
-            if msg.wParam.0 == devices::FLAC_TIMER {
+            if msg.wParam.0 == devices::FINISH_TIMER {
                 DispatchMessageW(&msg);
             }
         } else {

@@ -229,7 +229,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             if daw_restart {
                 daw::needs_setup(win);
             }
-            drop(warm);
+            devices::stop_outputs(win, warm, None);
             app(|a| {
                 a.switching = false;
                 a.failed_stream = Some(wdm);

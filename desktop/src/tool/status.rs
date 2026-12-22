@@ -84,7 +84,12 @@ pub(super) unsafe fn refresh(w: HWND) {
             false,
             false,
             false,
-            asio_link_host::tr!(ASIO_STOPPED).into(),
+            if a.restoring_audio() {
+                asio_link_host::tr!(WASAPI_STOPPING)
+            } else {
+                asio_link_host::tr!(ASIO_STOPPED)
+            }
+            .into(),
         ),
     });
     let managed = app(|a| live::daw_running(a));
@@ -117,7 +122,7 @@ pub(super) unsafe fn refresh(w: HWND) {
             22..=30 | 32 => true,
             21 => !active && app(|a| a.daw.is_none()),
             40..=42 => running && !managed,
-            50 => !running,
+            50 => !running && !app(|a| a.restoring_audio()),
             53 => active,
             54 => true,
             _ => !active,

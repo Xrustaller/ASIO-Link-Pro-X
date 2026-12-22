@@ -489,6 +489,12 @@ impl Live {
         if self.warm.iter().any(|w| w.failed()) {
             return asio_link_host::tr!(WASAPI_ERROR).into();
         }
+        if self.warm.iter().any(|w| w.stopping()) {
+            return asio_link_host::tr!(WASAPI_STOPPING).into();
+        }
+        if self.warm.iter().any(|w| w.starting()) {
+            return asio_link_host::tr!(WASAPI_STARTING).into();
+        }
         if self.rejected {
             return asio_link_host::tr!(ROUTING_ERROR_CHECK_WDM_LATENCY).into();
         }
@@ -572,6 +578,22 @@ pub unsafe fn stop(win: HWND) {
     });
     let mut issue = None;
     if let Some(mut live) = live {
+        let provisional = !live.started && live.policy.is_some() && !live.warm.is_empty();
+        if provisional && app(|a| a.daw.is_some()) {
+            // Manual Init before the DAW attaches is special: RESUME_DAW
+            // arrives only once. Signal all workers now, then let Live drop
+            // them before the ASIO owner and the uncommitted Windows policy.
+            for w in &live.warm {
+                w.request_stop();
+            }
+        } else {
+            let rollback = if provisional {
+                live.policy.take()
+            } else {
+                None
+            };
+            devices::stop_outputs(win, std::mem::take(&mut live.warm), rollback);
+        }
         issue = devices::stop_record(win, &mut live).err();
         for i in 1..5 {
             if live.jobs[i].is_some() {

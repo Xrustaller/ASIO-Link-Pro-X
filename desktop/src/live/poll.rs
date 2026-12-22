@@ -36,7 +36,7 @@ unsafe fn negotiate(win: HWND) -> bool {
         return false;
     };
     let awaiting_return = old.awaiting_return;
-    let warm = std::mem::take(&mut old.warm);
+    let mut warm = std::mem::take(&mut old.warm);
     let initial = old.initial_flags;
     drop(old);
     let build = |(hz, frames)| -> Result<Box<Live>, String> {
@@ -70,13 +70,14 @@ unsafe fn negotiate(win: HWND) -> bool {
         a.switching = false;
         match next {
             Ok(mut l) => {
-                l.warm = warm;
+                l.warm = std::mem::take(&mut warm);
                 a.live = Some(*l);
             }
             Err(e) => a.note = e,
         }
     });
     if !running {
+        devices::stop_outputs(win, warm, None);
         let _ = KillTimer(Some(win), TIMER);
         daw::needs_setup(win);
         tray::set_running(win, false);
@@ -99,6 +100,7 @@ pub unsafe fn tick(win: HWND, id: usize) {
     if id != TIMER {
         return;
     }
+    app(devices::poll_warm);
     if app(|a| {
         a.live
             .as_ref()

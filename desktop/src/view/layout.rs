@@ -149,7 +149,7 @@ impl Layout {
         add((58, 10, 180, 43), Tool, &|| tr!(MENU_F4).into(), &ready);
         add((14, 59, 146, 88), Devices, &|| tr!(TOOLS).into(), &ready);
         add((154, 59, 191, 88), Record, &String::new, &|| {
-            a.live.is_some() && a.finalizing.is_none()
+            a.live.is_some() && !a.saving_flac()
         });
         add(
             (w - 170, 9, w - 16, 44),

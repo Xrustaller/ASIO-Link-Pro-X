@@ -3,7 +3,7 @@ pub fn daw_running(a: &App) -> bool {
     a.daw.is_some() && a.live.as_ref().is_some_and(|l| l.started)
 }
 pub fn can_toggle(a: &App) -> bool {
-    !a.switching && !daw_running(a)
+    !a.switching && !a.restoring_audio() && !daw_running(a)
 }
 pub unsafe fn toggle(win: HWND) {
     if !app(|a| can_toggle(a)) {
@@ -31,7 +31,10 @@ pub unsafe fn start_ready(win: HWND) {
         l.started = true;
         l.last_hardware = Instant::now();
         l.last_progress = l.last_hardware;
-        app(|a| daw::attach(a, l))?;
+        if let Err(e) = app(|a| daw::attach(a, l)) {
+            l.started = false;
+            return Err(e);
+        }
         if let Some(p) = l.policy.as_mut() {
             p.commit()
         }
@@ -46,7 +49,7 @@ pub unsafe fn start_ready(win: HWND) {
     }
 }
 pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
-    if app(|a| a.live.is_some() || a.switching) {
+    if app(|a| a.live.is_some() || a.switching || a.restoring_audio()) {
         return;
     }
     let Some((id, name)) = app(|a| {

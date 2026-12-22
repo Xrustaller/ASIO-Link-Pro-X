@@ -10,13 +10,53 @@ use auxiliary::{extra, read_profile};
 
 use super::*;
 use asio_link_core::oas::Document;
-use asio_link_host::{invite::Invite, media::net};
+use asio_link_host::{invite::Invite, media::net, warm::KeepOpen};
 use live::{Live, Network};
 use theme::popup as menu;
-pub const FLAC_TIMER: usize = 78;
+pub const FINISH_TIMER: usize = 78;
+#[derive(Default)]
 pub struct Finalizing {
-    job: asio_link_host::media::Job,
+    job: Option<asio_link_host::media::Job>,
+    warm: Vec<KeepOpen>,
+    // Restore provisional format changes on this COM thread only after
+    // the initialized but never started session's WASAPI clients have closed.
+    rollback: Option<asio_link_host::warm::PolicySession>,
     pub closing: bool,
+}
+
+impl App {
+    pub fn saving_flac(&self) -> bool {
+        self.finalizing.as_ref().is_some_and(|f| f.job.is_some())
+    }
+
+    pub fn restoring_audio(&self) -> bool {
+        self.finalizing
+            .as_ref()
+            .is_some_and(|f| f.rollback.is_some())
+    }
+
+    fn output_busy(&self, d: &asio_link_host::warm::Endpoint) -> bool {
+        self.live
+            .as_ref()
+            .is_none_or(|l| !l.wdm || l.warm.iter().any(|w| w.matches(d)))
+            || self
+                .finalizing
+                .as_ref()
+                .is_some_and(|f| f.warm.iter().any(|w| w.matches(d)))
+    }
+}
+
+#[test]
+fn non_recording_cleanup_does_not_claim_the_recorder() {
+    let mut a = App::new();
+    a.finalizing = Some(Finalizing::default());
+    assert_eq!(recording(&a), Recording::Idle);
+    assert!(!a.saving_flac());
+    assert!(!a.restoring_audio());
+}
+
+unsafe fn finish_timer(win: HWND) -> bool {
+    app(|a| a.finalizing.is_some()) || SetTimer(Some(win), FINISH_TIMER, 40, None) != 0
 }
 
 // The worker owns the file and queued blocks. Keep it outside Live so a
@@ -27,40 +67,135 @@ pub unsafe fn stop_record(win: HWND, l: &mut Live) -> Result<(), String> {
     };
     l.stream().stop_record();
     job.request_stop();
-    if SetTimer(Some(win), FLAC_TIMER, 40, None) == 0 {
+    if !finish_timer(win) {
         // Never abandon a recording if Windows cannot allocate a timer.
         return complete(&mut job);
     }
-    app(|a| {
-        a.finalizing = Some(Finalizing {
-            job,
-            closing: false,
-        })
-    });
+    app(|a| a.finalizing.get_or_insert_with(Default::default).job = Some(job));
     let _ = InvalidateRect(Some(win), None, false);
     Ok(())
 }
 
-pub unsafe fn poll_record(win: HWND) {
-    let done = app(|a| {
-        if a.finalizing.as_ref()?.job.is_finished() {
-            a.finalizing.take()
-        } else {
-            None
+// Signal the whole batch before waiting for any worker, including when a
+// device restart fails or the window is exiting alongside FLAC finalization.
+pub unsafe fn stop_outputs(
+    win: HWND,
+    mut outputs: Vec<KeepOpen>,
+    rollback: Option<asio_link_host::warm::PolicySession>,
+) {
+    if outputs.is_empty() {
+        return;
+    }
+    for w in &outputs {
+        w.request_stop();
+    }
+    if finish_timer(win) {
+        app(|a| {
+            let tasks = a.finalizing.get_or_insert_with(Default::default);
+            tasks.warm.append(&mut outputs);
+            if rollback.is_some() {
+                debug_assert!(tasks.rollback.is_none());
+                tasks.rollback = rollback;
+            }
+        });
+    } else {
+        // A failed timer must not detach a worker or lose its COM cleanup.
+        for mut w in outputs {
+            if let Err(e) = w.close() {
+                alert(win, &format!("WASAPI · {} · {e}", w.name));
+            }
+        }
+    }
+}
+
+fn poll_outputs(outputs: &mut Vec<KeepOpen>, errors: &mut Vec<String>) {
+    outputs.retain_mut(|w| match w.poll() {
+        None => true,
+        Some(result) => {
+            if let Err(e) = result {
+                errors.push(format!("WASAPI · {} · {e}", w.name));
+            }
+            false
         }
     });
-    let Some(mut done) = done else { return };
-    let _ = KillTimer(Some(win), FLAC_TIMER);
-    if let Err(e) = complete(&mut done.job) {
-        let message = format!("FLAC · {e}");
+}
+
+pub fn poll_warm(a: &mut App) {
+    if let Some(l) = &mut a.live {
+        let mut errors = Vec::new();
+        poll_outputs(&mut l.warm, &mut errors);
+        if !errors.is_empty() {
+            a.note = errors.join("\n");
+            for error in errors {
+                if !l.policy_warnings.contains(&error) {
+                    l.policy_warnings.push(error);
+                }
+            }
+        }
+    }
+}
+
+pub unsafe fn poll_finalizers(win: HWND) {
+    let mut errors = Vec::new();
+    let Some((job, rollback, done, closing)) = STATE.with(|slot| {
+        // Driver shutdown can dispatch nested timer messages before Live is
+        // fully disposed. Wait for the next tick before restoring policy.
+        let mut state = slot.try_borrow_mut().ok()?;
+        let a = state.as_mut()?;
+        let tasks = a.finalizing.as_mut()?;
+        if a.switching && !tasks.closing {
+            return None;
+        }
+        // An error dialog and policy rollback both pump window messages.
+        // At shutdown reap the entire batch together so the timer can be
+        // killed before either call, and no nested tick can destroy the dialog.
+        if tasks.closing
+            && (tasks.job.as_ref().is_some_and(|job| !job.is_finished())
+                || tasks.warm.iter().any(|w| !w.is_finished()))
+        {
+            return None;
+        }
+        poll_outputs(&mut tasks.warm, &mut errors);
+        let job = tasks.job.take_if(|job| job.is_finished());
+        let rollback = if tasks.warm.is_empty() {
+            tasks.rollback.take()
+        } else {
+            None
+        };
+        let done = tasks.job.is_none() && tasks.warm.is_empty();
+        let closing = tasks.closing;
+        if done {
+            a.finalizing = None;
+        }
+        Some((job, rollback, done, closing))
+    }) else {
+        return;
+    };
+    if done {
+        let _ = KillTimer(Some(win), FINISH_TIMER);
+    }
+    let redraw = job.is_some() || rollback.is_some() || !errors.is_empty();
+    if rollback.is_some() {
+        // A COM call may pump window messages. Never borrow STATE across it.
+        let busy = app(|a| std::mem::replace(&mut a.switching, true));
+        drop(rollback);
+        app(|a| a.switching = busy);
+    }
+    if let Some(mut job) = job {
+        if let Err(e) = complete(&mut job) {
+            errors.push(format!("FLAC · {e}"));
+        }
+    }
+    if !errors.is_empty() {
+        let message = errors.join("\n");
         app(|a| a.note = message.clone());
-        if done.closing {
+        if closing {
             alert(win, &message);
         }
     }
-    if done.closing {
+    if done && closing {
         let _ = DestroyWindow(win);
-    } else {
+    } else if redraw {
         let _ = InvalidateRect(Some(win), None, false);
     }
 }
@@ -153,7 +288,7 @@ pub(crate) fn control(op: impl FnOnce(&mut Live) -> Result<(), String>) -> Resul
     result
 }
 unsafe fn record(win: HWND) -> Result<(), String> {
-    if app(|a| a.finalizing.is_some()) {
+    if app(|a| a.saving_flac()) {
         return Ok(());
     }
     if app(|a| a.live.as_ref().is_some_and(|s| s.jobs[0].is_some())) {
@@ -438,7 +573,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
 
 unsafe fn keep_open(win: HWND) -> Result<(), String> {
     use asio_link_host::warm;
-    let mut items = app(|a| {
+    let (mut items, ids): (Vec<String>, Vec<String>) = app(|a| {
         a.live
             .as_ref()
             .map(|l| {
@@ -447,17 +582,22 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
                     .map(|w| {
                         let state = if w.failed() {
                             asio_link_host::tr!(ERROR)
+                        } else if w.stopping() {
+                            asio_link_host::tr!(WASAPI_STOPPING)
+                        } else if w.starting() {
+                            asio_link_host::tr!(WASAPI_STARTING)
                         } else {
                             asio_link_host::tr!(ACTIVE)
                         };
-                        asio_link_host::local_format!(
+                        let label = asio_link_host::local_format!(
                             FMT_STOP_EMPTY_BUFFERS,
                             w.name,
                             w.empty(),
                             state = state
-                        )
+                        );
+                        (label, w.id().to_owned())
                     })
-                    .collect::<Vec<_>>()
+                    .unzip()
             })
             .unwrap_or_default()
     });
@@ -469,20 +609,21 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
             return Ok(());
         };
         if choice <= count {
-            return control(|l| {
+            // Modal menus pump timers. A failed worker may have disappeared
+            // since the menu opened, so never stop the next output by index.
+            return app(|a| {
+                let l = a
+                    .live
+                    .as_ref()
+                    .ok_or_else(|| asio_link_host::tr!(OUTPUT_LIST_CHANGED).to_owned())?;
                 if choice == count {
-                    let mut errors = vec![];
-                    for mut w in l.warm.drain(..) {
-                        if let Err(e) = w.close() {
-                            errors.push(e)
-                        }
-                    }
-                    if !errors.is_empty() {
-                        return Err(errors.join("\n"));
+                    for w in &l.warm {
+                        w.request_stop();
                     }
                     Ok(())
-                } else if choice < l.warm.len() {
-                    l.warm.remove(choice).close()
+                } else if let Some(w) = l.warm.iter().find(|w| w.id() == ids[choice]) {
+                    w.request_stop();
+                    Ok(())
                 } else {
                     Err(asio_link_host::tr!(OUTPUT_LIST_CHANGED).into())
                 }
@@ -490,13 +631,7 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
         }
     }
     let mut devices = warm::list().map_err(|e| e.to_string())?;
-    devices.retain(|d| {
-        app(|a| {
-            a.live
-                .as_ref()
-                .is_some_and(|l| !l.warm.iter().any(|w| w.matches(d)))
-        })
-    });
+    devices.retain(|d| app(|a| !a.output_busy(d)));
     if devices.is_empty() {
         return Err(asio_link_host::tr!(NO_OTHER_ACTIVE_ASIOVADPRO_OUTPUTS).into());
     }
@@ -510,12 +645,13 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
     ) {
         return Ok(());
     }
-    control(|l| {
-        if !l.wdm {
+    app(|a| {
+        if !a.live.as_ref().is_some_and(|l| l.wdm) {
             return Err(asio_link_host::tr!(AN_ASIO_WDM_SESSION_IS_REQUIRED).into());
         }
-        if !l.warm.iter().any(|w| w.matches(&d)) {
-            l.warm.push(warm::KeepOpen::start(d)?);
+        if !a.output_busy(&d) {
+            let w = warm::KeepOpen::start_async(d)?;
+            a.live.as_mut().unwrap().warm.push(w);
         }
         Ok(())
     })
