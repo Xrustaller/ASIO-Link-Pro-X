@@ -491,7 +491,7 @@ impl Standalone {
                 0
             };
         if bits != 0 {
-            for peer in &g.client.as_ref().ok_or(Error::Init)?.peers {
+            for peer in &client.peers {
                 if notices & (1 << 6) != 0 {
                     if let Some([li, lo]) = self.latency.get() {
                         peer.latency(li, lo)

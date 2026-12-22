@@ -1,4 +1,48 @@
 use super::*;
+
+/// All participants share one deadline, including work done before publishing
+/// the first request. The MIX accumulator is valid only after the first sum.
+struct Cycle {
+    meta: multi::Callback,
+    started: Instant,
+    clients_started: Option<Instant>,
+    wdm: WdmAccess,
+    capture_active: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum WdmAccess {
+    Offline,
+    WriteOnly,
+    Duplex,
+}
+
+impl Cycle {
+    fn capture<'a>(&'a mut self, endpoint: &'a mut Option<Endpoint>) -> Option<multi::Capture<'a>> {
+        if self.wdm == WdmAccess::Offline {
+            return None;
+        }
+        Some(multi::Capture {
+            samples: &mut endpoint.as_mut()?.capture,
+            active: &mut self.capture_active,
+        })
+    }
+}
+
+impl ClientChannel {
+    fn pcm(&mut self, half: usize, frames: usize) -> Result<&mut [u8]> {
+        let bytes = frames
+            .checked_mul(self.codec.stride)
+            .ok_or(Error::BadBuffers)?;
+        let words = self.data.get_mut(half).ok_or(Error::BadBuffers)?;
+        // SAFETY: u64 has no padding, and every bit pattern is valid in both
+        // types. The byte view borrows the actual allocation, excluding padding
+        // at the end of the last word. Mixer-only lanes have no PCM storage.
+        let (_, raw, _) = unsafe { words.align_to_mut::<u8>() };
+        raw.get_mut(..bytes).ok_or(Error::BadBuffers)
+    }
+}
+
 impl Client {
     pub(crate) unsafe fn process(
         &mut self,
@@ -7,12 +51,45 @@ impl Client {
         direct: i32,
         source: &[f64],
         output: &mut [f64],
-        callback_start: std::time::Instant,
+        callback_start: Instant,
     ) {
         let f = self.frames;
         if self.input.render(f, source, &mut self.mix).is_err() {
             return;
         }
+        let meta = self.callback_meta(half, t, direct, callback_start);
+        let mut cycle = Cycle {
+            meta,
+            started: callback_start,
+            wdm: self.receive_inputs(meta.stamp, output),
+            clients_started: None,
+            capture_active: false,
+        };
+        self.publish_inputs(&mut cycle, source);
+        match self.buffer_use {
+            BufferUse::Mixer => self.render_tool(meta.position, output),
+            BufferUse::Client => {
+                if self.process_pcm(meta, t, output).is_err() {
+                    return;
+                }
+            }
+        }
+        // Meter only final inputs, in parallel with the external DAW.
+        if let Some(rows) = &mut self.activity {
+            rows[1].record(&source[..self.input_meter_samples], f);
+            rows[6].record(&self.mix, f);
+        }
+        self.collect_returns(&mut cycle, output);
+        self.send_outputs(&cycle, output);
+    }
+
+    unsafe fn callback_meta(
+        &mut self,
+        half: usize,
+        t: Ptr,
+        direct: i32,
+        callback_start: Instant,
+    ) -> multi::Callback {
         let peers = !self.peers.is_empty();
         let words = t.cast::<u32>();
         let flags = if !t.is_null()
@@ -41,7 +118,16 @@ impl Client {
         } else {
             self.sample_position
         };
-        self.sample_position = position.wrapping_add(f as u64);
+        self.sample_position = position.wrapping_add(self.frames as u64);
+        multi::Callback {
+            half,
+            direct,
+            stamp,
+            position,
+        }
+    }
+
+    unsafe fn receive_inputs(&mut self, stamp: u64, output: &mut [f64]) -> WdmAccess {
         let speakers_ready = self.endpoint.as_mut().is_some_and(|e| {
             let send = &e.send;
             let start = self.period.map(|_| Instant::now());
@@ -55,13 +141,6 @@ impl Client {
             }
             complete
         });
-        // MIX-only sessions defer reads. Native writes negotiate their own
-        // formats and can continue through a failed SPEAKERS transaction.
-        let ready = speakers_ready
-            || self
-                .endpoint
-                .as_ref()
-                .is_some_and(|e| matches!(e.send, Transport::Native(_)));
         if let Some(ports) = &mut self.ports {
             ports.receive(
                 &mut self.mix,
@@ -69,107 +148,92 @@ impl Client {
                 self.activity.as_mut().map(|a| &mut a[4]),
             );
         }
+        // Native MIX writes negotiate their own formats and can continue
+        // after a failed or deferred SPEAKERS transaction.
+        if speakers_ready {
+            WdmAccess::Duplex
+        } else if self
+            .endpoint
+            .as_ref()
+            .is_some_and(|e| matches!(e.send, Transport::Native(_)))
+        {
+            WdmAccess::WriteOnly
+        } else {
+            WdmAccess::Offline
+        }
+    }
+
+    fn publish_inputs(&mut self, cycle: &mut Cycle, source: &[f64]) {
+        let callback = cycle.meta;
         // The deadline includes earlier work. Client timing begins only here.
-        let clients_start = (!self.peers.is_empty()).then(Instant::now);
+        cycle.clients_started = (!self.peers.is_empty()).then(Instant::now);
         let speakers = self
             .endpoint
             .as_ref()
-            .filter(|_| speakers_ready)
+            .filter(|_| cycle.wdm == WdmAccess::Duplex)
             .map(|e| e.bus.speaker_samples());
         // Every participant reads the same previous block before it is
         // cleared for accumulation, even if a client later misses its deadline.
         let mut looper = self.ports.as_mut().and_then(media::Ports::loop_samples);
-        let callback = multi::Callback {
-            half,
-            direct,
-            stamp,
-            position,
-        };
         for peer in self.peers.iter_mut().filter(|p| !p.primary) {
             peer.publish(source, speakers, callback, looper.as_deref());
         }
         if let Some(data) = looper.as_deref_mut() {
             data.fill(0.)
         }
-        let mut capture_active = false;
-        if clients_start.is_some() {
-            let mut capture = self
-                .endpoint
-                .as_mut()
-                .filter(|_| ready)
-                .map(|e| e.capture.as_mut_slice());
-            // Route selected clients into this block before publishing HOST IN MIX.
-            // All participants share the original block deadline.
-            let primary_active =
-                self.peers.len() > 1 && self.peers.iter().any(|p| p.primary && p.state() == 1);
-            for peer in self.peers.iter_mut().filter(|p| p.to_input) {
-                if peer.collect_input(
-                    callback_start,
-                    &mut self.mix,
-                    capture.as_deref_mut().map(|samples| multi::Capture {
-                        samples,
-                        active: &mut capture_active,
-                    }),
-                    looper.as_deref_mut(),
-                    primary_active,
-                ) {
-                    self.timing.missed = self.timing.missed.saturating_add(1);
-                }
-            }
-            for peer in self.peers.iter_mut().filter(|p| p.primary && !p.is_local()) {
-                peer.publish(&self.mix, None, callback, None);
-            }
-        }
-        if self.buffer_use == BufferUse::Mixer {
-            if let Some(tool) = &self.tool {
-                tool.add(position, f, &self.mix, output);
-                // A zero-filled PCM return used to add positive zero to these
-                // channels. Keep signed-zero semantics for downstream sends.
-                for x in &mut output[..tool.config.outputs * f] {
-                    *x += 0.;
-                }
-            }
-        } else if self.process_pcm(half, t, direct, position, output).is_err() {
+        if cycle.clients_started.is_none() {
             return;
         }
-        // Input rows are final after the to_input peers. Measure them while
-        // the primary DAW works, before waiting for its output.
-        if let Some(rows) = &mut self.activity {
-            rows[1].record(&source[..self.input_meter_samples], f);
-            rows[6].record(&self.mix, f);
+        // Route selected clients into this block before publishing HOST IN MIX.
+        // All participants share the original block deadline.
+        let primary_active =
+            self.peers.len() > 1 && self.peers.iter().any(|p| p.primary && p.state() == 1);
+        for peer in self.peers.iter_mut().filter(|p| p.to_input) {
+            if peer.collect_input(
+                cycle.started,
+                &mut self.mix,
+                cycle.capture(&mut self.endpoint),
+                looper.as_deref_mut(),
+                primary_active,
+            ) {
+                self.timing.missed = self.timing.missed.saturating_add(1);
+            }
         }
-        self.finish_returns(
-            callback,
-            callback_start,
-            clients_start,
-            ready,
-            capture_active,
-            output,
-        );
+        for peer in self.peers.iter_mut().filter(|p| p.primary && !p.is_local()) {
+            peer.publish(&self.mix, None, callback, None);
+        }
+    }
+
+    fn render_tool(&self, position: u64, output: &mut [f64]) {
+        let f = self.frames;
+        if let Some(tool) = &self.tool {
+            tool.add(position, f, &self.mix, output);
+            // A zero-filled PCM return used to add positive zero to these
+            // channels. Keep signed-zero semantics for downstream sends.
+            for x in &mut output[..tool.config.outputs * f] {
+                *x += 0.;
+            }
+        }
     }
 
     unsafe fn process_pcm(
         &mut self,
-        half: usize,
+        meta: multi::Callback,
         t: Ptr,
-        direct: i32,
-        position: u64,
         output: &mut [f64],
     ) -> Result<()> {
+        let multi::Callback {
+            half,
+            direct,
+            position,
+            ..
+        } = meta;
         let f = self.frames;
         for lane in self.channels.iter_mut().filter(|l| l.input) {
             let start = lane.index * f;
-            let raw = std::slice::from_raw_parts_mut(
-                lane.data[half].as_mut_ptr().cast(),
-                f * lane.codec.stride,
-            );
-            if lane
-                .codec
-                .encode(&self.mix[start..start + f], raw, 256, None)
-                .is_err()
-            {
-                return Err(Error::BadBuffers);
-            }
+            lane.codec
+                .encode(&self.mix[start..start + f], lane.pcm(half, f)?, 256, None)
+                .map_err(|_| Error::BadBuffers)?;
         }
         if let Some(cb) = self
             .callbacks
@@ -183,94 +247,98 @@ impl Client {
         if let Some(tool) = &self.tool {
             tool.add(position, f, &self.mix, output);
         }
-        for lane in self.channels.iter().filter(|l| !l.input) {
+        for lane in self.channels.iter_mut().filter(|l| !l.input) {
             let start = lane.index * f;
-            let raw =
-                std::slice::from_raw_parts(lane.data[half].as_ptr().cast(), f * lane.codec.stride);
-            if lane
-                .codec
-                .decode(raw, &mut self.tmp, 256, false, None)
-                .is_err()
-            {
-                return Err(Error::BadBuffers);
-            }
+            lane.codec
+                .decode(lane.pcm(half, f)?, &mut self.tmp, 256, false, None)
+                .map_err(|_| Error::BadBuffers)?;
             for (dst, sample) in output[start..start + f].iter_mut().zip(&self.tmp) {
                 *dst += sample;
             }
         }
         Ok(())
     }
-    unsafe fn finish_returns(
-        &mut self,
-        callback: multi::Callback,
-        callback_start: Instant,
-        clients_start: Option<Instant>,
-        ready: bool,
-        mut capture_active: bool,
-        output: &mut [f64],
-    ) {
-        let stamp = callback.stamp;
-        let f = self.frames;
+
+    fn collect_returns(&mut self, cycle: &mut Cycle, output: &mut [f64]) {
+        let Some(start) = cycle.clients_started else {
+            return;
+        };
         let mut looper = self.ports.as_mut().and_then(media::Ports::loop_samples);
-        if let Some(start) = clients_start {
-            let mut capture = self
-                .endpoint
-                .as_mut()
-                .filter(|_| ready)
-                .map(|e| e.capture.as_mut_slice());
-            for peer in self.peers.iter_mut().filter(|p| !p.to_input) {
-                let missed = if peer.is_local() {
-                    peer.render_local(callback, &self.mix, output)
-                } else {
-                    peer.collect(
-                        callback_start,
-                        output,
-                        capture.as_deref_mut().map(|samples| multi::Capture {
-                            samples,
-                            active: &mut capture_active,
-                        }),
-                        looper.as_deref_mut(),
-                    )
-                };
-                if missed {
-                    self.timing.missed = self.timing.missed.saturating_add(1);
-                }
+        for peer in self.peers.iter_mut().filter(|p| !p.to_input) {
+            let missed = if peer.is_local() {
+                peer.render_local(cycle.meta, &self.mix, output)
+            } else {
+                peer.collect(
+                    cycle.started,
+                    output,
+                    cycle.capture(&mut self.endpoint),
+                    looper.as_deref_mut(),
+                )
+            };
+            if missed {
+                self.timing.missed = self.timing.missed.saturating_add(1);
             }
-            for peer in self.peers.iter_mut().filter(|p| p.to_input) {
-                peer.check_input_recovery(callback_start);
-            }
-            self.timing.clients = start.elapsed().as_micros() as u64;
-            self.timing.max_clients = self.timing.max_clients.max(self.timing.clients);
         }
+        for peer in self.peers.iter_mut().filter(|p| p.to_input) {
+            peer.check_input_recovery(cycle.started);
+        }
+        self.timing.clients = start.elapsed().as_micros() as u64;
+        self.timing.max_clients = self.timing.max_clients.max(self.timing.clients);
+    }
+
+    unsafe fn send_outputs(&mut self, cycle: &Cycle, output: &[f64]) {
+        let f = self.frames;
         if let Some(ports) = &mut self.ports {
             ports.send(&self.mix, output, self.activity.as_mut().map(|a| &mut a[5]));
         }
         if let Some(rows) = &mut self.activity {
             rows[7].record(output, f);
         }
-        if ready {
-            if let Some(e) = &mut self.endpoint {
-                let send = &e.send;
-                let start = self.period.map(|_| Instant::now());
-                let written = e.bus.write_shared(
-                    &self.mix,
-                    output,
-                    capture_active.then_some(e.capture.as_slice()),
-                    stamp,
-                    |b| send.exchange(b),
-                );
-                if let Some(start) = start {
-                    self.timing.wdm_write = start.elapsed().as_micros() as u64;
-                }
-                if let Some(rows) = &mut self.activity {
-                    rows[2].record(e.bus.speaker_samples(), f);
-                    if matches!(written, Ok(Outcome::Complete)) {
-                        for (dst, peak) in rows[3].0.iter_mut().zip(e.bus.capture_peaks()) {
-                            *dst = dst.max(*peak);
-                        }
-                    }
+        let Some(e) = self
+            .endpoint
+            .as_mut()
+            .filter(|_| cycle.wdm != WdmAccess::Offline)
+        else {
+            return;
+        };
+        let send = &e.send;
+        let start = self.period.map(|_| Instant::now());
+        let written = e.bus.write_shared(
+            &self.mix,
+            output,
+            cycle.capture_active.then_some(e.capture.as_slice()),
+            cycle.meta.stamp,
+            |b| send.exchange(b),
+        );
+        if let Some(start) = start {
+            self.timing.wdm_write = start.elapsed().as_micros() as u64;
+        }
+        if let Some(rows) = &mut self.activity {
+            rows[2].record(e.bus.speaker_samples(), f);
+            if matches!(written, Ok(Outcome::Complete)) {
+                for (dst, peak) in rows[3].0.iter_mut().zip(e.bus.capture_peaks()) {
+                    *dst = dst.max(*peak);
                 }
             }
         }
+    }
+}
+
+#[test]
+fn pcm_views_respect_the_allocated_halves_and_exclude_word_padding() {
+    let mut lane = ClientChannel {
+        input: true,
+        index: 0,
+        codec: Channel {
+            format: Format::I24,
+            stride: 3,
+        },
+        data: [vec![0; 2], vec![]],
+    };
+    // Five packed samples occupy 15 bytes in two 64-bit words.
+    lane.pcm(0, 5).unwrap().fill(0xff);
+    assert_eq!(lane.data[0][1].to_ne_bytes()[7], 0);
+    for (half, frames) in [(0, 6), (0, usize::MAX), (1, 1), (2, 1)] {
+        assert!(matches!(lane.pcm(half, frames), Err(Error::BadBuffers)));
     }
 }
