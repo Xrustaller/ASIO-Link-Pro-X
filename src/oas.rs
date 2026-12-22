@@ -170,6 +170,18 @@ impl Profile {
                 a[..end] == b[..end]
             })
     }
+    /// Copy the two delay tables by group ID. Both profiles have been validated
+    /// but their records may be in different orders.
+    pub fn copy_wdm_delays_from(&mut self, source: &Self) {
+        for dst in self.0.as_chunks_mut::<SIZE>().0 {
+            let group = word(&dst[8..]);
+            if matches!(group, 2 | 3) {
+                let src = source.group(group).expect("validated WDM group");
+                dst[WDM_DELAYS..].copy_from_slice(&src[WDM_DELAYS..]);
+            }
+        }
+    }
+
     /// Edit one SPEAKERS or MIX delay without replacing the underlying document.
     /// Preserve the exact float representation, including values restored by Undo.
     pub fn set_wdm_delay(&mut self, group: u32, pair: usize, ms: f64) -> Result<(), &'static str> {
@@ -279,6 +291,12 @@ mod tests {
         assert!(profile.set_wdm_delay(2, 16, 0.).is_err());
         assert!(profile.set_wdm_delay(4, 0, 0.).is_err());
         assert_eq!(profile.bytes(), bytes);
+        let mut other = Profile::parse(fixture()).unwrap();
+        let address = other.bytes().as_ptr();
+        other.copy_wdm_delays_from(&profile);
+        assert_eq!(other.bytes().as_ptr(), address);
+        bytes.rotate_right(2 * SIZE);
+        assert_eq!(other.bytes(), bytes);
     }
     #[test]
     fn integer_group_volume_and_shared_input() {

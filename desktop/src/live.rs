@@ -261,8 +261,7 @@ impl Live {
     }
     pub fn switch_profile(&mut self, profile: &Profile) -> Result<(), String> {
         for attempt in 0..=20 {
-            let copy = profile.clone();
-            match self.stream().update(copy) {
+            match self.stream().update_from(profile) {
                 Ok(()) => {
                     self.pending = false;
                     self.rejected = false;
@@ -277,7 +276,7 @@ impl Live {
         unreachable!()
     }
     pub fn apply(&mut self, profile: &Profile) {
-        let result = self.stream().update(profile.clone());
+        let result = self.stream().update_from(profile);
         self.update_result(result);
     }
     fn update_result(&mut self, result: Result<(), Error>) {

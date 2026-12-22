@@ -449,6 +449,7 @@ pub(crate) fn check_tool() {
     check_callback_clock(&profile);
     let mut probe = Probe::new(profile.clone()).unwrap();
     check_daw_queries(probe.stream());
+    probe.stream().check_borrowed_delays(&profile);
     let key = probe.stream().add_realtime_peer().unwrap();
     let remote = super::multi::Remote::open(key, N, F, 48000., &profile).unwrap();
     probe.measure(64).unwrap();

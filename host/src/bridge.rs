@@ -5,6 +5,7 @@ use asio_link_core::{
     LegacyDeviceLayout,
 };
 use std::{
+    borrow::Cow,
     cell::UnsafeCell,
     sync::Arc,
     time::{Duration, Instant},
@@ -181,13 +182,18 @@ impl Bridge {
     /// Serialize with lifecycle calls. Busy means nothing was committed.
     /// No driver calls, allocations or frees while the render graph is locked.
     pub fn update_profile(&self, profile: Profile) -> Result<()> {
+        self.apply_profile(Cow::Owned(profile))
+    }
+
+    fn apply_profile(&self, profile: Cow<'_, Profile>) -> Result<()> {
         let mut settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
-        if let Some(rate) = settings.active_rate.filter(|_| {
-            self.transport.is_some() && settings.profile.matches_except_wdm_delays(&profile)
-        }) {
-            let delays =
-                Delays::prepare(&profile, rate as u32).map_err(|_| Error::InvalidConfig)?;
-            {
+        if let Some(rate) = settings
+            .active_rate
+            .filter(|_| settings.profile.matches_except_wdm_delays(&profile))
+        {
+            if self.transport.is_some() {
+                let delays =
+                    Delays::prepare(&profile, rate as u32).map_err(|_| Error::InvalidConfig)?;
                 let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
                 let endpoint = guard
                     .as_mut()
@@ -199,7 +205,10 @@ impl Bridge {
                     .set_delays(delays)
                     .map_err(|_| Error::InvalidConfig)?;
             }
-            settings.profile = profile;
+            // Only commit the two 128-byte tables after the graph accepts
+            // the change. On Busy, the next attempt compares against the
+            // last applied document and can still include routing edits.
+            settings.profile.copy_wdm_delays_from(&profile);
             return Ok(());
         }
         let mut input =
@@ -229,7 +238,7 @@ impl Bridge {
             std::mem::swap(&mut graph.mix, &mut output);
             drop(guard);
         }
-        settings.profile = profile;
+        settings.profile = profile.into_owned();
         Ok(())
     }
     /// Register only after createBuffers. The key belongs to one client

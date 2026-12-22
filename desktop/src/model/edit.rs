@@ -299,7 +299,12 @@ fn measure_wdm_delay_step() {
                     a.write_knob(k, value);
                 } else {
                     a.profile = Profile::parse(a.knob_bytes(k, value)).unwrap();
-                    a.measure();
+                    a.live
+                        .as_ref()
+                        .unwrap()
+                        .stream()
+                        .update(a.profile.clone())
+                        .unwrap();
                 }
             }
             times[usize::from(optimized)][pass] = start.elapsed().as_nanos() / 4000;
@@ -313,9 +318,9 @@ fn measure_wdm_delay_step() {
     for (i, t) in times.iter_mut().enumerate() {
         t.sort_unstable();
         println!(
-            "WDM optimized={} ns/step {t:?}; profile bytes copied/step {}",
+            "WDM optimized={} ns/step {t:?}; full profile copies/step {}",
             i == 1,
-            (2 - i) * PROFILE_SIZE
+            if i == 1 { 0 } else { 2 }
         );
     }
 }

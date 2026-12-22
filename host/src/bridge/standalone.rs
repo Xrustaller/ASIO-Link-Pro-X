@@ -374,6 +374,41 @@ impl Standalone {
     pub fn update(&self, p: Profile) -> Result<()> {
         self.bridge.update_profile(p)
     }
+    /// Apply a UI edit without cloning the whole profile for delay changes
+    /// or for retries while the audio thread is using the graph.
+    pub fn update_from(&self, profile: &Profile) -> Result<()> {
+        self.bridge.apply_profile(Cow::Borrowed(profile))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_borrowed_delays(&self, original: &Profile) {
+        let address = self
+            .bridge
+            .settings
+            .lock()
+            .unwrap()
+            .profile
+            .bytes()
+            .as_ptr();
+        let mut edit = original.clone();
+        edit.set_wdm_delay(2, 0, 7.).unwrap();
+        edit.set_wdm_delay(3, 15, -3.25).unwrap();
+        {
+            let _guard = GRAPH.lock().unwrap();
+            assert_eq!(self.update_from(&edit), Err(Error::Busy));
+            let settings = self.bridge.settings.lock().unwrap();
+            assert_eq!(settings.profile.bytes(), original.bytes());
+        }
+        self.update_from(&edit).unwrap();
+        {
+            let settings = self.bridge.settings.lock().unwrap();
+            assert_eq!(settings.profile.bytes(), edit.bytes());
+            assert_eq!(settings.profile.bytes().as_ptr(), address);
+        }
+        edit.set_wdm_delay(2, 0, f64::NAN).unwrap();
+        assert_eq!(self.update_from(&edit), Err(Error::InvalidConfig));
+        self.update_from(original).unwrap();
+    }
     pub fn poll(&self) -> Result<Activity> {
         self.poll_inner(false, None).map(|(activity, _)| activity)
     }
