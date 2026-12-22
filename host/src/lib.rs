@@ -101,7 +101,9 @@ impl Graph {
         direct: i32,
         callback_start: std::time::Instant,
     ) {
-        self.src.fill(0.);
+        // The lane set is immutable until disposal. Missing lanes stay at
+        // their allocation-time zero; every present lane is overwritten by
+        // decode(add=false). Never publish a partially decoded block.
         for l in self.lanes.iter().filter(|l| l.input) {
             let n = l.index * self.frames;
             let raw = std::slice::from_raw_parts(l.halves[half], self.frames * l.codec.stride);
@@ -268,7 +270,7 @@ impl Session {
         inputs: usize,
         outputs: usize,
         mix: Matrix,
-        client: Option<bridge::Client>,
+        mut client: Option<bridge::Client>,
     ) -> Result<Self> {
         if object.is_null() {
             return Err(Error::Init);
@@ -377,6 +379,16 @@ impl Session {
             })
         }
         let f = frames as usize;
+        if let Some(client) = &mut client {
+            // Sparse IASIO descriptors need the highest input index, not the
+            // number of descriptors. The graph still routes the full bus.
+            client.input_meter_samples = lanes
+                .iter()
+                .filter(|lane| lane.input)
+                .map(|lane| (lane.index + 1) * f)
+                .max()
+                .unwrap_or(0);
+        }
         let graph = Graph {
             ready: if (*(*(object as *const *const Ptr)).add(23)).is_null() {
                 null_mut()

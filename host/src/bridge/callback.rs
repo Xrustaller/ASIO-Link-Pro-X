@@ -134,7 +134,7 @@ impl Client {
         // Input rows are final after the to_input peers. Measure them while
         // the primary DAW works, before waiting for its output.
         if let Some(rows) = &mut self.activity {
-            rows[1].record(source, f);
+            rows[1].record(&source[..self.input_meter_samples], f);
             rows[6].record(&self.mix, f);
         }
         self.finish_returns(callback, callback_start, clients_start, ready, output);

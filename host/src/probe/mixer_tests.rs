@@ -141,6 +141,8 @@ fn snapshot<const KIND: i32>(width: usize, usage: BufferUse, embedded: bool) -> 
                 }
                 let report = stream.poll().unwrap();
                 assert_eq!(report.timing.missed, 0);
+                assert_eq!(report.rows[1], half as u64);
+                assert_eq!(report.peaks[1].0[2..], [0.; 62]);
                 assert!(report.peaks[7].0[0] > 0.);
                 result.extend(CAPTURE.take().unwrap().map(f32::to_bits));
                 for row in report.peaks.iter().chain(&report.aux_peaks) {

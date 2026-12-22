@@ -106,6 +106,7 @@ impl CallbackClock {
 
 pub(super) struct Client {
     pub channels: Vec<ClientChannel>,
+    pub(super) input_meter_samples: usize,
     buffer_use: BufferUse,
     input: Matrix,
     mix: Vec<f64>,
@@ -439,6 +440,7 @@ impl Bridge {
         };
         let client = Client {
             channels,
+            input_meter_samples: 0,
             buffer_use,
             input: matrix(0)?,
             mix: zeros(f * self.count)?,
