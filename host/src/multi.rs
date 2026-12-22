@@ -217,9 +217,18 @@ impl Pipe {
             Ok(p)
         }
     }
+    fn mapped(&self) -> &[AtomicU64] {
+        // SAFETY: open maps exactly words * 8 bytes at Windows allocation
+        // granularity. No borrowed view outlives the mapping. All participants
+        // access these aligned words atomically, including the sample planes.
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast(), self.words) }
+    }
     fn word(&self, index: usize) -> &AtomicU64 {
-        assert!(index < self.words);
-        unsafe { &*self.view.Value.cast::<AtomicU64>().add(index) }
+        &self.mapped()[index]
+    }
+    fn bank(&self, start: usize, len: usize) -> &[AtomicU64] {
+        // Check the whole range once without unchecked start + len arithmetic.
+        &self.mapped()[start..][..len]
     }
     fn get(&self, i: usize) -> u64 {
         self.word(i).load(Acquire)
@@ -259,13 +268,13 @@ impl Pipe {
         self.loop_in() + LOOP_CHANNELS * self.frames
     }
     fn send(&self, start: usize, data: &[f64]) {
-        for (i, x) in data.iter().enumerate() {
-            self.word(start + i).store(x.to_bits(), Relaxed)
+        for (dst, x) in self.bank(start, data.len()).iter().zip(data) {
+            dst.store(x.to_bits(), Relaxed)
         }
     }
     fn receive(&self, start: usize, data: &mut [f64], add: bool) {
-        for (i, x) in data.iter_mut().enumerate() {
-            let v = f64::from_bits(self.word(start + i).load(Relaxed));
+        for (src, x) in self.bank(start, data.len()).iter().zip(data) {
+            let v = f64::from_bits(src.load(Relaxed));
             if add {
                 *x += v
             } else {

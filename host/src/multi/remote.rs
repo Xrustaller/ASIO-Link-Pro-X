@@ -261,10 +261,9 @@ impl Remote {
             }
         };
         if self.passthrough {
-            p.receive(BASE, &mut self.mix, false);
-            // Preserve the routed path's addition of positive zero, including -0.0.
-            for sample in &mut self.mix {
-                *sample += 0.;
+            // Preserve the empty SPEAKERS contribution, including signed zero.
+            for (word, x) in p.bank(BASE, self.mix.len()).iter().zip(&mut self.mix) {
+                *x = f64::from_bits(word.load(Relaxed)) + 0.;
             }
         } else {
             p.receive(BASE, &mut self.physical, false);
@@ -303,8 +302,14 @@ impl Remote {
             return Err(Error::Init);
         }
         if self.passthrough {
-            for sample in &mut self.output {
-                *sample += 0.;
+            // Identity routes have no LOOPER or capture dependencies. Fold
+            // the silent direct return into the existing atomic publication.
+            for (word, x) in p
+                .bank(p.output(), self.output.len())
+                .iter()
+                .zip(&self.output)
+            {
+                word.store((x + 0.).to_bits(), Relaxed);
             }
         } else {
             for (x, y) in self.output.iter_mut().zip(&self.direct) {
@@ -319,12 +324,12 @@ impl Remote {
             for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
                 *x += *y
             }
+            if let Some(l) = self.looper.as_mut().filter(|_| looping) {
+                l.render(p.frames, &self.mix, &self.output);
+                p.send(p.loop_out(), &l.last);
+            }
+            p.send(p.output(), &self.output);
         }
-        if let Some(l) = self.looper.as_mut().filter(|_| looping) {
-            l.render(p.frames, &self.mix, &self.output);
-            p.send(p.loop_out(), &l.last);
-        }
-        p.send(p.output(), &self.output);
         // This bank belongs to the current client. Replace any previous
         // client's return once, then leave silence in place for direct routes.
         if !self.silent_capture_sent || !self.passthrough {
