@@ -1,4 +1,139 @@
 use super::*;
+
+struct Fragmented<'a> {
+    wire: &'a [u8],
+    max: usize,
+    reads: usize,
+}
+
+impl Read for Fragmented<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        let n = buf.len().min(self.max);
+        self.wire.read(&mut buf[..n])
+    }
+}
+
+#[test]
+fn payload_reads_validate_and_reassemble_without_crossing_packets() {
+    let c = codec(24).unwrap();
+    let mut b = Vec::new();
+    let mut reader = BlockReader::default();
+    for channels in [2, 16] {
+        let mut data = [0.; 16 * 17];
+        data[..channels * 17].fill(-0.25);
+        packet(&mut b, &data, c, 17, 0, 1).unwrap();
+        b[8..12].copy_from_slice(&((channels * 17 * c.stride) as u32).to_le_bytes());
+        let packets = [b.as_slice(), b.as_slice()].concat();
+        for max in [usize::MAX, 1, 7] {
+            let mut input = Fragmented {
+                wire: &packets,
+                max,
+                reads: 0,
+            };
+            let samples = reader.read(&mut input, c, channels).unwrap();
+            assert!(samples
+                .iter()
+                .zip(data)
+                .all(|(&x, y)| (x - y).abs() < 0.00001));
+            assert_eq!(input.wire, b.as_slice());
+            if max == usize::MAX {
+                assert_eq!(input.reads, 3);
+            }
+        }
+        assert_eq!(
+            reader
+                .read(&mut &b[..b.len() - 1], c, channels)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        b[4..8].fill(0xff);
+        let mut input = &b[..];
+        assert!(reader.read(&mut input, c, channels).is_err());
+        assert_eq!(input.len(), b.len() - 36);
+    }
+}
+
+#[test]
+fn both_racks_cancel_during_partial_payload() {
+    let mut jobs = vec![];
+    let mut clients = vec![];
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (ready, wait) = sync_channel(1);
+        jobs.push(
+            tcp_job(Arc::default(), move |stop, state| {
+                let socket = stop.register(reader).unwrap();
+                state.store(1, Ordering::Release);
+                ready.send(()).unwrap();
+                BlockReader::default()
+                    .read(&mut socket.as_ref(), codec(24)?, 16)
+                    .map(|_| ())
+            })
+            .unwrap(),
+        );
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut data = vec![];
+        packet(&mut data, &[0.5; 1024], codec(24).unwrap(), 64, 0, 0).unwrap();
+        client.write_all(&data[..data.len() - 1]).unwrap();
+        clients.push(client);
+    }
+    thread::sleep(Duration::from_millis(40));
+    let start = Instant::now();
+    for job in &mut jobs {
+        job.finish().unwrap();
+        assert!(!job.disconnected_since(start));
+    }
+    assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+#[ignore = "offline NETWORK timing and read call count"]
+fn measure_receive() {
+    for channels in [2, 16] {
+        let mut b = Vec::new();
+        let c = codec(24).unwrap();
+        let frames = 256;
+        let mut samples = vec![0.; frames * 16];
+        samples[..frames * channels].fill(0.125);
+        packet(&mut b, &samples, c, frames, 0, 0).unwrap();
+        b[8..12].copy_from_slice(&((channels * frames * c.stride) as u32).to_le_bytes());
+        let mut reader = BlockReader::default();
+        let mut wire = Fragmented {
+            wire: &b,
+            max: usize::MAX,
+            reads: 0,
+        };
+        reader.read(&mut wire, c, channels).unwrap();
+        for from in [48000, 44100] {
+            let mut bank =
+                resample::Bank::with_channels(from, 48000, 24, frames + 10, true, true, channels)
+                    .unwrap();
+            let mut out = vec![];
+            let mut ns = [0; 9];
+            for value in &mut ns {
+                let before = Instant::now();
+                for _ in 0..128 {
+                    bank.process(std::hint::black_box(&samples), &mut out)
+                        .unwrap();
+                    std::hint::black_box(&out);
+                }
+                *value = before.elapsed().as_nanos() / 128;
+            }
+            ns.sort_unstable();
+            println!(
+                "NETWORK {channels}ch {from}->48000 sync {} ns, {} reads",
+                ns[4], wire.reads
+            );
+        }
+    }
+}
 #[test]
 fn reuse_buffers_across_resampled_packet_sizes() {
     let mut encoded = Vec::new();

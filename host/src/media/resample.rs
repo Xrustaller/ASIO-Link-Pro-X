@@ -30,10 +30,25 @@ impl Bank {
         receive: bool,
         sync: bool,
     ) -> io::Result<Self> {
+        Self::with_channels(from, to, bits, frames, receive, sync, 16)
+    }
+
+    // The negotiated channel count is fixed for the life of the connection.
+    // Never use a packet's sparse mask here: quiet lanes still have phase and tail.
+    pub fn with_channels(
+        from: u32,
+        to: u32,
+        bits: u16,
+        frames: usize,
+        receive: bool,
+        sync: bool,
+        channels: usize,
+    ) -> io::Result<Self> {
         if !(1..=655350).contains(&from)
             || !(1..=655350).contains(&to)
             || from.max(to) > 128 * from.min(to)
             || frames == 0
+            || !(1..=16).contains(&channels)
         {
             return Err(bad());
         }
@@ -54,7 +69,7 @@ impl Bank {
                 b.current += 1.;
             }
         }
-        for _ in 0..16 {
+        for _ in 0..channels {
             let p = unsafe {
                 network_new(
                     bits as i32,
@@ -83,6 +98,9 @@ impl Bank {
             self.current = rate;
         }
         Ok(())
+    }
+    pub fn bypass(&self) -> bool {
+        self.lanes.is_empty()
     }
     pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> io::Result<()> {
         let frames = input.len() / 16;
@@ -122,6 +140,10 @@ impl Bank {
             if expected.replace(count).is_some_and(|n| n != count) {
                 return Err(bad());
             }
+        }
+        // The ASIO rack is always 16 channels, independent of the wire format.
+        if self.lanes.len() < 16 {
+            out.resize(expected.unwrap_or(0) * 16, 0.);
         }
         Ok(())
     }
@@ -215,6 +237,46 @@ impl SyncClock {
 mod tests {
     use super::*;
     #[test]
+    fn narrow_stream_keeps_filter_history_through_silence_and_retuning() {
+        for from in [44100, 48000] {
+            let mut stereo = Bank::with_channels(from, 48000, 24, 128, true, true, 2).unwrap();
+            let mut reference = Bank::new(from, 48000, 24, 128, true, true).unwrap();
+            assert_eq!(stereo.lanes.len(), 2);
+            assert_eq!(stereo.delay_ms, reference.delay_ms);
+            let (mut output, mut expected) = (vec![], vec![]);
+            let mut seen = [false; 2];
+            for block in 0..180 {
+                let frames = [17, 64, 256, 257][block % 4];
+                let mut samples = vec![0.; 16 * frames];
+                if block == 2 {
+                    samples[frames - 1] = 0.5;
+                }
+                if block == 145 {
+                    samples[frames] = 0.5;
+                }
+                let rate = [48096., 47904., 48000.][block / 60];
+                for bank in [&mut stereo, &mut reference] {
+                    bank.tune(rate).unwrap();
+                }
+                stereo.process(&samples, &mut output).unwrap();
+                reference.process(&samples, &mut expected).unwrap();
+                assert_eq!(output.len(), expected.len());
+                assert!(output
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                let n = output.len() / 16;
+                for (i, present) in seen.iter_mut().enumerate() {
+                    *present |= output[i * n..(i + 1) * n].iter().any(|s| s.abs() > 0.05);
+                }
+            }
+            assert_eq!(seen, [true, true]);
+        }
+        for n in [0, 17] {
+            assert!(Bank::with_channels(44100, 48000, 24, 128, true, true, n).is_err());
+        }
+    }
+    #[test]
     fn planar_rate_and_phase() {
         for bits in [16, 24, 32] {
             for (from, to, rx, sync) in [
@@ -291,6 +353,41 @@ mod tests {
             assert!(b.tune(48100.).is_err());
         }
     }
+    #[test]
+    #[ignore = "one minute of simulated drift with both resampler widths"]
+    fn drift_and_first_impulse() {
+        let mut reference = Bank::new(48000, 48000, 24, 240, true, true).unwrap();
+        let mut narrow = Bank::with_channels(48000, 48000, 24, 240, true, true, 2).unwrap();
+        let mut tracker = SyncClock::new(48000);
+        let mut data = vec![0.; 16 * 240];
+        let (mut output, mut expected) = (Vec::new(), Vec::new());
+        let mut converted = 0;
+        let mut detected = false;
+        for i in 0..12_020 {
+            if i == 12_000 {
+                data[240] = 0.9;
+            }
+            narrow.process(&data, &mut output).unwrap();
+            reference.process(&data, &mut expected).unwrap();
+            data[240] = 0.;
+            assert_eq!(output.len(), expected.len());
+            assert!(output
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            let n = output.len() / 16;
+            detected |= output[n..2 * n].iter().any(|x| x.abs() > 0.25);
+            assert!(!detected || i >= 12_000);
+            let local = i * 240 * 10005 / 10000;
+            let hz = tracker.observe(local, n);
+            narrow.tune(hz).unwrap();
+            reference.tune(hz).unwrap();
+            converted += n as u64;
+        }
+        assert!(detected);
+        assert!(converted.abs_diff(12_020 * 240 * 10005 / 10000) < 480);
+    }
+
     #[test]
     fn clock_drift() {
         for ppm in [-500., 500.] {

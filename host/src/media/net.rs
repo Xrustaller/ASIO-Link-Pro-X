@@ -136,19 +136,24 @@ impl BlockReader {
         let mut m = [0; 4];
         s.read_exact(&mut m)?;
         let mask = u32::from_le_bytes(m);
-        if mask >> n != 0 || word(&h, 4) as usize != 4 + mask.count_ones() as usize * f * c.stride {
+        let lane_bytes = f * c.stride;
+        let payload = mask.count_ones() as usize * lane_bytes;
+        if mask >> n != 0 || word(&h, 4) as usize != 4 + payload {
             return Err(bad());
         }
+        // One bounded payload per packet. read_exact handles partial TCP reads.
+        self.bytes.resize(payload, 0);
+        s.read_exact(&mut self.bytes)?;
+        let mut bytes = self.bytes.as_slice();
         self.samples.resize(16 * f, 0.);
-        self.bytes.resize(f * c.stride, 0);
         // Plane boundaries move with f. Overwrite every lane, including absent ones.
         for (i, lane) in self.samples.chunks_exact_mut(f).enumerate() {
             if mask & (1 << i) == 0 {
                 lane.fill(0.);
             } else {
-                s.read_exact(&mut self.bytes)?;
-                c.decode(&self.bytes, lane, 256, false, None)
-                    .map_err(|_| bad())?;
+                let (data, rest) = bytes.split_at(lane_bytes);
+                bytes = rest;
+                c.decode(data, lane, 256, false, None).map_err(|_| bad())?;
             }
         }
         Ok(&self.samples)
@@ -210,7 +215,15 @@ fn accept(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let (c, n, wire, block) = read_format(&mut stream)?;
-    let mut bank = resample::Bank::new(wire, rate, (c.stride * 8) as u16, block + 10, true, sync)?;
+    let mut bank = resample::Bank::with_channels(
+        wire,
+        rate,
+        (c.stride * 8) as u16,
+        block + 10,
+        true,
+        sync,
+        n,
+    )?;
     let mut tracker = resample::SyncClock::new(rate);
     let mut data = Vec::new();
     state.store(1, Ordering::Release);
@@ -226,12 +239,21 @@ fn accept(
             tx = next;
             cursor = 0;
         }
-        let local = clock.load(Ordering::Relaxed);
-        bank.process(raw, &mut data)?;
-        if sync {
-            bank.tune(tracker.observe(local, data.len() / 16))?;
+        let block = if bank.bypass() {
+            raw
+        } else {
+            let local = clock.load(Ordering::Relaxed);
+            bank.process(raw, &mut data)?;
+            if sync {
+                bank.tune(tracker.observe(local, data.len() / 16))?;
+            }
+            &data
+        };
+        let frames = block.len() / 16;
+        if cursor == 0 && advance == 0 && frames == f {
+            tx.push(block);
+            continue;
         }
-        let frames = data.len() / 16;
         // Negative offsets advance the read cursor once, across packets if needed.
         let mut start = advance.min(frames);
         advance -= start;
@@ -240,7 +262,7 @@ fn accept(
             for i in 0..16 {
                 let p = i * f + cursor;
                 let q = i * frames + start;
-                buf[p..p + len].copy_from_slice(&data[q..q + len]);
+                buf[p..p + len].copy_from_slice(&block[q..q + len]);
             }
             cursor += len;
             start += len;
