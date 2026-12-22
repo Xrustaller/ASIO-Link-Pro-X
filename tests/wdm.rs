@@ -172,6 +172,7 @@ fn silent_shared_mix_keeps_format_negotiation_and_first_pulse() {
             (1, false),
             (0, false),
             (devices, true),
+            (devices, false),
         ]
         .into_iter()
         .enumerate()
@@ -189,11 +190,119 @@ fn silent_shared_mix_keeps_format_negotiation_and_first_pulse() {
                 .write_shared(&host, &driver, shared, stamp, |b| {
                     let expected = if signal { 32767_i16 } else { 0 };
                     assert_eq!(&b[HEADER..HEADER + 2], &expected.to_le_bytes());
+                    assert!(b[HEADER + 2..].iter().all(|&b| b == 0));
                     pcm_reply(b, devices, active)
                 })
                 .unwrap();
             assert_eq!(result, Outcome::Complete);
             assert_eq!(bus.capture_peaks()[0], if signal { 1. } else { 0. });
+            if !signal {
+                assert!(bus.capture_samples().iter().all(|s| s.to_bits() == 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_mix_moves_across_device_boundaries_without_stale_samples() {
+    use asio_link_core::{oas::Route, wdm::Routing};
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let per = 32 / devices;
+        let mut bus = Bus::new(layout, &empty_profile(), 4, 48000, 32).unwrap();
+        bus.use_native_packets();
+        bus.shared_speakers(true);
+        let mut host = [0.; 128];
+        let mut driver = [0.; 128];
+        bus.read(&mut host, &mut driver, 0, |b| {
+            pcm_reply(b, devices, devices)
+        })
+        .unwrap();
+        driver[0] = 1.;
+        for (i, dst) in [31, 0, 7, 8, 29, 1].into_iter().enumerate() {
+            let mut profile = empty_profile();
+            profile
+                .set(Route {
+                    group: 3,
+                    bank: 1,
+                    row: dst,
+                    column: 0,
+                    level: 256,
+                })
+                .unwrap();
+            bus.swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
+                .unwrap();
+            let dst = dst as usize;
+            let offset = dst / per * per * 4 * 4 + dst % per * 2;
+            let outcome = bus
+                .write(&host, &driver, i as u64 + 1, |b| {
+                    let mut expected = [0u8; 128 * 4];
+                    expected[offset..offset + 2].copy_from_slice(&32767_i16.to_le_bytes());
+                    assert_eq!(&b[HEADER..], &expected);
+                    pcm_reply(b, devices, devices)
+                })
+                .unwrap();
+            assert_eq!(outcome, Outcome::Complete);
+            assert_eq!(bus.capture_samples()[dst * 4], 1.);
+            assert_eq!(bus.capture_peaks()[dst], 1.);
+        }
+    }
+}
+
+#[test]
+#[ignore = "WDM capture timing with in-memory format negotiation"]
+fn measure_sparse_capture() {
+    use asio_link_core::oas::Route;
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        const F: usize = 256;
+        let samples = vec![0.25; F * 32];
+        for channels in [0, 2, 32] {
+            let mut profile = empty_profile();
+            for i in 0..channels {
+                profile
+                    .set(Route {
+                        group: 3,
+                        bank: 1,
+                        row: i,
+                        column: i,
+                        level: 256,
+                    })
+                    .unwrap();
+            }
+            let mut bus = Bus::new(layout, &profile, F, 48000, 32).unwrap();
+            bus.use_native_packets();
+            bus.shared_speakers(true);
+            let mut times = [0; 9];
+            let mut stamp = 0;
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..512 {
+                    let result = bus
+                        .write(&samples, &samples, stamp, |b| {
+                            std::hint::black_box(&b[HEADER..]);
+                            pcm_reply(b, devices, devices)
+                        })
+                        .unwrap();
+                    assert_eq!(result, Outcome::Complete);
+                    stamp += 1;
+                }
+                *time = start.elapsed().as_nanos() / 512;
+            }
+            for (i, &peak) in bus.capture_peaks().iter().enumerate() {
+                assert_eq!(peak, if i < channels as usize { 0.25 } else { 0. });
+            }
+            times.sort_unstable();
+            println!(
+                "{devices} devices, {channels} channels, {} ns/write",
+                times[4]
+            );
         }
     }
 }

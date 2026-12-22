@@ -354,11 +354,11 @@ impl Bus {
     pub fn speaker_samples(&self) -> &[f64] {
         &self.speakers
     }
-    /// Planar capture mix, valid after a completed write.
     /// Pre-clamp peaks of channels actually delivered by the last successful write.
     pub fn capture_peaks(&self) -> &[f32; 32] {
         &self.capture_peaks
     }
+    /// Planar capture mix, valid after a completed write.
     pub fn capture_samples(&self) -> &[f64] {
         &self.capture
     }
@@ -402,6 +402,17 @@ impl Bus {
         self.routing
             .from_driver
             .render(f, driver, &mut self.scratch[..32 * f])?;
+        // Both matrices have already zeroed their unrouted destinations.
+        // Only a peer return can add audio beyond the last local route.
+        // Never skip the packet itself: it carries stream status and formats.
+        let routed = if shared.is_some() {
+            32
+        } else {
+            self.routing
+                .from_host
+                .destination_count()
+                .max(self.routing.from_driver.destination_count())
+        };
         // The native driver can only consume channels with a negotiated format.
         // Keep sending packets even when every endpoint is idle.
         let mut prepared = [0; 16];
@@ -415,7 +426,8 @@ impl Bus {
                 per
             };
             let first = i * per;
-            self.mix_capture(first..first + *channels, shared);
+            let used = routed.saturating_sub(first).min(*channels);
+            self.mix_capture(first..first + used, shared);
             let Some(d) = device else {
                 self.packet.set_mix_format(i, &[0; FORMAT_BYTES]);
                 if DeviceFormat::rate(&format) != 0 {
@@ -424,7 +436,7 @@ impl Bus {
                 continue;
             };
             self.packet.set_mix_format(i, &format);
-            for c in 0..d.channels {
+            for c in 0..d.channels.min(used) {
                 let src = (i * per + c) * f;
                 let start = i * per * f * 4 + c * d.codec.format.width();
                 d.codec.encode(
