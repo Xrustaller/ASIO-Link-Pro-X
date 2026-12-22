@@ -23,11 +23,42 @@ pub(super) enum ReturnWait {
     },
 }
 impl ReturnWait {
-    pub(super) fn wait(&self, pipe: &Pipe, seq: u64, started: Instant, missed: bool) -> bool {
+    pub(super) fn wait(
+        &self,
+        pipe: &Pipe,
+        seq: u64,
+        started: Instant,
+        missed: bool,
+        input_misses: u8,
+    ) -> bool {
         match self {
             Self::Fixed(timeout) => wait(&pipe.done, started + *timeout),
             Self::Realtime { budget, timer } => {
-                wait_return(pipe, seq, timer.as_ref(), started + *budget, missed)
+                if input_misses < 2 {
+                    return wait_return(pipe, seq, timer.as_ref(), started + *budget, missed);
+                }
+                // Reserve at least half the time for the primary callback.
+                // On short blocks a Windows timer can itself consume the whole
+                // budget. Check for recovery without blocking, with a bounded
+                // probe every eighth request so slower inputs can return too.
+                let limit = if *budget <= Duration::from_micros(500) {
+                    *budget / 2
+                } else {
+                    *budget / 3
+                };
+                let until = started + limit;
+                if limit <= Duration::from_micros(250) {
+                    if seq.is_multiple_of(8) {
+                        while Instant::now() < until && pipe.get(CLAIM) == 1 {
+                            if pipe.get(FINISHED) == seq {
+                                return true;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                    return false;
+                }
+                wait_return(pipe, seq, timer.as_ref(), until, missed)
             }
         }
     }

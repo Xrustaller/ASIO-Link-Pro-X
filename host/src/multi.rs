@@ -296,6 +296,7 @@ pub(crate) struct Peer {
     pending: bool,
     skipped: bool,
     missed_last_return: bool,
+    input_misses: u8,
     speakers_silent: bool,
     return_wait: ReturnWait,
 }
@@ -320,6 +321,7 @@ impl Peer {
             pending: false,
             skipped: false,
             missed_last_return: false,
+            input_misses: 0,
             speakers_silent: false,
             return_wait: match timeout_ms {
                 Some(ms) => ReturnWait::Fixed(Duration::from_millis(ms as u64)),
@@ -547,6 +549,36 @@ impl Peer {
         self.pending = true;
         signal(&p.request)
     }
+    // Only serial dependencies compete with the primary for the same deadline.
+    // A single scheduling hiccup must not shorten a healthy client's next wait.
+    pub fn collect_input(
+        &mut self,
+        started: Instant,
+        output: &mut [f64],
+        capture: Option<&mut [f64]>,
+        looper: Option<&mut [f64]>,
+        primary_active: bool,
+    ) -> bool {
+        if !primary_active {
+            self.input_misses = 0;
+        }
+        let missed = self.collect(started, output, capture, looper);
+        self.input_misses = if primary_active && missed {
+            self.input_misses.saturating_add(1)
+        } else {
+            0
+        };
+        missed
+    }
+
+    // A client that caught up while the DAW rendered should get its normal
+    // deadline back. Never mix that late return into a subsequent block.
+    pub fn check_input_recovery(&mut self) {
+        if self.input_misses >= 2 && self.has_return() {
+            self.input_misses = 0;
+        }
+    }
+
     pub fn collect(
         &mut self,
         started: Instant,
@@ -554,6 +586,9 @@ impl Peer {
         capture: Option<&mut [f64]>,
         looper: Option<&mut [f64]>,
     ) -> bool {
+        if !self.to_input {
+            self.input_misses = 0;
+        }
         if !self.pending {
             self.missed_last_return = std::mem::take(&mut self.skipped);
             return self.missed_last_return;
@@ -562,9 +597,13 @@ impl Peer {
         let p = &self.pipe;
         while p.get(FINISHED) != self.seq {
             if p.get(CLAIM) != 1
-                || !self
-                    .return_wait
-                    .wait(p, self.seq, started, self.missed_last_return)
+                || !self.return_wait.wait(
+                    p,
+                    self.seq,
+                    started,
+                    self.missed_last_return,
+                    self.input_misses,
+                )
             {
                 break;
             }

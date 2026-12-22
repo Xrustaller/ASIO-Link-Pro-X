@@ -102,12 +102,15 @@ impl Client {
             }
             // Route selected clients into this block before publishing HOST IN MIX.
             // All participants share the original block deadline.
+            let primary_active =
+                self.peers.len() > 1 && self.peers.iter().any(|p| p.primary && p.state() == 1);
             for peer in self.peers.iter_mut().filter(|p| p.to_input) {
-                if peer.collect(
+                if peer.collect_input(
                     callback_start,
                     &mut self.mix,
                     capture.as_deref_mut(),
                     looper.as_deref_mut(),
+                    primary_active,
                 ) {
                     self.timing.missed = self.timing.missed.saturating_add(1);
                 }
@@ -183,6 +186,9 @@ impl Client {
                 if missed {
                     self.timing.missed = self.timing.missed.saturating_add(1);
                 }
+            }
+            for peer in self.peers.iter_mut().filter(|p| p.to_input) {
+                peer.check_input_recovery();
             }
             self.timing.clients = start.elapsed().as_micros() as u64;
             self.timing.max_clients = self.timing.max_clients.max(self.timing.clients);

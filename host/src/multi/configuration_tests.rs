@@ -329,6 +329,54 @@ fn short_timer_advance_is_scoped_to_the_late_peer_and_resets_on_return() {
 }
 
 #[test]
+fn late_input_never_replays_or_starves_a_ready_primary() {
+    let profile = direct_profile(2);
+    let mut input = Peer::new(2, 64, 96000., None).unwrap();
+    input.to_input = true;
+    let mut source = Remote::open(input.key, 2, 64, 96000., &profile).unwrap();
+    let mut primary = Peer::new(2, 64, 96000., None).unwrap();
+    primary.primary = true;
+    let mut daw = Remote::open(primary.key, 2, 64, 96000., &profile).unwrap();
+    let expired = Instant::now() - Duration::from_secs(1);
+    for i in 0..5 {
+        let mut mix = [0.; 128];
+        mix[0] = 0.5;
+        input.publish(&mix, None, Callback::default(), None);
+        if i == 4 {
+            assert!(source.process(|_, _, out| out[64] = 0.25).unwrap());
+        }
+        assert_eq!(
+            input.collect_input(expired, &mut mix, None, None, true),
+            i != 4
+        );
+        primary.publish(&mix, None, Callback::default(), None);
+        assert!(daw.process(|_, src, out| out.copy_from_slice(src)).unwrap());
+        let mut out = [0.; 128];
+        assert!(!primary.collect(expired, &mut out, None, None));
+        assert_eq!([out[0], out[64]], [0.5, if i == 4 { 0.25 } else { 0. }]);
+        if i == 2 {
+            // Advance during primary work. The next request gets the full budget.
+            assert!(source.process(|_, _, out| out[64] = 1.).unwrap());
+        }
+        input.check_input_recovery();
+        assert_eq!(input.input_misses, [1, 2, 0, 1, 0][i]);
+        if matches!(i, 0 | 1 | 3) {
+            assert!(source.process(|_, _, out| out[64] = 1.).unwrap());
+        }
+    }
+    input.input_misses = 2;
+    source.pause();
+    let mut mix = [0.; 128];
+    input.publish(&mix, None, Callback::default(), None);
+    assert!(!input.collect_input(expired, &mut mix, None, None, true));
+    assert_eq!(input.input_misses, 0);
+    source.enable().unwrap();
+    input.publish(&mix, None, Callback::default(), None);
+    assert!(input.collect_input(expired, &mut mix, None, None, false));
+    assert_eq!(input.input_misses, 0);
+}
+
+#[test]
 fn realtime_peers_share_the_callback_budget() {
     for rate in [44100., 48000., 96000.] {
         for frames in [64, 128, 256, 512] {
