@@ -73,7 +73,15 @@ fn measure_direct_roundtrip() {
                     .process(|_, src, dst| dst.copy_from_slice(src))
                     .unwrap());
                 let t2 = Instant::now();
-                assert!(!peer.collect(start, &mut output, Some(&mut capture), None));
+                assert!(!peer.collect(
+                    start,
+                    &mut output,
+                    Some(Capture {
+                        samples: &mut capture,
+                        active: &mut true
+                    }),
+                    None
+                ));
                 let t3 = Instant::now();
                 split[0][j] += (t1 - t0).as_nanos();
                 split[1][j] += (t2 - t1).as_nanos();
@@ -255,7 +263,10 @@ fn direct_and_routed_returns_share_no_stale_audio() {
             assert!(!peer.collect(
                 Instant::now(),
                 &mut output,
-                Some(&mut capture),
+                Some(Capture {
+                    samples: &mut capture,
+                    active: &mut true
+                }),
                 Some(&mut feedback)
             ));
             for i in 0..32 * F {
@@ -266,6 +277,69 @@ fn direct_and_routed_returns_share_no_stale_audio() {
             }
         }
     }
+}
+
+#[test]
+fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
+    const F: usize = 64;
+    let mut peer = Peer::new(32, F, 48000., Some(0)).unwrap();
+    let mut direct = Peer::new(32, F, 48000., Some(0)).unwrap();
+    let mut passthrough = Remote::open(direct.key, 32, F, 48000., &direct_profile(32)).unwrap();
+    let mut routed = Remote::open(peer.key, 32, F, 48000., &return_profile()).unwrap();
+    let input = [0.; 32 * F];
+    let mut output = input;
+    let mut mix = [0.75; 32 * F];
+    for (block, contributions) in [0, 2, 0, 1].into_iter().enumerate() {
+        let mut active = false;
+        let prior = mix;
+        direct.publish(&input, None, Callback::default(), None);
+        assert!(passthrough.process(|_, _, _| {}).unwrap());
+        assert!(!direct.collect(
+            Instant::now(),
+            &mut output,
+            Some(Capture {
+                samples: &mut mix,
+                active: &mut active
+            }),
+            None
+        ));
+        assert!(!active);
+        assert_eq!(mix, prior);
+        for i in 0..contributions {
+            peer.publish(&input, None, Callback::default(), None);
+            assert!(routed.process(|_, _, out| out[0] = 0.125).unwrap());
+            assert!(!peer.collect(
+                Instant::now(),
+                &mut output,
+                Some(Capture {
+                    samples: &mut mix,
+                    active: &mut active
+                }),
+                None
+            ));
+            assert!(active);
+            assert_eq!(mix[0], 0.125 * (i + 1) as f64, "block {block}");
+            assert!(mix[1..].iter().all(|&x| x == 0.));
+        }
+    }
+    // Replace a direct client with one that really routes to MIX. Activation
+    // cannot inherit the prior client's silent bank hint.
+    drop(passthrough);
+    let mut next = Remote::open(direct.key, 32, F, 48000., &return_profile()).unwrap();
+    direct.publish(&input, None, Callback::default(), None);
+    assert!(next.process(|_, _, out| out[0] = 0.5).unwrap());
+    let mut active = false;
+    assert!(!direct.collect(
+        Instant::now(),
+        &mut output,
+        Some(Capture {
+            samples: &mut mix,
+            active: &mut active
+        }),
+        None
+    ));
+    assert!(active);
+    assert_eq!(mix[0], 0.5);
 }
 
 #[test]
@@ -629,7 +703,15 @@ fn pause_discards_only_unprocessed_returns() {
             let mut out = vec![0.125; input.len()];
             let mut mix = out.clone();
             let mut looping = vec![0.125; loop_in.len()];
-            let missed = peer.collect(Instant::now(), &mut out, Some(&mut mix), Some(&mut looping));
+            let missed = peer.collect(
+                Instant::now(),
+                &mut out,
+                Some(Capture {
+                    samples: &mut mix,
+                    active: &mut true,
+                }),
+                Some(&mut looping),
+            );
             assert_eq!(
                 [out[0], mix[0], looping[0]],
                 [0.125 + sample.unwrap_or(0.); 3],

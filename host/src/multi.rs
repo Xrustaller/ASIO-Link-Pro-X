@@ -40,6 +40,8 @@ const LATENCY: usize = 12;
 const CLIENT_FLAGS: usize = 14;
 const HAS_LOOPER: u64 = 1;
 const CANCELLED: u64 = 2;
+// This completed return has no MIX routes. Older peers leave the bit clear.
+const SILENT_CAPTURE: u64 = 4;
 const LOOP_ACTIVE: usize = 15;
 const NOTICES: usize = 16;
 const WIDTHS: usize = 17;
@@ -284,6 +286,13 @@ pub(crate) struct Callback {
 
 type LocalRender = Box<dyn FnMut(Block, &[f64], &mut [f64]) -> bool + Send>;
 
+/// One shared MIX sum per block, covering both input and output peers.
+/// Leave the previous contents untouched until a client actually contributes.
+pub(crate) struct Capture<'a> {
+    pub samples: &'a mut [f64],
+    pub active: &'a mut bool,
+}
+
 pub(crate) struct Peer {
     local: Option<LocalRender>,
     local_blocks: u64,
@@ -427,7 +436,12 @@ impl Peer {
         ipc.wrapping_add(self.local_blocks)
     }
     fn has_return(&self) -> bool {
-        self.pipe.get(FINISHED) == self.seq && self.pipe.get(CLIENT_FLAGS) & CANCELLED == 0
+        self.return_flags().is_some()
+    }
+    fn return_flags(&self) -> Option<u64> {
+        (self.pipe.get(FINISHED) == self.seq)
+            .then(|| self.pipe.get(CLIENT_FLAGS))
+            .filter(|flags| flags & CANCELLED == 0)
     }
     // A replacement is published only once per pipe. Retain the reset bit for
     // older clients and pack the new format into unused high bits atomically.
@@ -555,7 +569,7 @@ impl Peer {
         &mut self,
         started: Instant,
         output: &mut [f64],
-        capture: Option<&mut [f64]>,
+        capture: Option<Capture<'_>>,
         looper: Option<&mut [f64]>,
         primary_active: bool,
     ) -> bool {
@@ -583,7 +597,7 @@ impl Peer {
         &mut self,
         started: Instant,
         output: &mut [f64],
-        capture: Option<&mut [f64]>,
+        capture: Option<Capture<'_>>,
         looper: Option<&mut [f64]>,
     ) -> bool {
         if !self.to_input {
@@ -610,14 +624,18 @@ impl Peer {
         }
         // A late block is discarded. Its slot cannot be reused until the
         // client has finished, so an old signal never enters a newer block.
-        if self.has_return() {
+        if let Some(flags) = self.return_flags() {
             self.missed_last_return = false;
             p.receive(p.output(), output, true);
             if let Some(dst) = looper.filter(|_| p.get(LOOP_ACTIVE) == 1) {
                 p.receive(p.loop_out(), dst, true);
             }
-            if let Some(dst) = capture {
-                p.receive(p.output() + p.n(), dst, true)
+            if let Some(dst) = capture.filter(|_| flags & SILENT_CAPTURE == 0) {
+                if !*dst.active {
+                    dst.samples.fill(0.);
+                    *dst.active = true;
+                }
+                p.receive(p.output() + p.n(), dst.samples, true)
             }
             false
         } else {

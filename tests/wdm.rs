@@ -152,6 +152,53 @@ fn pcm_reply(packet: &mut [u8], devices: usize, active: usize) -> Option<usize> 
 }
 
 #[test]
+fn silent_shared_mix_keeps_format_negotiation_and_first_pulse() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let mut bus = Bus::new(layout, &empty_profile(), 4, 48000, 32).unwrap();
+        bus.use_native_packets();
+        bus.shared_speakers(true);
+        let mut mix = [0.; 128];
+        mix[0] = 1.;
+        let mut host = [0.; 128];
+        let mut driver = [0.; 128];
+        for (i, (active, signal)) in [
+            (0, false),
+            (0, false),
+            (1, true),
+            (1, false),
+            (0, false),
+            (devices, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stamp = i as u64;
+            assert_eq!(
+                bus.read(&mut host, &mut driver, stamp, |b| pcm_reply(
+                    b, devices, active
+                ))
+                .unwrap(),
+                Outcome::Complete
+            );
+            let shared = signal.then_some(mix.as_slice());
+            let result = bus
+                .write_shared(&host, &driver, shared, stamp, |b| {
+                    let expected = if signal { 32767_i16 } else { 0 };
+                    assert_eq!(&b[HEADER..HEADER + 2], &expected.to_le_bytes());
+                    pcm_reply(b, devices, active)
+                })
+                .unwrap();
+            assert_eq!(result, Outcome::Complete);
+            assert_eq!(bus.capture_peaks()[0], if signal { 1. } else { 0. });
+        }
+    }
+}
+
+#[test]
 fn inactive_endpoints_resume_on_the_first_negotiated_block() {
     for layout in [
         LegacyDeviceLayout::SixteenStereo,

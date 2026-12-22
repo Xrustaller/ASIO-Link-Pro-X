@@ -386,7 +386,10 @@ impl Bus {
         if shared.is_some_and(|s| s.len() != 32 * f) {
             return Err("Invalid shared capture size");
         }
+        // A shared session must keep negotiating MIX formats even if every
+        // return in this particular block is known to have no capture routes.
         if self.native
+            && !self.shared
             && shared.is_none()
             && self.routing.from_host.is_empty()
             && self.routing.from_driver.is_empty()
@@ -463,7 +466,11 @@ impl Bus {
             let mut peak = 0.0_f64;
             for (i, (x, y)) in lane.iter_mut().zip(&self.scratch[start..]).enumerate() {
                 let mixed = *x + *y;
-                let sample = shared.map_or(mixed, |s| mixed + s[start + i]);
+                let sample = match shared {
+                    Some(s) => mixed + s[start + i],
+                    None if self.shared => mixed + 0., // preserve the sign of a formerly silent sum
+                    None => mixed,
+                };
                 peak = peak.max(sample.abs());
                 *x = sample.clamp(-1., 1.);
             }

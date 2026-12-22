@@ -331,7 +331,10 @@ impl Remote {
             p.send(p.output() + p.n(), &self.wdm);
             self.silent_capture_sent = self.passthrough;
         }
-        p.put(CLIENT_FLAGS, self.capability_flags());
+        // Publish this hint only with a completed block, never on enable or
+        // cancellation. Older hosts still receive the cleared MIX bank above.
+        let flags = self.capability_flags() | if self.passthrough { SILENT_CAPTURE } else { 0 };
+        p.put(CLIENT_FLAGS, flags);
         p.put(FINISHED, seq);
         signal(&p.done);
         Ok(true)

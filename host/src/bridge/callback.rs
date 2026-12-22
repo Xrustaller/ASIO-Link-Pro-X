@@ -91,15 +91,13 @@ impl Client {
         if let Some(data) = looper.as_deref_mut() {
             data.fill(0.)
         }
+        let mut capture_active = false;
         if clients_start.is_some() {
             let mut capture = self
                 .endpoint
                 .as_mut()
                 .filter(|_| ready)
                 .map(|e| e.capture.as_mut_slice());
-            if let Some(data) = capture.as_deref_mut() {
-                data.fill(0.)
-            }
             // Route selected clients into this block before publishing HOST IN MIX.
             // All participants share the original block deadline.
             let primary_active =
@@ -108,7 +106,10 @@ impl Client {
                 if peer.collect_input(
                     callback_start,
                     &mut self.mix,
-                    capture.as_deref_mut(),
+                    capture.as_deref_mut().map(|samples| multi::Capture {
+                        samples,
+                        active: &mut capture_active,
+                    }),
                     looper.as_deref_mut(),
                     primary_active,
                 ) {
@@ -137,7 +138,14 @@ impl Client {
             rows[1].record(&source[..self.input_meter_samples], f);
             rows[6].record(&self.mix, f);
         }
-        self.finish_returns(callback, callback_start, clients_start, ready, output);
+        self.finish_returns(
+            callback,
+            callback_start,
+            clients_start,
+            ready,
+            capture_active,
+            output,
+        );
     }
 
     unsafe fn process_pcm(
@@ -198,6 +206,7 @@ impl Client {
         callback_start: Instant,
         clients_start: Option<Instant>,
         ready: bool,
+        mut capture_active: bool,
         output: &mut [f64],
     ) {
         let stamp = callback.stamp;
@@ -216,7 +225,10 @@ impl Client {
                     peer.collect(
                         callback_start,
                         output,
-                        capture.as_deref_mut(),
+                        capture.as_deref_mut().map(|samples| multi::Capture {
+                            samples,
+                            active: &mut capture_active,
+                        }),
                         looper.as_deref_mut(),
                     )
                 };
@@ -243,7 +255,7 @@ impl Client {
                 let written = e.bus.write_shared(
                     &self.mix,
                     output,
-                    clients_start.map(|_| e.capture.as_slice()),
+                    capture_active.then_some(e.capture.as_slice()),
                     stamp,
                     |b| send.exchange(b),
                 );
