@@ -25,6 +25,39 @@ fn measure_saved_profile() {
 }
 
 #[test]
+fn saved_comparison_matches_disk_order_for_every_record() {
+    let mut a = App::new();
+    a.prefs.looper = true;
+    a.prefs.net2 = true;
+    a.show_pair(6).unwrap();
+    a.show_pair(8).unwrap();
+    let mut disk = a.encode(false).unwrap();
+    // The five base records can occur in any order. Give every payload
+    // a distinct byte so that swapped NETWORK and LOOPER are observable.
+    disk.as_chunks_mut::<SIZE>().0.swap(0, 4);
+    for (i, record) in disk.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
+        record[SIZE - 1] = i as u8;
+    }
+    a.restore_tool(&disk);
+    for rack in [4, 6, 8, 4] {
+        a.show_pair(rack).unwrap();
+        assert!(a.encode(false).unwrap() == disk);
+        assert!(!a.dirty());
+        for start in (0..disk.len()).step_by(SIZE) {
+            for byte in [8, 12, SIZE - 1] {
+                a.saved[start + byte] ^= 1;
+                assert!(
+                    a.dirty(),
+                    "rack {rack}, record {}, byte {byte}",
+                    start / SIZE
+                );
+                a.saved[start + byte] ^= 1;
+            }
+        }
+    }
+}
+
+#[test]
 fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
     use std::fs;
     for ext in ["oas", "alp"] {
@@ -128,17 +161,42 @@ impl App {
         }
     }
     pub fn dirty(&self) -> bool {
-        (if self.rack == 4 {
-            let (original, outputs) = self.profile.bytes().split_at(PROFILE_SIZE);
-            self.saved.len() != self.profile.bytes().len() + self.extra.len()
-                || !self.saved.starts_with(original)
-                || !self.saved[PROFILE_SIZE..].starts_with(&self.extra)
-                || !self.saved.ends_with(outputs)
-        } else {
-            self.saved != self.canonical(self.profile.bytes())
-        }) || self
-            .saved_session
+        self.saved_session
             .is_some_and(|s| self.driver != Some(s.id) || self.channels != s.channels)
+            || !self.matches_saved()
+    }
+
+    fn matches_saved(&self) -> bool {
+        let main = self.profile.bytes();
+        if self.saved.len() != main.len() + self.extra.len() {
+            return false;
+        }
+        let (original, outputs) = main.split_at(PROFILE_SIZE);
+        if self.rack == 4 {
+            return self.saved.starts_with(original)
+                && self.saved[PROFILE_SIZE..].starts_with(&self.extra)
+                && self.saved.ends_with(outputs);
+        }
+
+        // Compare the disk order without materializing a second document on
+        // every repaint. Headers stay in place even for reordered legacy racks.
+        let mut payloads = [&[][..]; asio_link_core::oas::MAX_DOCUMENT_SIZE / SIZE];
+        let saved = self.saved.as_chunks::<SIZE>().0.iter();
+        let records = [original, &self.extra, outputs]
+            .into_iter()
+            .flat_map(|bytes| bytes.as_chunks::<SIZE>().0.iter());
+        for ((payload, record), disk) in payloads.iter_mut().zip(records).zip(saved.clone()) {
+            if record[..12] != disk[..12] {
+                return false;
+            }
+            *payload = &record[12..];
+        }
+        for (i, j) in Self::rack_swaps(original, &self.extra, self.rack) {
+            payloads.swap(i, j);
+        }
+        saved
+            .zip(payloads)
+            .all(|(disk, payload)| &disk[12..] == payload)
     }
     // Commit the audio graph before publishing a new document or changing the recent list.
     pub(super) fn apply_document(&mut self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
@@ -218,23 +276,24 @@ impl App {
         Ok(())
     }
     pub fn encode(&self, alp: bool) -> Result<Vec<u8>, String> {
-        let mut data = vec![];
-        if alp {
-            if !self.extra.is_empty() {
-                return Err(asio_link_host::tr!(ADDITIONAL_GROUPS_REQUIRE_OAS).into());
-            }
-            let id = self
-                .driver
-                .ok_or(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER_FOR_THE_ALP))?;
-            if let Some(saved) = self.saved_session.filter(|s| s.id == id) {
-                data.extend_from_slice(&saved.header[..44]);
-            } else {
-                data.extend_from_slice(b"ALPX64\x01\0");
-                data.extend(format!("{id:?}").bytes());
-            }
-            data.extend((self.channels as u32).to_le_bytes());
+        if !alp {
+            return Ok(self.canonical(self.profile.bytes()));
         }
-        data.extend(self.canonical(self.profile.bytes()));
+        if !self.extra.is_empty() {
+            return Err(asio_link_host::tr!(ADDITIONAL_GROUPS_REQUIRE_OAS).into());
+        }
+        let id = self
+            .driver
+            .ok_or(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER_FOR_THE_ALP))?;
+        let mut data = Vec::with_capacity(48 + self.profile.bytes().len());
+        if let Some(saved) = self.saved_session.filter(|s| s.id == id) {
+            data.extend_from_slice(&saved.header[..44]);
+        } else {
+            data.extend_from_slice(b"ALPX64\x01\0");
+            data.extend(format!("{id:?}").bytes());
+        }
+        data.extend((self.channels as u32).to_le_bytes());
+        data.extend_from_slice(self.profile.bytes());
         Ok(data)
     }
     pub fn save_copy(&mut self, path: &Path) -> Result<(), String> {
@@ -278,16 +337,7 @@ impl App {
         if empty {
             self.clear_document();
         }
-        self.saved_session = if ext == "alp" {
-            self.driver.map(|id| SavedSession {
-                id,
-                channels: self.channels,
-                header: data[..48].try_into().unwrap(),
-            })
-        } else {
-            None
-        };
-        self.saved = self.canonical(self.profile.bytes());
+        self.remember_write(data, ext == "alp");
         self.path = Some(path.into());
         self.note.clear();
         Ok(())
@@ -313,35 +363,53 @@ impl App {
             crate::profiles::backup_legacy(path, &disk).map_err(|e| e.to_string())?;
         }
         crate::profiles::replace(path, &data).map_err(|e| e.to_string())?;
-        if self.saved_session.is_some() {
-            self.saved_session = self.driver.map(|id| SavedSession {
-                id,
-                channels: self.channels,
-                header: data[..48].try_into().unwrap(),
-            });
-        }
-        self.saved = self.canonical(self.profile.bytes());
+        self.remember_write(data, self.saved_session.is_some());
         self.note.clear();
         Ok(())
     }
+
+    // Retain exactly what was written, including the original GUID spelling.
+    fn remember_write(&mut self, mut data: Vec<u8>, alp: bool) {
+        self.saved_session = alp.then(|| {
+            let session = SavedSession {
+                id: self.driver.expect("encoded ALP requires a driver"),
+                channels: self.channels,
+                header: data[..48].try_into().unwrap(),
+            };
+            data.drain(..48);
+            session
+        });
+        self.saved = data;
+    }
+
     // Expose one auxiliary pair through the same two editable slots as
     // NETWORK. Swap only the payload, retaining original OAS ordering and IDs.
+    fn rack_swaps(main: &[u8], extra: &[u8], rack: u8) -> [(usize, usize); 2] {
+        let pair = extra
+            .as_chunks::<{ 2 * SIZE }>()
+            .0
+            .iter()
+            .position(|b| b[8] == rack)
+            .expect("active auxiliary rack");
+        [4, 5].map(|group| {
+            let i = main
+                .as_chunks::<SIZE>()
+                .0
+                .iter()
+                .position(|b| b[8] == group)
+                .expect("validated network rack");
+            (i, PROFILE_SIZE / SIZE + pair * 2 + usize::from(group - 4))
+        })
+    }
+
     fn swap_pair(bytes: &mut [u8], rack: u8) {
         if rack == 4 {
             return;
         }
-        let (main, extra) = bytes.split_at_mut(PROFILE_SIZE);
-        let pair = extra
-            .as_chunks_mut::<{ 2 * SIZE }>()
-            .0
-            .iter_mut()
-            .find(|b| b[8] == rack)
-            .unwrap();
-        for b in main.as_chunks_mut::<SIZE>().0 {
-            if matches!(b[8], 4 | 5) {
-                let start = (b[8] - 4) as usize * SIZE;
-                b[12..].swap_with_slice(&mut pair[start + 12..start + SIZE]);
-            }
+        let (main, extra) = bytes.split_at(PROFILE_SIZE);
+        for (i, j) in Self::rack_swaps(main, extra, rack) {
+            let (before, after) = bytes.split_at_mut(j * SIZE);
+            before[i * SIZE + 12..(i + 1) * SIZE].swap_with_slice(&mut after[12..SIZE]);
         }
     }
     pub(super) fn canonical(&self, main: &[u8]) -> Vec<u8> {
