@@ -28,10 +28,11 @@ impl ChannelRow {
 }
 
 pub(super) fn connector(group: u32, (l, t, r, b): Area) -> Pt {
-    let offset = if group == DRIVER_OUT {
-        ((r - l) / 4).min(9)
-    } else {
-        0
+    let shift = ((r - l) / 4).min(9);
+    let offset = match group {
+        1 => -shift,
+        DRIVER_OUT => shift,
+        _ => 0,
     };
     let y = if matches!(group, 3 | 5 | 6 | DRIVER_OUT) {
         t + 5
@@ -432,6 +433,39 @@ mod tests {
                         assert_eq!(layout.pin((x as i32, y), &a), hit, "group {g}, {x}, {y}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn driver_connectors_mirror_each_other_and_stay_inside_the_channel() {
+        let mut a = App::new();
+        let route = Route {
+            group: 1,
+            bank: 0,
+            row: 0,
+            column: 0,
+            level: 256,
+        };
+        a.routes = vec![route];
+        for channels in [2, 16, 32, 64] {
+            a.channels = channels;
+            for (w, h, dpi) in [(924, 531, 96), (1180, 704, 96), (1777, 1073, 144)] {
+                let l = Layout::for_client(w, h, dpi);
+                let grid = RoutingGrid::new(l, &a);
+                let offset = |group| {
+                    let pin = Pin(group, 0);
+                    let (left, _, right, _) = l.cell(pin, &a);
+                    let dot = grid.dot(pin);
+                    assert_eq!(l.pin(dot, &a), Some(pin));
+                    dot.0 - (left + right) / 2
+                };
+                assert!(offset(1) < 0);
+                assert_eq!(offset(1), -offset(DRIVER_OUT));
+                assert_eq!(offset(6), 0);
+                assert_eq!(offset(7), 0);
+                let input = Pin(1, 0);
+                assert_eq!(l.wire(grid.dot(input), &a), Some((route, input)));
             }
         }
     }

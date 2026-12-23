@@ -128,6 +128,25 @@ fn desktop_roundtrip() {
             proc(win, WM_LBUTTONUP, WPARAM(0), end);
         };
         let at = |x: i32, y: i32| LPARAM((((y * h / l.h) << 16) | (x * w / l.w)) as isize);
+        let input = Pin(1, 0);
+        let (dot, original) = app(|a| {
+            let (left, _, right, bottom) = l.cell(input, a);
+            let x = (left + right) / 2 - ((right - left) / 4).min(9);
+            let y = bottom - 6;
+            let (route, pin) = l.wire((x, y), a).unwrap();
+            assert_eq!(pin, input);
+            (at(x, y), route)
+        });
+        proc(win, WM_LBUTTONDOWN, WPARAM(1), dot);
+        app(|a| assert_eq!(a.drag.unwrap().origin, input));
+        proc(win, WM_LBUTTONUP, WPARAM(0), dot);
+        proc(win, WM_LBUTTONDBLCLK, WPARAM(1), dot);
+        proc(win, WM_LBUTTONUP, WPARAM(0), dot);
+        app(|a| {
+            assert!(!a.routes.contains(&original));
+            a.undo();
+            assert!(a.routes.contains(&original));
+        });
         drag(Pin(7, 15), Pin(DRIVER_OUT, 0));
         app(|a| {
             let r = a.selected.unwrap();
