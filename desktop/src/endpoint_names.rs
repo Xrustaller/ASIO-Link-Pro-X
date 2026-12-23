@@ -161,9 +161,9 @@ pub struct Hover {
 impl Hover {
     pub fn label(&self, width: u8) -> Option<String> {
         let Pin(g, i) = self.pin?;
-        let first = i / width * width + 1;
-        let name = self.names[(g - 2) as usize][(i / width) as usize].as_ref()?;
-        Some(format!("{name}   ·   {first}–{}", first + width - 1))
+        let channel = WdmChannel::new(i, width);
+        let name = self.names[(g - 2) as usize][usize::from(channel.slot)].as_ref()?;
+        Some(format!("{name}   ·   {}   ({:02})", channel.label(), i + 1))
     }
     pub unsafe fn select(&mut self, win: HWND, pin: Option<Pin>) {
         if self.pin == pin {
@@ -180,7 +180,7 @@ impl Hover {
     fn update_names(&mut self, group: u32, names: Names, width: u8) -> bool {
         let current = &mut self.names[(group - 2) as usize];
         let changed = self.pin.is_some_and(|Pin(g, i)| {
-            let slot = usize::from(i / width);
+            let slot = usize::from(WdmChannel::new(i, width).slot);
             group == g && current[slot] != names[slot]
         });
         *current = names;
@@ -338,11 +338,23 @@ fn labels_by_interface_not_name() {
     h.names[1][14] = Some("Микрофон".into());
     for i in [28, 29] {
         h.pin = Some(Pin(2, i));
-        assert_eq!(h.label(2).unwrap(), "SOUND++   ·   29–30");
+        let suffix = format!(
+            "15 · {} {}   ({})",
+            asio_link_host::tr!(WDM_CHANNEL),
+            i - 27,
+            i + 1
+        );
+        assert_eq!(h.label(2).unwrap(), format!("SOUND++   ·   {suffix}"));
         h.pin = Some(Pin(3, i));
-        assert_eq!(h.label(2).unwrap(), "Микрофон   ·   29–30");
+        assert_eq!(h.label(2).unwrap(), format!("Микрофон   ·   {suffix}"));
     }
     h.names[0][3] = Some("USB".into());
     h.pin = Some(Pin(2, 31));
-    assert_eq!(h.label(8).unwrap(), "USB   ·   25–32");
+    assert_eq!(
+        h.label(8).unwrap(),
+        format!(
+            "USB   ·   04 · {} 8   (32)",
+            asio_link_host::tr!(WDM_CHANNEL)
+        )
+    );
 }

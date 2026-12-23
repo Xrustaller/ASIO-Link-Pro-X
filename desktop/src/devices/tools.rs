@@ -93,7 +93,7 @@ fn entries(a: &App) -> Vec<(Command, String)> {
     }
     rows.push((Separator, String::new()));
     if a.live.is_none() {
-        rows.push((Test, test_label(a.source)));
+        rows.push((Test, test_label(a.source, a.wdm_width())));
     }
     rows.push((Status, tr!(SHOW_MODULE_STATUS).into()));
     if a.last_wdm_failure.is_some() || a.live.as_ref().is_some_and(|l| l.wdm) {
@@ -102,10 +102,10 @@ fn entries(a: &App) -> Vec<(Command, String)> {
     rows
 }
 
-fn test_label(source: Option<usize>) -> String {
+fn test_label(source: Option<usize>, width: u8) -> String {
     let test = tr!(TEST_ROUTING);
     match source {
-        Some(_) => format!("{test} ({})…", src_label(source)),
+        Some(_) => format!("{test} ({})…", src_label(source, width)),
         None => format!("{test}…"),
     }
 }

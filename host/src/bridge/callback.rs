@@ -184,7 +184,7 @@ impl Client {
         if cycle.clients_started.is_none() {
             return;
         }
-        // Route selected clients into this block before publishing HOST IN MIX.
+        // Route selected clients into this block before publishing HOST IN.
         // All participants share the original block deadline.
         let primary_active =
             self.peers.len() > 1 && self.peers.iter().any(|p| p.primary && p.state() == 1);

@@ -322,9 +322,9 @@ impl Layout {
                     Map(g, k as u8),
                     &|| {
                         if k == 0 {
-                            "IN MIX   ▾"
+                            "HOST IN   ▾"
                         } else {
-                            "OUT MIX   ▾"
+                            "HOST OUT   ▾"
                         }
                         .into()
                     },

@@ -51,7 +51,7 @@ fn wdm_status(a: &App, g: u32, pair: usize) -> (String, u32) {
     }
     let s = m.streams[(g - 2) as usize][pair];
     if let Some(ms) = s.latency_ms(l.stream().rate(), a.delay(g, pair)) {
-        return (format!("L {}ms", ms as i32), MINT);
+        return (format!("{number:02} {}ms", ms as i32), MINT);
     }
     let status = match s.code {
         1 => "Ok",
@@ -263,7 +263,7 @@ unsafe fn draw_channels(
                         .filter(|l| l.started)
                         .and_then(|l| l.activity.wdm.as_ref())
                         .is_some_and(|m| {
-                            let pair = usize::from(i / a.wdm_width());
+                            let pair = usize::from(WdmChannel::new(i, a.wdm_width()).slot);
                             let mismatch = if g == 2 {
                                 m.mismatched_hz[pair]
                             } else {
@@ -310,7 +310,7 @@ unsafe fn draw_channels(
                 7,
             );
             let num = if matches!(g, 2 | 3) {
-                1 + i % a.wdm_width()
+                WdmChannel::new(i, a.wdm_width()).channel
             } else {
                 p.1 + 1
             };
@@ -548,7 +548,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
         .map(|p| {
             a.tab_routes()
                 .filter(|(id, r)| a.tab_visible(*id) && *id != a.tab() && ends(*r)[1] == p)
-                .map(|(id, r)| route_text(r, id))
+                .map(|(id, r)| route_text(r, id, a.wdm_width()))
                 .take(4)
                 .collect::<Vec<_>>()
                 .join("   ·   ")
@@ -560,7 +560,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
     } else if let Some(live) = a.live.as_ref().filter(|s| s.rejected) {
         live.status()
     } else if let Some(drag) = a.drag {
-        format!("{} {:02}", name(drag.origin.0, a.rack), drag.origin.1 + 1)
+        pin_text(drag.origin, a.rack, a.wdm_width())
     } else if !hidden.is_empty() {
         hidden
     } else if !a.note.is_empty() {
@@ -571,7 +571,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
         status_ink = 0xffc460;
         warning.clone()
     } else if let Some(r) = a.selected {
-        route_text(r, a.rack)
+        route_text(r, a.rack, a.wdm_width())
     } else if let Some(s) = &a.live {
         s.status()
     } else if let Some(levels) = a.levels {
@@ -582,7 +582,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
             .map(|p| p.iter().filter(|v| **v != 0.).count());
         asio_link_host::local_format!(
             FMT_TEST_HOST_OUT_WDM,
-            src_label(a.source),
+            src_label(a.source, a.wdm_width()),
             counts.next().unwrap(),
             counts.next().unwrap(),
             counts.next().unwrap()

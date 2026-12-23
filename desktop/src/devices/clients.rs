@@ -33,7 +33,7 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
                 format!(
                     "{}{}",
                     if on { "✓  " } else { "" },
-                    asio_link_host::tr!(ROUTE_TO_ASIO_IN)
+                    asio_link_host::tr!(ROUTE_TO_HOST_IN)
                 ),
                 asio_link_host::tr!(DISCONNECT).into(),
             ],

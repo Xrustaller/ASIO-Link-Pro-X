@@ -115,7 +115,7 @@ pub(super) unsafe fn action(win: HWND, act: Action) {
         List => {
             let (routes, names): (Vec<_>, Vec<_>) = app(|a| {
                 a.available_routes()
-                    .map(|r| (r, route_text(r, a.rack)))
+                    .map(|r| (r, route_text(r, a.rack, a.wdm_width())))
                     .unzip()
             });
             if let Some(i) = menu(win, names) {
@@ -125,22 +125,18 @@ pub(super) unsafe fn action(win: HWND, act: Action) {
             }
         }
         Source => {
-            if let Some(i) = menu(
-                win,
-                [
-                    "ASIO IN",
-                    "WDM IN",
-                    "DAW OUT",
-                    asio_link_host::tr!(DISABLE_TEST),
-                ]
-                .map(String::from)
-                .to_vec(),
-            ) {
-                let n = if i == 3 {
+            let width = app(|a| a.wdm_width());
+            let mut labels = TEST_SOURCES.map(|g| name(g, 4).to_owned()).to_vec();
+            labels.push(asio_link_host::tr!(DISABLE_TEST).into());
+            if let Some(i) = menu(win, labels) {
+                let n = if i == TEST_SOURCES.len() {
                     None
-                } else if let Some(j) =
-                    menu(win, (0..32).map(|n| src_label(Some(i * 32 + n))).collect())
-                {
+                } else if let Some(j) = menu(
+                    win,
+                    (0..32)
+                        .map(|n| src_label(Some(i * 32 + n), width))
+                        .collect(),
+                ) {
                     Some(i * 32 + j)
                 } else {
                     return;

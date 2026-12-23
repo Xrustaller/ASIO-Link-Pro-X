@@ -88,7 +88,7 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     }
     let Some(path) = choose(
         win,
-        asio_link_host::tr!(RECORD_DRIVER_OUT_MIX_24_BIT_FLAC),
+        asio_link_host::tr!(RECORD_HOST_OUT_24_BIT_FLAC),
         asio_link_host::tr!(FILTER_FLAC_AUDIO),
         true,
     ) else {
@@ -181,13 +181,13 @@ fn current_wdm(l: &Live) -> Option<String> {
     for (i, r) in stats.runs[..stats.devices].iter().enumerate() {
         if let Some(hz) = stats.mix_mismatched_hz[i] {
             text.push_str(&format!(
-                "\nMIX {:02}   {hz} Hz · ASIO {} Hz",
+                "\nMIX OUT {:02}   {hz} Hz · ASIO {} Hz",
                 i + 1,
                 summary.rate
             ));
         } else if stats.streams[1][i].code >= 0x80000000 {
             text.push_str(&format!(
-                "\nMIX {:02}   0x{:08X}",
+                "\nMIX OUT {:02}   0x{:08X}",
                 i + 1,
                 stats.streams[1][i].code
             ));

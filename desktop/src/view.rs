@@ -1,3 +1,5 @@
+mod channels;
+pub(crate) use channels::{name, pin_text, route_text, src_label, WdmChannel, TEST_SOURCES};
 mod layout;
 mod render;
 #[cfg(test)]
@@ -52,23 +54,6 @@ pub struct Layout {
 pub fn inside((x, y): Pt, (l, t, r, b): Area) -> bool {
     x >= l && x < r && y >= t && y < b
 }
-pub fn name(g: u32, rack: u8) -> &'static str {
-    match g {
-        1 => "ASIO DRIVER IN",
-        2 => "ASIOVADPRO SPEAKERS IN",
-        3 => "ASIOVADPRO MIX OUT",
-        4 if rack == 6 => "LOOPER IN",
-        5 if rack == 6 => "LOOPER OUT",
-        4 if rack == 8 => "NETWORK 2 IN",
-        5 if rack == 8 => "NETWORK 2 OUT",
-        4 => "NETWORK IN",
-        5 => "NETWORK OUT",
-        6 => "ASIO HOST IN MIX",
-        7 => "ASIO HOST OUT",
-        DRIVER_OUT => "ASIO DRIVER OUT",
-        _ => unreachable!(),
-    }
-}
 pub fn tone(g: u32) -> u32 {
     if g == DRIVER_OUT {
         return 0xffad81;
@@ -77,31 +62,12 @@ pub fn tone(g: u32) -> u32 {
         0, 0xff9385, 0x63e5ab, 0xecc270, 0xb998ff, 0x55d1d6, 0x88beff, 0x93aaff,
     ][g as usize]
 }
-pub fn route_text(r: Route, rack: u8) -> String {
-    format!(
-        "{} {:02}   ↔   {} {:02}",
-        name(r.group, rack),
-        r.row + 1,
-        if r.bank == 0 { "HOST IN" } else { "HOST OUT" },
-        r.column + 1
-    )
-}
 pub fn db(v: i32) -> String {
     if v <= 0 {
         "−∞ dB".into()
     } else {
         format!("{:.1} dB", 20. * (v as f64 / 256.).log10())
     }
-}
-pub fn src_label(s: Option<usize>) -> String {
-    s.map(|n| {
-        format!(
-            "{}  {:02}",
-            ["ASIO IN", "WDM IN", "DAW OUT"][n / 32],
-            n % 32 + 1
-        )
-    })
-    .unwrap_or(asio_link_host::tr!(OFF).into())
 }
 pub(crate) const BG: u32 = 0x0d121a;
 pub(crate) const TEXT: u32 = 0xe6edf7;
@@ -276,7 +242,7 @@ fn hint(act: Action, a: &App) -> String {
         Flow if a.flow => tr!(HIDE_CONNECTIONS),
         Flow => tr!(SHOW_CONNECTIONS),
         Record => match recording(a) {
-            Recording::Idle => tr!(RECORD_UP_TO_8_DRIVER_OUT_MIX),
+            Recording::Idle => tr!(RECORD_UP_TO_8_HOST_OUT),
             Recording::Saving => tr!(SAVING_FLAC),
             Recording::Active => tr!(STOP_FLAC_RECORDING),
             Recording::Error => tr!(FLAC_RECORDING_ERROR_CLOSE_FILE),
@@ -298,7 +264,9 @@ fn hint(act: Action, a: &App) -> String {
         Gain => tr!(SELECTED_CONNECTION_GAIN),
         Source => tr!(TEST_ROUTING_OFFLINE),
         Master(_) => tr!(RACK_GAIN_DRAG_UP_OR_DOWN),
-        Delay(4, _) => tr!(NETWORK_IN_LATENCY_DRAG_UP_OR_DOWN),
+        Delay(4, _) => {
+            return asio_link_host::local_format!(FMT_NETWORK_IN_LATENCY, name(4, a.tab()))
+        }
         Delay(g, pair) => {
             if let Some(stats) = a.live.as_ref().and_then(|l| l.activity.wdm.as_ref()) {
                 let code = stats.streams[(g - 2) as usize][pair].code;
@@ -314,7 +282,7 @@ fn hint(act: Action, a: &App) -> String {
                     0x80000002 => tr!(UNSUPPORTED_ASIO_FORMAT),
                     0x80000004 => tr!(INVALID_WDM_FORMAT),
                     0x80000069 => tr!(DRIVER_UNAVAILABLE),
-                    _ => return format!("WDM {:02} · 0x{code:08X}", pair + 1),
+                    _ => return format!("{} {:02} · 0x{code:08X}", name(g, a.tab()), pair + 1),
                 };
                 return format!("{} {:02} · {desc}", name(g, a.tab()), pair + 1);
             }

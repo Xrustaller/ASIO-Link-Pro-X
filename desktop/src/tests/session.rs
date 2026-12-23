@@ -111,7 +111,7 @@ pub(super) unsafe fn exercise_session(win: HWND) {
             assert!(child.wait().unwrap().success());
             drop(ticket);
             live.stream().remove_peer(key).unwrap();
-            eprintln!("Primary DAW COM callback and HOST IN MIX passed");
+            eprintln!("Primary DAW COM callback and HOST IN passed");
             // Separate COM process sends on LOOPER 64. The server contributes
             // 0.5 and the client 0.25, then both see exactly one block of 0.75.
             use asio_link_core::oas::{Document, Route};

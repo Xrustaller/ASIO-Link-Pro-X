@@ -41,6 +41,17 @@ fn desktop_roundtrip() {
             preview(win, PathBuf::from(path).with_file_name("empty.bmp"));
         }
         app(|a| *a = App::example());
+        if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
+            app(|a| {
+                a.selected = a
+                    .routes
+                    .iter()
+                    .copied()
+                    .find(|r| r.group == 3 && r.bank == 1 && r.row == 5 && r.column == 7);
+            });
+            localized_preview(win, PathBuf::from(path).with_file_name("mix-route.bmp"));
+            app(|a| a.selected = None);
+        }
         let (l, w, h) = layout(win);
         app(|a| {
             let controls = l.controls(a);
@@ -87,7 +98,12 @@ fn desktop_roundtrip() {
                 app(|a| {
                     assert_eq!(
                         a.endpoints.label(a.wdm_width()).unwrap(),
-                        format!("{expected}   ·   29–30")
+                        format!(
+                            "{expected}   ·   15 · {} {}   ({})",
+                            asio_link_host::tr!(WDM_CHANNEL),
+                            i - 27,
+                            i + 1
+                        )
                     )
                 });
                 if let Some(path) = std::env::var_os("ASIO_PREVIEW") {

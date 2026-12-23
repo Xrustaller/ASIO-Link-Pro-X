@@ -1,6 +1,7 @@
 use super::*;
 pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
     let input = g == 4;
+    let title = app(|a| name(g, a.tab()));
     let i = if input { 1 } else { 2 };
     let (active, mut addr, mut rate, mut bits, mut delay, sync) = app(|a| {
         let b = &a.profile.bytes()[a.block(g)..];
@@ -69,7 +70,7 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
         if input {
             let Some(ms) = parameter::prompt(
                 win,
-                "NETWORK IN",
+                title,
                 asio_link_host::tr!(LATENCY_MS),
                 &delay.to_string(),
             ) else {
@@ -89,7 +90,7 @@ pub(super) unsafe fn network(win: HWND, g: u32) -> Result<(), String> {
             };
             let Some(hz) = parameter::prompt(
                 win,
-                "NETWORK OUT",
+                title,
                 asio_link_host::tr!(RATE_HZ),
                 &default.to_string(),
             ) else {
