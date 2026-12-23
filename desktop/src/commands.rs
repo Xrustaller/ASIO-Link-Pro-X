@@ -113,17 +113,14 @@ pub(super) unsafe fn action(win: HWND, act: Action) {
         Undo => app(|a| a.undo()),
         Delete => app(|a| a.edit(-1)),
         List => {
-            let names = app(|a| {
-                a.routes
-                    .iter()
-                    .copied()
-                    .map(|r| route_text(r, a.rack))
-                    .collect::<Vec<_>>()
+            let (routes, names): (Vec<_>, Vec<_>) = app(|a| {
+                a.available_routes()
+                    .map(|r| (r, route_text(r, a.rack)))
+                    .unzip()
             });
             if let Some(i) = menu(win, names) {
                 app(|a| {
-                    let r = a.routes[i];
-                    a.selected = Some(r);
+                    a.selected = Some(routes[i]);
                 })
             }
         }

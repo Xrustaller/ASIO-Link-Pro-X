@@ -12,33 +12,33 @@ impl Layout {
     }
     pub fn route_menu(self, xy: Pt, a: &App) -> bool {
         a.preview.is_none()
-            && !a.routes.is_empty()
-            && inside(xy, (14, self.top(0, a), self.w - 14, self.top(7, a)))
+            && a.available_routes().next().is_some()
+            && inside(xy, (14, self.top(0, a), self.w - 14, self.top(8, a)))
             && self.pin(xy, a).is_none()
             && self.wire(xy, a).is_none()
             && self.hover(a, xy).0.is_none()
     }
     pub(super) fn top(self, i: i32, a: &App) -> i32 {
         let expanded = a.tab_visible(a.tab());
-        let rows = if expanded { 7 } else { 5 };
+        let rows = if expanded { 8 } else { 6 };
         let bar = if a.prefs.tabs().next().is_some() {
             40
         } else {
             0
         };
         let i = i.min(rows);
-        99 + (self.h - 169 - bar) * i / rows
-            + 13 * (i32::from(i > 0) + i32::from(i > 4))
-            + bar * i32::from(i >= 5)
+        99 + (self.h - 197 - bar) * i / rows
+            + 27 * (i32::from(i > 0) + i32::from(i > 5))
+            + bar * i32::from(i >= 6)
     }
     pub(crate) fn row(self, g: u32, a: &App) -> (i32, i32) {
         let i = ROWS.iter().position(|&x| x == g).unwrap() as i32;
-        let strip = i == 4 && a.prefs.tabs().next().is_some();
+        let strip = i == 5 && a.prefs.tabs().next().is_some();
         (self.top(i, a), self.top(i + 1, a) - 40 * i32::from(strip))
     }
     pub(super) fn rows(a: &App) -> impl Iterator<Item = u32> {
         ROWS.into_iter()
-            .take(if a.tab_visible(a.tab()) { 7 } else { 5 })
+            .take(if a.tab_visible(a.tab()) { 8 } else { 6 })
     }
     pub(super) fn x(self, i: i32) -> i32 {
         16 + (self.w - 32) * i / 32
@@ -48,7 +48,7 @@ impl Layout {
         let n = match p.0 {
             2 | 3 => 32,
             4 | 5 if a.tab() != 6 => 32,
-            1 => a.count(1).max(a.channels as u8).max(16),
+            1 | DRIVER_OUT => a.count(p.0).max(a.channels as u8).max(16),
             _ => a.count(p.0).max(8),
         };
         let x = |k| 16 + (self.w - 32) * k / i32::from(n);
@@ -63,8 +63,13 @@ impl Layout {
     pub(super) fn dot(self, p: Pin, a: &App) -> Pt {
         let (l, t, r, b) = self.cell(p, a);
         (
-            (l + r) / 2,
-            if matches!(p.0, 3 | 5 | 6) {
+            (l + r) / 2
+                + if p.0 == DRIVER_OUT {
+                    ((r - l) / 4).min(9)
+                } else {
+                    0
+                },
+            if matches!(p.0, 3 | 5 | 6 | DRIVER_OUT) {
                 t + 5
             } else {
                 b - 6
@@ -233,17 +238,19 @@ impl Layout {
                 &|| !a.switching && a.tab() != id && (a.has_pair(id) || a.live.is_none()),
             );
         }
-        for g in 1..=if a.tab_visible(a.tab()) { 5 } else { 3 } {
+        for g in Layout::rows(a).filter(|g| !matches!(g, 6 | 7)) {
             let (y, z) = self.row(g, a);
             if matches!(g, 4 | 5) && a.preview.is_some() {
                 continue;
             }
-            add(
-                (w - 302, y + 2, w - 208, y + 23),
-                Master(g),
-                &|| db(a.profile.group_level(g).unwrap()),
-                &always,
-            );
+            if g != DRIVER_OUT {
+                add(
+                    (w - 302, y + 2, w - 208, y + 23),
+                    Master(g),
+                    &|| db(a.profile.group_level(g).unwrap()),
+                    &always,
+                );
+            }
             for k in 0..2 {
                 let x = w - 202 + 96 * k;
                 add(

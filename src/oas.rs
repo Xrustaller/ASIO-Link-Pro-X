@@ -2,6 +2,10 @@ use crate::matrix::Matrix;
 // ASIO Link Pro 2.4.4.2 OAS. Preserve unknown fields and inactive cells verbatim.
 pub const RECORD_SIZE: usize = 0x8128;
 pub const PROFILE_SIZE: usize = 5 * RECORD_SIZE;
+pub const MAX_DOCUMENT_SIZE: usize = 10 * RECORD_SIZE;
+/// ASIO Link Pro X physical destinations. Banks 0 and 1 receive HOST IN and HOST OUT.
+pub const DRIVER_OUT: u32 = 10;
+const OUTPUT_VERSION: &[u8; 8] = b"ALPXOUT1";
 use RECORD_SIZE as SIZE;
 const WDM_DELAYS: usize = 0x80a8;
 const SIDE: usize = 64;
@@ -37,14 +41,19 @@ pub struct Document {
 impl Document {
     /// Check the exact file length before reading any untrusted OAS bytes.
     pub fn supports_length(len: usize) -> bool {
-        len.is_multiple_of(SIZE) && matches!(len / SIZE, 5 | 7 | 9)
+        len.is_multiple_of(SIZE) && (PROFILE_SIZE..=MAX_DOCUMENT_SIZE).contains(&len)
     }
 
     pub fn parse(mut bytes: Vec<u8>) -> Result<Self, &'static str> {
         if !Self::supports_length(bytes.len()) {
             return Err("Invalid OAS length");
         }
-        let extra = bytes.split_off(PROFILE_SIZE);
+        // The optional hardware record is always last on disk, after all
+        // original racks. In memory it follows the five main records.
+        let mut extra = bytes.split_off(PROFILE_SIZE);
+        if !extra.len().is_multiple_of(2 * SIZE) {
+            bytes.extend(extra.drain(extra.len() - SIZE..));
+        }
         let main = Profile::parse(bytes)?;
         let mut ids = Vec::new();
         for b in extra.as_chunks::<SIZE>().0 {
@@ -68,10 +77,12 @@ impl Document {
             .iter()
             .any(|b| word(&b[8..]) == 6)
     }
+    pub fn compose(main: &[u8], extra: &[u8]) -> Vec<u8> {
+        let (original, outputs) = main.split_at(PROFILE_SIZE);
+        [original, extra, outputs].concat()
+    }
     pub fn into_bytes(self) -> Vec<u8> {
-        let mut bytes = self.main.0;
-        bytes.extend(self.extra);
-        bytes
+        Self::compose(self.main.bytes(), &self.extra)
     }
     pub fn auxiliary(self, network: bool) -> Result<Profile, &'static str> {
         if self.extra.is_empty() {
@@ -100,6 +111,44 @@ impl Document {
 #[derive(Clone)]
 pub struct Profile(Vec<u8>);
 impl Profile {
+    pub fn supports_length(len: usize) -> bool {
+        len == PROFILE_SIZE || len == PROFILE_SIZE + SIZE
+    }
+    /// A new desktop patch has no connections. A missing output record,
+    /// in contrast, means the original fixed 1:1 hardware connection.
+    pub fn disconnected() -> Self {
+        let mut p = Self::empty();
+        p.append_outputs(false);
+        p
+    }
+    pub fn legacy_outputs(&self) -> bool {
+        self.0.len() == PROFILE_SIZE
+    }
+    fn append_outputs(&mut self, identity: bool) {
+        self.0.resize(PROFILE_SIZE + SIZE, 0);
+        let b = &mut self.0[PROFILE_SIZE..];
+        for (dst, value) in
+            b.as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip([MAGIC, SIZE as u32, DRIVER_OUT, 256])
+        {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        b[16..0x8010].fill(255);
+        b[0x8010..0x8018].copy_from_slice(OUTPUT_VERSION);
+        if identity {
+            for i in 0..SIDE {
+                let start = 16 + BANK_BYTES + 4 * (i * SIDE + i);
+                b[start..start + 4].copy_from_slice(&256i32.to_le_bytes());
+            }
+        }
+    }
+    fn ensure_outputs(&mut self) {
+        if self.legacy_outputs() {
+            self.append_outputs(true);
+        }
+    }
     /// New five-rack profile without routes. Preserve the desktop MIX and network defaults.
     pub fn empty() -> Self {
         let mut b = vec![0; PROFILE_SIZE];
@@ -128,11 +177,20 @@ impl Profile {
     }
 
     pub fn parse(bytes: Vec<u8>) -> Result<Self, &'static str> {
-        if bytes.len() != PROFILE_SIZE {
-            return Err("Expected five 0x8128-byte OAS records");
+        if !Self::supports_length(bytes.len()) {
+            return Err("Invalid main OAS length");
+        }
+        if let Some(b) = bytes.get(PROFILE_SIZE..).filter(|b| !b.is_empty()) {
+            if word(b) != MAGIC
+                || word(&b[4..]) != SIZE as u32
+                || word(&b[8..]) != DRIVER_OUT
+                || &b[0x8010..0x8018] != OUTPUT_VERSION
+            {
+                return Err("Invalid ASIO Link Pro X output record");
+            }
         }
         let mut seen = [false; 6];
-        for block in bytes.as_chunks::<SIZE>().0 {
+        for block in bytes[..PROFILE_SIZE].as_chunks::<SIZE>().0 {
             if word(block) != MAGIC || word(&block[4..]) != SIZE as u32 {
                 return Err("Unsupported OAS header");
             }
@@ -157,18 +215,20 @@ impl Profile {
     /// Only the final 16 f64 values of SPEAKERS and MIX may differ.
     /// A record reordering or a change to any unknown field falls back to a full update.
     pub fn matches_except_wdm_delays(&self, other: &Self) -> bool {
-        self.0
-            .as_chunks::<SIZE>()
-            .0
-            .iter()
-            .zip(other.0.as_chunks::<SIZE>().0)
-            .all(|(a, b)| {
-                let end = match word(&a[8..]) {
-                    2 | 3 => WDM_DELAYS,
-                    _ => SIZE,
-                };
-                a[..end] == b[..end]
-            })
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .as_chunks::<SIZE>()
+                .0
+                .iter()
+                .zip(other.0.as_chunks::<SIZE>().0)
+                .all(|(a, b)| {
+                    let end = match word(&a[8..]) {
+                        2 | 3 => WDM_DELAYS,
+                        _ => SIZE,
+                    };
+                    a[..end] == b[..end]
+                })
     }
     /// Copy the two delay tables by group ID. Both profiles have been validated
     /// but their records may be in different orders.
@@ -246,6 +306,9 @@ impl Profile {
     pub fn set(&mut self, r: Route) -> Result<(), &'static str> {
         if r.bank > 1 || r.row >= 64 || r.column >= 64 || r.level < -1 {
             return Err("Invalid route");
+        }
+        if r.group == DRIVER_OUT {
+            self.ensure_outputs();
         }
         let b = self
             .0
@@ -424,7 +487,7 @@ impl Matrix {
         transpose: bool,
         apply_master: bool,
     ) -> Result<Self, &'static str> {
-        if !(1..=5).contains(&group) || bank > 1 {
+        if (!(1..=5).contains(&group) && group != DRIVER_OUT) || bank > 1 {
             return Err("Invalid bank or group");
         }
         let block = p.group(group).ok_or("Unknown group")?;
@@ -463,6 +526,58 @@ impl Matrix {
 #[cfg(test)]
 mod extended {
     use super::*;
+    #[test]
+    fn hardware_extension_is_optional_and_follows_original_records() {
+        let legacy = Profile::empty();
+        let mut mapped = legacy.clone();
+        mapped
+            .set(Route {
+                group: DRIVER_OUT,
+                bank: 1,
+                row: 0,
+                column: 0,
+                level: -1,
+            })
+            .unwrap();
+        assert!(!legacy.matches_except_wdm_delays(&mapped));
+        assert!(!mapped.matches_except_wdm_delays(&legacy));
+        assert_eq!(mapped.routes().count(), 63);
+        assert!(mapped.routes().all(|r| r.group == DRIVER_OUT
+            && r.bank == 1
+            && r.row == r.column
+            && r.row > 0
+            && r.level == 256));
+        let blank = Profile::disconnected();
+        assert!(!blank.legacy_outputs());
+        assert_eq!(blank.routes().count(), 0);
+        for groups in [
+            &[][..],
+            &[5, 5],
+            &[6, 7],
+            &[8, 9],
+            &[5, 5, 8, 9],
+            &[6, 7, 8, 9],
+        ] {
+            let mut original = legacy.bytes().to_vec();
+            for &id in groups {
+                let mut record = legacy.group(5).unwrap().to_vec();
+                record[8] = id;
+                original.extend(record);
+            }
+            let doc = Document::parse(original.clone()).unwrap();
+            assert!(doc.main.legacy_outputs());
+            assert_eq!(doc.into_bytes(), original);
+            for patch in [&blank, &mapped] {
+                let mut bytes = Document::compose(patch.bytes(), &original[PROFILE_SIZE..]);
+                assert!(bytes.starts_with(&original));
+                let doc = Document::parse(bytes.clone()).unwrap();
+                assert_eq!(doc.main.bytes(), patch.bytes());
+                assert_eq!(doc.into_bytes(), bytes);
+                bytes[original.len() + 0x8017] ^= 1;
+                assert!(Document::parse(bytes).is_err());
+            }
+        }
+    }
     #[test]
     fn optional_pairs() {
         let mut bytes = Vec::new();

@@ -176,7 +176,22 @@ fn host_to_mix(embedded: bool) {
                     .unwrap();
             }
         }
-        stream.update(profile).unwrap();
+        stream.update(profile.clone()).unwrap();
+        // The hardware patch must leave the MIX taps untouched. Swap
+        // OUT 09/10 onto physical 02/01 and add direct monitoring at -6 dB.
+        for side in 0..2 {
+            for (bank, column, level) in [(0, 14 + side, 128), (1, 9 - side, 256)] {
+                profile
+                    .set(Route {
+                        group: asio_link_core::oas::DRIVER_OUT,
+                        bank,
+                        column,
+                        row: side,
+                        level,
+                    })
+                    .unwrap();
+            }
+        }
         let key = stream.add_daw(500).unwrap();
         let mut daw = multi::Remote::reserve(key, N, F, 48000., &routes(N)).unwrap();
         // OUT 09/10 are outside the two hardware outputs. Test silence,
@@ -212,6 +227,9 @@ fn host_to_mix(embedded: bool) {
             }
             for step in 0..BLOCKS {
                 let side = step % 2;
+                if step == 2 {
+                    stream.update(profile.clone()).unwrap();
+                }
                 SPEAKER.set(14 + side);
                 CAPTURE.set(None);
                 unsafe { ((*device.callback).switch)(side as i32, 1) };
@@ -229,9 +247,29 @@ fn host_to_mix(embedded: bool) {
                         expected[i]
                     );
                 }
-                for output in &device.samples[N..N + 2] {
-                    assert!(unsafe { &*output[side].get() }.iter().all(|&x| x == 0.));
+                let mut speakers = [0.; 2];
+                if step >= 2 {
+                    speakers[side] = if step < 4 { 0.75 } else { 0.5 };
+                    if step >= 4 {
+                        speakers[1 - side] = -0.25;
+                    }
                 }
+                let activity = stream.poll().unwrap();
+                for (i, output) in device.samples[N..N + 2].iter().enumerate() {
+                    let samples = unsafe { &*output[side].get() };
+                    assert!((samples[0] - speakers[i]).abs() < 0.0001);
+                    assert!(samples[1..].iter().all(|&x| x == 0.));
+                    assert_eq!(activity.peaks[0].0[i], samples[0].abs());
+                }
+                assert_eq!(activity.peaks[7].0[..2], [0., 0.]);
+                assert_eq!(
+                    activity.rows[7],
+                    match step {
+                        2 | 5 => 1 << 9,
+                        3 | 4 => 1 << 8,
+                        _ => 0,
+                    }
+                );
             }
         });
         SPEAKER.set(N);
@@ -239,7 +277,52 @@ fn host_to_mix(embedded: bool) {
     });
 }
 
+// The physical driver can have more outputs than the virtual mix.
+fn mono_to_stereo_device() {
+    with_stereo::<19, _>(1, BufferUse::Mixer, false, |stream, device| {
+        let legacy = routes(1);
+        let mut right = legacy.clone();
+        let route = Route {
+            group: asio_link_core::oas::DRIVER_OUT,
+            bank: 1,
+            row: 0,
+            column: 0,
+            level: -1,
+        };
+        right.set(route).unwrap();
+        right
+            .set(Route {
+                row: 1,
+                level: 128,
+                ..route
+            })
+            .unwrap();
+        let mut muted = right.clone();
+        muted.set(Route { row: 1, ..route }).unwrap();
+        stream.test_signal(false, true).unwrap();
+        for (profile, expected) in [
+            (&legacy, [0.5, 0.]),
+            (&right, [0., 0.25]),
+            (&muted, [0., 0.]),
+            (&legacy, [0.5, 0.]),
+        ] {
+            stream.update_from(profile).unwrap();
+            unsafe {
+                (&mut *device.samples[0][0].get())[0] = 0.5;
+                ((*device.callback).switch)(0, 1);
+                for (i, sample) in expected.iter().enumerate() {
+                    assert_eq!((&*device.samples[N + i][0].get())[0], *sample);
+                }
+            }
+            let report = stream.poll().unwrap();
+            assert_eq!(report.peaks[0].0[..2], expected);
+            assert_eq!(report.peaks[7].0[0], 0.5);
+        }
+    });
+}
+
 pub(super) fn compare_paths() {
+    mono_to_stereo_device();
     host_to_mix(false);
     host_to_mix(true);
     fn compare<const KIND: i32>(width: usize) {

@@ -272,6 +272,25 @@ for devices in (16,4):
             assert packets==[r,('write',1200,samples)]*2,packets
     assert call(7)()==0
     old_buffers=[list(b.halves) for b in buffers]
+    # Hardware wiring is downstream of both MIX taps. Explicit silence must
+    # survive malformed updates and switching back to a legacy profile.
+    hardware=bytearray(33064)
+    struct.pack_into('<4I',hardware,0,0x404a7f,33064,10,256)
+    hardware[16:0x8010]=b'\xff'*32768
+    hardware[0x8010:0x8018]=b'ALPXOUT1'
+    assert apply_profile(profile+hardware)==0
+    assert apply_profile(profile+hardware[:-1])==-998
+    packets.clear()
+    backend[0](0,1)
+    assert list(out[0])==[0]*4 and packets==[r,('write',1200,samples)]
+    struct.pack_into('<i',hardware,16+4*4096,128)
+    assert apply_profile(profile+hardware)==0
+    packets.clear()
+    backend[0](1,1)
+    assert list(out[1])==[.375,-.125,.125,-.125] and packets==[r,('write',1200,samples)]
+    assert apply_profile(profile)==0
+    backend[0](0,1)
+    assert list(out[0])==[.75,-.25,.25,-.25]
     # Delay-only updates must preserve live routes, both buffer halves and PCM.
     delays=bytearray(profile)
     struct.pack_into('<d',delays,33064+0x80a8+8*idx,-2.5)
@@ -350,10 +369,12 @@ def verify_profile(path,edited=None):
     raw=Path(path).read_bytes()
     session_file=raw.startswith(b'ALPX64')
     data=raw[48:] if session_file else raw
-    assert len(data)==165320
+    assert len(data) in (165320,198384)
+    extended_outputs=len(data)>165320
     expected_host=[set() for _ in range(32)]
     expected_out=[{64+i} for i in range(32)]
     expected_capture=[set() for _ in range(32)]
+    expected_device=[set(),set()] if extended_outputs else expected_out[:2]
     links=[]
     for base in range(0,len(data),33064):
         magic,size,g,master=struct.unpack_from('<4I',data,base)
@@ -361,13 +382,15 @@ def verify_profile(path,edited=None):
         for i,(level,) in enumerate(struct.iter_unpack('<i',data[base+16:base+32784])):
             if level<0:continue
             bank,row,col=i//4096,(i//64)%64,i%64
-            assert row<32 and col<32 and level==256 and g in (1,2,3)
+            if g==10 and (row>=2 or col>=32):continue
+            assert row<32 and col<32 and level==256 and g in (1,2,3,10)
             links.append((g,bank,row,col))
             if g in (1,2):
                 assert g==2 or row<2
                 (expected_host,expected_out)[bank][col].add((g-1)*32+row)
     for g,bank,row,col in links:
         if g==3:expected_capture[row].update((expected_host,expected_out)[bank][col])
+        if g==10:expected_device[row].update((expected_host,expected_out)[bank][col])
     frames=256
     block=c.c_int16*frames
     physical=[[block(),block()] for _ in range(4)]
@@ -432,7 +455,7 @@ def verify_profile(path,edited=None):
             assert host_blocks[index][i]==pulses(expected_host[i]),('host',h,i,host_blocks[index][i],expected_host[i])
             assert actual_capture[index][i]==pulses(expected_capture[i]),('capture',h,i,actual_capture[index][i],expected_capture[i])
         for i in range(2):
-            assert positions(physical[2+i][h])==pulses(expected_out[i]),('output',h,i)
+            assert positions(physical[2+i][h])==pulses(expected_device[i]),('output',h,i)
     for h in (0,1):verify_block(h,h)
     muted=bytearray(data)
     for base in range(0,len(data),33064):
@@ -446,7 +469,8 @@ def verify_profile(path,edited=None):
     for h in (0,1):
         backend[0](h,1)
         assert not any(host_blocks[-1]) and not any(actual_capture[-1])
-        for i in range(2):assert positions(physical[2+i][h])==pulses({64+i})
+        for i in range(2):
+            assert positions(physical[2+i][h])==pulses(t for t in expected_device[i] if t>=64)
     assert apply_profile(data)==0
     for h in (0,1):
         backend[0](h,1)

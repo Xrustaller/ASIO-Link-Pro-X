@@ -1,4 +1,72 @@
 use super::*;
+
+#[test]
+fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
+    use std::fs;
+    for ext in ["oas", "alp"] {
+        let path = std::env::temp_dir().join(format!("{:?}.{ext}", GUID::new().unwrap()));
+        let backup = path.with_extension(format!("{ext}.bak"));
+        let mut a = App::with_profile(Profile::empty(), None);
+        a.driver = Some(GUID::new().unwrap());
+        a.save_copy(&path).unwrap();
+        let mut original = fs::read(&path).unwrap();
+        if ext == "alp" {
+            original[8..44].make_ascii_lowercase();
+            fs::write(&path, &original).unwrap();
+        }
+        a.load(&path).unwrap();
+        assert_eq!(a.available_routes().count(), 2);
+        assert!(a
+            .available_routes()
+            .all(|r| r.group == DRIVER_OUT && r.bank == 1 && r.row == r.column));
+        assert!(!a.dirty());
+        a.map(DRIVER_OUT, 1, true);
+        assert!(a.dirty());
+        a.undo();
+        assert!(!a.dirty());
+        assert_eq!(a.encode(ext == "alp").unwrap(), original);
+        assert!(!backup.exists());
+        a.map(DRIVER_OUT, 1, true);
+        a.save_current().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert!(fs::read(&path).unwrap().starts_with(&original));
+        a.load(&path).unwrap();
+        assert!(a.routes.is_empty());
+        a.begin(Pin(7, 15), None, (0, 0));
+        a.drop_at(Some(Pin(DRIVER_OUT, 0)));
+        a.edit(128);
+        if ext == "oas" {
+            a.show_pair(8).unwrap();
+            a.show_pair(6).unwrap();
+            a.map(4, 0, false);
+        }
+        a.save_current().unwrap();
+        assert!(!a.dirty());
+        let encoded = fs::read(&path).unwrap();
+        a.load(&path).unwrap();
+        assert_eq!(a.encode(ext == "alp").unwrap(), encoded);
+        assert_eq!(
+            a.routes,
+            [Route {
+                group: DRIVER_OUT,
+                bank: 1,
+                row: 0,
+                column: 15,
+                level: 128
+            }]
+        );
+        if ext == "oas" {
+            assert!(a.has_pair(6) && a.has_pair(8));
+            a.show_pair(6).unwrap();
+            assert_eq!(a.encode(false).unwrap(), encoded);
+            assert!(!a.dirty());
+        }
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}
+
 impl App {
     pub fn clear_document(&mut self) {
         self.path = None;
@@ -25,8 +93,7 @@ impl App {
             .unwrap_or(asio_link_host::tr!(NO_PROFILE).into())
     }
     pub fn profile_matches_driver(&self) -> bool {
-        self.saved_session
-            .is_none_or(|(id, _)| self.driver == Some(id))
+        self.saved_session.is_none_or(|s| self.driver == Some(s.id))
     }
     pub fn host_snapshot(&self) -> Result<Vec<u8>, String> {
         // An on-disk profile must be compared to its last saved revision on restart.
@@ -38,13 +105,16 @@ impl App {
     }
     pub fn dirty(&self) -> bool {
         (if self.rack == 4 {
-            !self.saved.starts_with(self.profile.bytes())
-                || self.saved.get(PROFILE_SIZE..) != Some(self.extra.as_slice())
+            let (original, outputs) = self.profile.bytes().split_at(PROFILE_SIZE);
+            self.saved.len() != self.profile.bytes().len() + self.extra.len()
+                || !self.saved.starts_with(original)
+                || !self.saved[PROFILE_SIZE..].starts_with(&self.extra)
+                || !self.saved.ends_with(outputs)
         } else {
             self.saved != self.canonical(self.profile.bytes())
         }) || self
             .saved_session
-            .is_some_and(|(id, n)| self.driver != Some(id) || self.channels != n)
+            .is_some_and(|s| self.driver != Some(s.id) || self.channels != s.channels)
     }
     // Commit the audio graph before publishing a new document or changing the recent list.
     pub(super) fn apply_document(&mut self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
@@ -72,14 +142,14 @@ impl App {
     }
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
         let len = path.metadata().map_err(|e| e.to_string())?.len();
-        if len != Preset::SIZE as u64
+        if !Preset::supports_length(len as usize)
             && !asio_link_core::oas::Document::supports_length(len as usize)
         {
             return Err(asio_link_host::tr!(SELECT_AN_OAS_PROFILE_OR_ALP_SESSION).into());
         }
         let b = std::fs::read(path).map_err(|e| e.to_string())?;
-        let alp = b.len() == Preset::SIZE;
-        let p = if alp {
+        let alp = Preset::supports_length(b.len());
+        let (p, session) = if alp {
             let s =
                 Preset::parse(&b).map_err(|_| asio_link_host::tr!(INVALID_ALP_SESSION_HEADER))?;
             if self.live.is_some() {
@@ -94,22 +164,24 @@ impl App {
                 self.prefs.outputs = s.channels;
             }
             self.extra.clear();
-            s.profile
+            (
+                s.profile,
+                Some(SavedSession {
+                    id: s.id,
+                    channels: s.channels,
+                    header: b[..48].try_into().unwrap(),
+                }),
+            )
         } else {
             let doc = asio_link_core::oas::Document::parse(b)
                 .map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE))?;
             self.apply_document(&doc.main, &doc.extra)?;
             self.extra = doc.extra;
-            doc.main
+            (doc.main, None)
         };
-        self.saved_session = if !alp {
-            None
-        } else {
-            self.driver.map(|id| (id, self.channels))
-        };
+        self.saved_session = session;
         self.rack = 4;
-        self.saved = p.bytes().to_vec();
-        self.saved.extend(&self.extra);
+        self.saved = self.canonical(p.bytes());
         self.profile = p;
         self.path = Some(path.into());
         self.undo.clear();
@@ -130,8 +202,12 @@ impl App {
             let id = self
                 .driver
                 .ok_or(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER_FOR_THE_ALP))?;
-            data.extend_from_slice(b"ALPX64\x01\0");
-            data.extend(format!("{id:?}").bytes());
+            if let Some(saved) = self.saved_session.filter(|s| s.id == id) {
+                data.extend_from_slice(&saved.header[..44]);
+            } else {
+                data.extend_from_slice(b"ALPX64\x01\0");
+                data.extend(format!("{id:?}").bytes());
+            }
             data.extend((self.channels as u32).to_le_bytes());
         }
         data.extend(self.canonical(self.profile.bytes()));
@@ -179,7 +255,11 @@ impl App {
             self.clear_document();
         }
         self.saved_session = if ext == "alp" {
-            self.driver.map(|id| (id, self.channels))
+            self.driver.map(|id| SavedSession {
+                id,
+                channels: self.channels,
+                header: data[..48].try_into().unwrap(),
+            })
         } else {
             None
         };
@@ -195,18 +275,26 @@ impl App {
             .ok_or(asio_link_host::tr!(SELECT_A_PROFILE))?;
         let data = self.encode(self.saved_session.is_some())?;
         let disk = std::fs::read(path).map_err(|e| e.to_string())?;
-        let unchanged = if let Some((id, n)) = self.saved_session {
-            Preset::parse(&disk)
-                .is_ok_and(|s| s.id == id && s.channels == n && s.profile.bytes() == self.saved)
+        let unchanged = if let Some(s) = self.saved_session {
+            disk.strip_prefix(&s.header[..]) == Some(self.saved.as_slice())
         } else {
             disk == self.saved
         };
         if !unchanged {
             return Err(asio_link_host::tr!(FILE_CHANGED_ON_DISK_SAVE_A_COPY).into());
         }
+        // All legacy documents have an odd number of records. The versioned
+        // output record makes it even, including ALP's profile after its header.
+        if !self.profile.legacy_outputs() && !(self.saved.len() / SIZE).is_multiple_of(2) {
+            crate::profiles::backup_legacy(path, &disk).map_err(|e| e.to_string())?;
+        }
         crate::profiles::replace(path, &data).map_err(|e| e.to_string())?;
         if self.saved_session.is_some() {
-            self.saved_session = self.driver.map(|id| (id, self.channels));
+            self.saved_session = self.driver.map(|id| SavedSession {
+                id,
+                channels: self.channels,
+                header: data[..48].try_into().unwrap(),
+            });
         }
         self.saved = self.canonical(self.profile.bytes());
         self.note.clear();
@@ -233,16 +321,15 @@ impl App {
         }
     }
     pub(super) fn canonical(&self, main: &[u8]) -> Vec<u8> {
-        let mut b = Vec::with_capacity(main.len() + self.extra.len());
-        b.extend(main);
-        b.extend(&self.extra);
+        let mut b = asio_link_core::oas::Document::compose(main, &self.extra);
         Self::swap_pair(&mut b, self.rack);
         b
     }
     pub(super) fn show_document(&mut self, mut b: Vec<u8>, rack: u8) {
         Self::swap_pair(&mut b, rack);
-        self.extra = b.split_off(PROFILE_SIZE);
-        self.profile = Profile::parse(b).unwrap();
+        let doc = asio_link_core::oas::Document::parse(b).expect("validated document snapshot");
+        self.extra = doc.extra;
+        self.profile = doc.main;
         self.rack = rack;
         self.refresh()
     }
@@ -277,8 +364,12 @@ impl App {
             }
             self.push_undo(bytes.clone());
             let template = empty_profile();
-            let at = if rack == 6 { PROFILE_SIZE } else { bytes.len() };
-            let mut pair = template.bytes()[3 * SIZE..].to_vec();
+            let at = if rack == 6 {
+                PROFILE_SIZE
+            } else {
+                PROFILE_SIZE + self.extra.len()
+            };
+            let mut pair = template.bytes()[3 * SIZE..PROFILE_SIZE].to_vec();
             for (i, b) in pair.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
                 b[8..12].copy_from_slice(&(rack as u32 + i as u32).to_le_bytes());
             }

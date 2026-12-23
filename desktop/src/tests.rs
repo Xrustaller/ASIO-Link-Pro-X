@@ -112,6 +112,14 @@ fn desktop_roundtrip() {
             proc(win, WM_LBUTTONUP, WPARAM(0), end);
         };
         let at = |x: i32, y: i32| LPARAM((((y * h / l.h) << 16) | (x * w / l.w)) as isize);
+        drag(Pin(7, 15), Pin(DRIVER_OUT, 0));
+        app(|a| {
+            let r = a.selected.unwrap();
+            assert_eq!(ends(r), [Pin(DRIVER_OUT, 0), Pin(7, 15)]);
+            assert!(a.dirty());
+            a.undo();
+            assert!(a.profile.legacy_outputs() && !a.dirty());
+        });
         let net = app(|a| {
             l.controls(a)
                 .into_iter()
@@ -387,11 +395,12 @@ fn desktop_roundtrip() {
             app(|a| {
                 a.load(&p).unwrap();
                 let orig = std::fs::read(&p).unwrap();
-                assert_eq!(a.encode(false).unwrap(), orig);
+                let alp = orig.starts_with(b"ALPX64");
+                assert_eq!(a.encode(alp).unwrap(), orig);
 
                 a.parameter(1, None, 128.);
                 a.undo();
-                assert_eq!(a.encode(false).unwrap(), orig);
+                assert_eq!(a.encode(alp).unwrap(), orig);
                 a.source = Some(32);
                 a.measure();
                 assert!(a.levels.is_some());
@@ -399,7 +408,7 @@ fn desktop_roundtrip() {
             });
         }
         app(|a| {
-            if a.encode(false).unwrap().len() != 5 * SIZE {
+            if a.has_pair(5) || a.has_pair(6) || a.has_pair(8) {
                 assert!(a.encode(true).is_err());
                 return;
             }
@@ -438,7 +447,7 @@ fn desktop_roundtrip() {
             assert!(a.save_copy(&file).is_err());
             assert_eq!(std::fs::read(&file).unwrap(), a.encode(false).unwrap());
             std::fs::remove_file(file).unwrap();
-            if a.encode(false).unwrap().len() != 5 * SIZE {
+            if a.has_pair(5) || a.has_pair(6) || a.has_pair(8) {
                 return;
             }
             if let Some(first) = a.drivers.first() {

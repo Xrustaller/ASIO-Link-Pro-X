@@ -19,6 +19,29 @@ fn index() -> io::Result<PathBuf> {
             .join("Profiles.bin"),
     )
 }
+/// Keep an original-format copy on the first save with hardware routing.
+/// Never overwrite a backup from another session or a different revision.
+pub fn backup_legacy(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    let mut backup = PathBuf::from(name);
+    let mut file = match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&backup)
+    {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            backup.set_extension(format!("{:?}.bak", GUID::new().map_err(io::Error::other)?));
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&backup)?
+        }
+        result => result?,
+    };
+    file.write_all(bytes)?;
+    file.sync_all()
+}
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".asio-{:?}.tmp",

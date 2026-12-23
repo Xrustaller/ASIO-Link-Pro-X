@@ -151,7 +151,7 @@ pub fn saved(a: &mut App) {
     }
 }
 pub fn direct(width: usize) -> Document {
-    let mut main = empty_profile();
+    let mut main = asio_link_core::oas::Profile::empty();
     for i in 0..width as u8 {
         main.set(Route {
             group: 1,

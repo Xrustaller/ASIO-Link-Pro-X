@@ -1,5 +1,5 @@
 use super::*;
-use asio_link_core::oas::Profile;
+use asio_link_core::oas::{Profile, DRIVER_OUT};
 use asio_link_core::{
     wdm::{Bus, Delays, Outcome, Routing},
     LegacyDeviceLayout,
@@ -105,10 +105,31 @@ impl CallbackClock {
     }
 }
 
+struct HardwareRoutes {
+    host_in: Matrix,
+    host_out: Matrix,
+}
+impl HardwareRoutes {
+    fn prepare(profile: &Profile) -> Result<Option<Self>> {
+        if profile.legacy_outputs() {
+            return Ok(None);
+        }
+        let bank = |k| {
+            Matrix::from_profile(profile, DRIVER_OUT, k, true).map_err(|_| Error::InvalidConfig)
+        };
+        Ok(Some(Self {
+            host_in: bank(0)?,
+            host_out: bank(1)?,
+        }))
+    }
+}
+
 pub(super) struct Client {
     pub channels: Vec<ClientChannel>,
     pub(super) input_meter_samples: usize,
-    buffer_use: BufferUse,
+    pub(super) buffer_use: BufferUse,
+    hardware_routes: Option<HardwareRoutes>,
+    pub(super) hardware: Vec<f64>,
     input: Matrix,
     mix: Vec<f64>,
     tmp: Vec<f64>,
@@ -216,6 +237,7 @@ impl Bridge {
         let mut output =
             Matrix::from_profile(&profile, 1, 1, false).map_err(|_| Error::InvalidConfig)?;
         if let Some(rate) = settings.active_rate {
+            let mut hardware_routes = HardwareRoutes::prepare(&profile)?;
             let mut plan = media::Plan::new(&profile)?;
             let mut routing = self
                 .transport
@@ -235,6 +257,7 @@ impl Bridge {
                 std::mem::swap(&mut ports.plan, &mut plan)
             }
             std::mem::swap(&mut client.input, &mut input);
+            std::mem::swap(&mut client.hardware_routes, &mut hardware_routes);
             std::mem::swap(&mut graph.mix, &mut output);
             drop(guard);
         }
@@ -449,6 +472,8 @@ impl Bridge {
         };
         let client = Client {
             channels,
+            hardware_routes: HardwareRoutes::prepare(&settings.profile)?,
+            hardware: Vec::new(),
             input_meter_samples: 0,
             buffer_use,
             input: matrix(0)?,

@@ -44,6 +44,41 @@ impl ClientChannel {
 }
 
 impl Client {
+    /// Only the encoder consumes this mix. WDM, network, loopback and recording
+    /// have already tapped the virtual buses, regardless of hardware wiring.
+    pub(crate) fn device_output<'a>(&'a mut self, host: &'a [f64]) -> Result<&'a [f64]> {
+        let f = self.frames;
+        let (input, output) = match &self.tool {
+            Some(t) => (
+                &self.mix[..t.config.inputs * f],
+                &host[..t.config.outputs * f],
+            ),
+            None => (&self.mix[..], host),
+        };
+        let samples = if let Some(routes) = &self.hardware_routes {
+            routes
+                .host_out
+                .render(f, output, &mut self.hardware)
+                .map_err(|_| Error::BadBuffers)?;
+            routes
+                .host_in
+                .accumulate(f, input, &mut self.hardware)
+                .map_err(|_| Error::BadBuffers)?;
+            &self.hardware[..]
+        } else if self.hardware.len() <= output.len() {
+            // Legacy 1:1, no mix or copy in the common case.
+            &output[..self.hardware.len()]
+        } else {
+            self.hardware[..output.len()].copy_from_slice(output);
+            self.hardware[output.len()..].fill(0.);
+            &self.hardware[..]
+        };
+        if let Some(rows) = &mut self.activity {
+            rows[0].record(samples, f);
+        }
+        Ok(samples)
+    }
+
     pub(crate) unsafe fn process(
         &mut self,
         half: usize,

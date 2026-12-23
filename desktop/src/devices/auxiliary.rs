@@ -161,7 +161,10 @@ pub(super) fn read_profile(path: PathBuf) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut b = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| f.take((SIZE * 9 + 1) as u64).read_to_end(&mut b))
+        .and_then(|f| {
+            f.take((asio_link_core::oas::MAX_DOCUMENT_SIZE + 1) as u64)
+                .read_to_end(&mut b)
+        })
         .map_err(|e| e.to_string())?;
     Ok(b)
 }

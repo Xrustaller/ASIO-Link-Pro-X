@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if [p.bytes(), &doc.extra].concat() != data {
+    if Document::compose(p.bytes(), &doc.extra) != data {
         return Err("Round-trip mismatch".into());
     }
     eprintln!("{} routes, {} bytes verified", n, data.len());

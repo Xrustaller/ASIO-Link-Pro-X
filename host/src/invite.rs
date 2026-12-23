@@ -11,7 +11,7 @@ pub const BEGIN_DAW_SETUP: u32 = 0x8013;
 pub const DAW_DRIVER_HALF: u32 = 0x8014;
 pub const CHOOSE_ASIO: usize = 2;
 pub const CHOOSE_ASIO_WDM: usize = 3;
-use asio_link_core::oas::Document;
+use asio_link_core::oas::{Document, MAX_DOCUMENT_SIZE};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -87,17 +87,13 @@ impl Invite {
         f.write_all(&self.channels.to_le_bytes())?;
         f.write_all(&self.frames.to_le_bytes())?;
         f.write_all(&self.rate.to_le_bytes())?;
-        f.write_all(self.profile.main.bytes())?;
-        f.write_all(&self.profile.extra)?;
+        let data = Document::compose(self.profile.main.bytes(), &self.profile.extra);
+        f.write_all(&data)?;
         f.write_all(name.as_bytes())?;
         f.flush()?;
         Ok(Ticket {
             key: self.key,
-            client: pid.is_none().then(|| {
-                let mut data = self.profile.main.bytes().to_vec();
-                data.extend_from_slice(&self.profile.extra);
-                (exe.to_owned(), data)
-            }),
+            client: pid.is_none().then(|| (exe.to_owned(), data)),
             name: exe
                 .file_name()
                 .unwrap_or_default()
@@ -119,10 +115,10 @@ impl Invite {
         }
         let mut b = vec![];
         File::open(path)?
-            .take(297617 + name.len() as u64)
+            .take((40 + MAX_DOCUMENT_SIZE + 1 + name.len()) as u64)
             .read_to_end(&mut b)?;
         let end = b.len().checked_sub(name.len()).ok_or_else(invalid)?;
-        if !matches!(end, 165360 | 231488 | 297616)
+        if !Document::supports_length(end.saturating_sub(40))
             || &b[..8] != b"ALPEER01"
             || &b[end..] != name.as_bytes()
         {

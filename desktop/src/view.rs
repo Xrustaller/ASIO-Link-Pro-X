@@ -64,10 +64,15 @@ pub fn name(g: u32, rack: u8) -> &'static str {
         4 => "NETWORK IN",
         5 => "NETWORK OUT",
         6 => "ASIO HOST IN MIX",
-        _ => "ASIO DRIVER OUT MIX",
+        7 => "ASIO HOST OUT",
+        DRIVER_OUT => "ASIO DRIVER OUT",
+        _ => unreachable!(),
     }
 }
 pub fn tone(g: u32) -> u32 {
+    if g == DRIVER_OUT {
+        return 0xffad81;
+    }
     [
         0, 0xff9385, 0x63e5ab, 0xecc270, 0xb998ff, 0x55d1d6, 0x88beff, 0x93aaff,
     ][g as usize]
@@ -77,7 +82,7 @@ pub fn route_text(r: Route, rack: u8) -> String {
         "{} {:02}   ↔   {} {:02}",
         name(r.group, rack),
         r.row + 1,
-        if r.bank == 0 { "HOST" } else { "OUT" },
+        if r.bank == 0 { "HOST IN" } else { "HOST OUT" },
         r.column + 1
     )
 }

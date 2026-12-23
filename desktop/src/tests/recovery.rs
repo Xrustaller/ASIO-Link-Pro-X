@@ -379,12 +379,26 @@ pub(super) fn negotiation(exe: &std::path::Path) {
     for expected in [Some((44100, 256)), Some((44100, 512)), None] {
         let s = probe.stream();
         let key = s.add_daw_configured(500, true, true).unwrap();
+        let mut profile = daw::direct(32);
+        // Exercise an extended invitation across a real DLL buffer reset.
+        if expected == Some((44100, 512)) {
+            profile
+                .main
+                .set(asio_link_core::oas::Route {
+                    group: DRIVER_OUT,
+                    bank: 1,
+                    row: 0,
+                    column: 0,
+                    level: -1,
+                })
+                .unwrap();
+        }
         let ticket = Invite {
             key,
             rate: s.rate(),
             frames: s.frames() as u32,
             channels: 32,
-            profile: daw::direct(32),
+            profile,
         }
         .publish_daw(exe, child.id())
         .unwrap();

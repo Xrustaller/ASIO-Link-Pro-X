@@ -199,18 +199,14 @@ impl App {
         self.commit(old)
     }
     pub fn begin(&mut self, origin: Pin, wire: Option<Route>, xy: (i32, i32)) {
-        let mut candidates = self
-            .routes
-            .iter()
-            .copied()
-            .filter(|r| ends(*r).contains(&origin));
-        let first = candidates.next();
         let cable = wire
             .or(self.selected.filter(|r| ends(*r).contains(&origin)))
-            .or(if candidates.next().is_none() {
-                first
-            } else {
-                None
+            .or_else(|| {
+                let mut candidates = self
+                    .available_routes()
+                    .filter(|r| ends(*r).contains(&origin));
+                let first = candidates.next()?;
+                candidates.next().is_none().then_some(first)
             });
         self.selected = cable;
         self.drag = Some(Drag {

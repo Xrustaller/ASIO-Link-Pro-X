@@ -1,10 +1,10 @@
 //! Hosted ASIO session exports. Validate input sizes before forming FFI slices.
 use super::*;
-use asio_link_core::oas::{Profile, PROFILE_SIZE};
+use asio_link_core::oas::Profile;
 
 /// Caller guarantees readable memory for a non-null full-sized profile.
 pub(super) unsafe fn read_profile(data: *const u8, len: usize) -> Option<Profile> {
-    if data.is_null() || len != PROFILE_SIZE {
+    if data.is_null() || !Profile::supports_length(len) {
         return None;
     }
     Profile::parse(std::slice::from_raw_parts(data, len).to_vec()).ok()
@@ -102,7 +102,7 @@ pub unsafe extern "system" fn AsioLinkCreateSession(
         return POINTER;
     }
     *out = null_mut();
-    if data.is_null() || len != asio_link_host::catalog::Preset::SIZE {
+    if data.is_null() || !asio_link_host::catalog::Preset::supports_length(len) {
         return INVALID;
     }
     let preset = match asio_link_host::catalog::Preset::parse(std::slice::from_raw_parts(data, len))
@@ -145,7 +145,7 @@ pub unsafe extern "system" fn AsioLinkUpdateProfile(
     data: *const u8,
     len: usize,
 ) -> i32 {
-    if device.is_null() || data.is_null() || len != asio_link_core::oas::PROFILE_SIZE {
+    if device.is_null() || data.is_null() || !Profile::supports_length(len) {
         return INVALID;
     }
     let Some(bridge) = (*device.cast::<Object>()).hosted.as_ref() else {

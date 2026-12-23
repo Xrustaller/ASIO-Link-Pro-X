@@ -247,7 +247,7 @@ fn undo_keeps_last_twenty_changes() {
         a.finish_turn(false);
     }
     let bytes: usize = a.undo.iter().map(|(_, snapshot)| snapshot.len()).sum();
-    assert_eq!(bytes, 20 * 5 * SIZE);
+    assert_eq!(bytes, 20 * 6 * SIZE); // five legacy groups plus hardware outputs
     assert_eq!(a.undo.len(), 20);
     for snapshot in expected.iter().rev() {
         a.undo();

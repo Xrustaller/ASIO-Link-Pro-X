@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use windows::core::GUID;
 const UNDO_LIMIT: usize = 20;
-pub use asio_link_core::oas::{PROFILE_SIZE, RECORD_SIZE as SIZE};
-pub const ROWS: [u32; 7] = [2, 1, 6, 7, 3, 4, 5];
+pub use asio_link_core::oas::{DRIVER_OUT, PROFILE_SIZE, RECORD_SIZE as SIZE};
+pub const ROWS: [u32; 8] = [2, 1, 6, 7, DRIVER_OUT, 3, 4, 5];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pin(pub u32, pub u8);
 impl Pin {
@@ -36,6 +36,13 @@ pub struct Knob {
     pub y: i32,
     pub initial: f64,
 }
+#[derive(Clone, Copy)]
+struct SavedSession {
+    id: GUID,
+    channels: usize,
+    header: [u8; 48],
+}
+
 pub struct App {
     pub daw: Option<crate::daw::Session>,
     pub knob: Option<Knob>,
@@ -52,6 +59,7 @@ pub struct App {
     pub channels: usize,
     pub source: Option<usize>,
     pub levels: Option<[f32; 96]>,
+    pub host_out: [f32; 64],
     pub loop_signal: u64,
     pub(crate) probe: Option<Probe>,
     pub live: Option<crate::live::Live>,
@@ -71,16 +79,16 @@ pub struct App {
     saved: Vec<u8>,
     extra: Vec<u8>,
     pub rack: u8,
-    saved_session: Option<(GUID, usize)>,
+    saved_session: Option<SavedSession>,
     pub undo: VecDeque<(u8, Vec<u8>)>,
     pub note: String,
 }
 pub(crate) fn empty_profile() -> Profile {
-    Profile::empty()
+    Profile::disconnected()
 }
 #[cfg(test)]
 fn demo() -> Profile {
-    let mut p = empty_profile();
+    let mut p = Profile::empty();
     let mut link = |group, bank, row, column| {
         p.set(Route {
             group,
@@ -132,6 +140,7 @@ impl App {
             channels: 32,
             source,
             levels: None,
+            host_out: [0.; 64],
             loop_signal: 0,
             probe: None,
             live: None,
@@ -205,6 +214,12 @@ impl App {
             .map(|&r| (self.rack, r))
             .chain(self.other_routes.iter().copied())
     }
+    pub fn available_routes(&self) -> impl Iterator<Item = Route> + '_ {
+        self.routes
+            .iter()
+            .copied()
+            .filter(|r| r.group != DRIVER_OUT || ends(*r).iter().all(|p| p.1 < self.count(p.0)))
+    }
     pub fn wdm_width(&self) -> u8 {
         self.live
             .as_ref()
@@ -218,6 +233,10 @@ impl App {
                 .live
                 .as_ref()
                 .map_or(2, |s| s.stream().physical()[0].clamp(0, 64) as u8),
+            DRIVER_OUT => self
+                .live
+                .as_ref()
+                .map_or(2, |s| s.stream().physical()[1].clamp(0, 64) as u8),
             6 => cfg.inputs as u8,
             7 => cfg.outputs as u8,
             4 | 5 if self.tab() == 6 => self.channels as u8,
@@ -264,7 +283,8 @@ impl App {
                 result.ok()
             } else {
                 probe.measure(src).ok()
-            }
+            };
+            self.host_out = probe.stream().take_meter_peaks().1[7].0;
         }
         if self.levels.is_none() {
             self.note = asio_link_host::tr!(TEST_FAILED_CHECK_WDM_LATENCY).into()
@@ -277,6 +297,16 @@ impl App {
         self.selected = None;
         self.hover_bus = None;
         self.routes = self.profile.routes().collect();
+        if self.profile.legacy_outputs() {
+            // Keep the entire diagonal available across driver/width changes.
+            self.routes.extend((0..64).map(|i| Route {
+                group: DRIVER_OUT,
+                bank: 1,
+                row: i,
+                column: i,
+                level: 256,
+            }));
+        }
         if self.preview.is_some_and(|id| !self.has_pair(id)) {
             self.preview = None;
         }

@@ -103,6 +103,35 @@ impl Matrix {
     ) -> Result<(), &'static str> {
         self.render_inner(frames, input, output, None)
     }
+    /// Mix a second bank into already rendered destinations without clearing holes.
+    pub fn accumulate(
+        &self,
+        frames: usize,
+        input: &[f64],
+        output: &mut [f64],
+    ) -> Result<(), &'static str> {
+        if frames == 0
+            || !input.len().is_multiple_of(frames)
+            || !output.len().is_multiple_of(frames)
+        {
+            return Err("Partial channel");
+        }
+        for &(src, dst, gain) in &self.connections {
+            if dst >= output.len() / frames {
+                break;
+            }
+            if src < input.len() / frames && gain != 0. {
+                transfer(
+                    &input[src * frames..(src + 1) * frames],
+                    &mut output[dst * frames..(dst + 1) * frames],
+                    gain,
+                    true,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
     /// Meters are retained until reset by the caller. Destination order
     /// determines which outgoing connection updates the source meter.
     pub fn render_metered(

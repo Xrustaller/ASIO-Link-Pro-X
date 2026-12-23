@@ -438,7 +438,7 @@ impl Live {
             return false;
         }
         if self.hardware_stalled(now) {
-            return matches!(row, 1 | 6 | 7) || (self.wdm && matches!(row, 2 | 3));
+            return matches!(row, 0 | 1 | 6 | 7) || (self.wdm && matches!(row, 2 | 3));
         }
         match row {
             6 | 7 if self.primary.is_some() => match self.activity.daw_progress {

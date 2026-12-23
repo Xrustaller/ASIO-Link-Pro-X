@@ -172,6 +172,7 @@ unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
 }
 fn meter_row(a: &App, g: u32) -> usize {
     match (a.preview, g) {
+        (_, DRIVER_OUT) => 0,
         (Some(rack @ (6 | 8)), 4 | 5) => 8 + (rack - 6) as usize + (g - 4) as usize,
         _ => g as usize,
     }
@@ -229,7 +230,7 @@ unsafe fn draw_channels(
             Some(l) => l.lost_row(row, now),
             None => a
                 .failed_stream
-                .is_some_and(|wdm| matches!(row, 1 | 6 | 7) || wdm && matches!(row, 2 | 3)),
+                .is_some_and(|wdm| matches!(row, 0 | 1 | 6 | 7) || wdm && matches!(row, 2 | 3)),
         };
         for i in 0..a.count(g) {
             let p = Pin(g, i);
@@ -277,7 +278,8 @@ unsafe fn draw_channels(
                     1 => u8::from(a.source == Some(i as usize)) as f32,
                     2 => u8::from(a.source == Some(32 + i as usize)) as f32,
                     6 => s[i as usize].abs(),
-                    7 => s[32 + i as usize].abs(),
+                    7 => a.host_out[i as usize],
+                    DRIVER_OUT => s[32 + i as usize].abs(),
                     3 => s[64 + i as usize].abs(),
                     _ => 0.,
                 })
@@ -286,8 +288,8 @@ unsafe fn draw_channels(
             };
             let signal = peak > 0.;
             let bg = [
-                0, 0x302229, 0x182d2b, 0x302b22, 0x252339, 0x172b32, 0x1d2b3d, 0x222b40,
-            ][g as usize];
+                0x332724, 0x302229, 0x182d2b, 0x302b22, 0x252339, 0x172b32, 0x1d2b3d, 0x222b40,
+            ][if g == DRIVER_OUT { 0 } else { g as usize }];
             d.rect(
                 area,
                 bg,

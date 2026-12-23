@@ -133,10 +133,17 @@ impl Graph {
             .and_then(|c| c.period)
             .map(|_| std::time::Instant::now());
         let mut overload = false;
+        let hardware = match &mut self.client {
+            Some(client) => match client.device_output(&self.dst) {
+                Ok(samples) => samples,
+                Err(_) => return,
+            },
+            None => &self.dst[..],
+        };
         for l in self.lanes.iter().filter(|l| !l.input) {
             let n = l.index * self.frames;
             let raw = std::slice::from_raw_parts_mut(l.halves[half], self.frames * l.codec.stride);
-            match l.codec.encode_device(&self.dst[n..n + self.frames], raw) {
+            match l.codec.encode_device(&hardware[n..n + self.frames], raw) {
                 Ok(peak) => overload |= peak,
                 Err(_) => return,
             }
@@ -309,7 +316,13 @@ impl Session {
             return Err(Error::InvalidConfig);
         }
         session.channels = [ni, no];
-        let count = inputs.min(ni as usize) + outputs.min(no as usize);
+        // The desktop owns the physical device. Hosted ASIO clients still
+        // open only the descriptors they requested.
+        let mixer = client
+            .as_ref()
+            .is_some_and(|c| c.buffer_use == bridge::BufferUse::Mixer);
+        let hardware_outputs = if mixer { 64 } else { outputs }.min(no as usize);
+        let count = inputs.min(ni as usize) + hardware_outputs;
         if count > i32::MAX as usize {
             return Err(Error::InvalidConfig);
         }
@@ -318,11 +331,20 @@ impl Session {
             .try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
         if let Some(c) = &client {
-            for lane in &c.channels {
+            for lane in c.channels.iter().filter(|lane| !mixer || lane.input) {
                 if lane.index < if lane.input { ni as usize } else { no as usize } {
                     session.buffers.push(Buffer {
                         input: lane.input as i32,
                         index: lane.index as i32,
+                        halves: [null_mut(); 2],
+                    });
+                }
+            }
+            if mixer {
+                for index in 0..hardware_outputs {
+                    session.buffers.push(Buffer {
+                        input: 0,
+                        index: index as i32,
                         halves: [null_mut(); 2],
                     });
                 }
@@ -357,7 +379,12 @@ impl Session {
         for b in &session.buffers {
             if b.halves.iter().any(|p| p.is_null())
                 || b.index < 0
-                || b.index as usize >= if b.input == 1 { inputs } else { outputs }
+                || b.index as usize
+                    >= if b.input == 1 {
+                        inputs
+                    } else {
+                        hardware_outputs
+                    }
             {
                 return Err(Error::BadBuffers);
             }
@@ -380,6 +407,7 @@ impl Session {
         }
         let f = frames as usize;
         if let Some(client) = &mut client {
+            client.hardware = zeros(hardware_outputs * f)?;
             // Sparse IASIO descriptors need the highest input index, not the
             // number of descriptors. The graph still routes the full bus.
             client.input_meter_samples = lanes
