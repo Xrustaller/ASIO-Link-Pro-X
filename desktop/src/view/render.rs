@@ -180,12 +180,16 @@ fn meter_row(a: &App, g: u32) -> usize {
 pub(crate) fn meter_cells(a: &App, l: Layout, dirty: [u64; 12], mut mark: impl FnMut(Area)) {
     for g in Layout::rows(a) {
         let mut bits = dirty[meter_row(a, g)];
+        if bits == 0 {
+            continue;
+        }
+        let channels = l.channel_row(g, a);
         while bits != 0 {
             let i = bits.trailing_zeros() as u8;
-            if i >= a.count(g) {
+            if i >= channels.count {
                 break;
             }
-            mark(l.cell(Pin(g, i), a));
+            mark(channels.cell(i));
             bits &= bits - 1;
         }
     }
@@ -232,9 +236,10 @@ unsafe fn draw_channels(
                 .failed_stream
                 .is_some_and(|wdm| matches!(row, 0 | 1 | 6 | 7) || wdm && matches!(row, 2 | 3)),
         };
-        for i in 0..a.count(g) {
+        let channels = l.channel_row(g, a);
+        for i in 0..channels.count {
             let p = Pin(g, i);
-            let area = l.cell(p, a);
+            let area = channels.cell(i);
             if meters_only
                 && !RectVisible(
                     dc,
@@ -329,7 +334,7 @@ unsafe fn draw_channels(
                 bright = edge <= (top + bottom) / 2;
             }
             labels.push((area, num, bright, signal, bg, lost));
-            let (x, y) = l.dot(p, a);
+            let (x, y) = layout::connector(g, area);
             d.rect((x - 2, y - 2, x + 3, y + 3), 0x546479, 0x546479, 4)
         }
     }
@@ -596,6 +601,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
 }
 unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
     let w = l.w;
+    let grid = layout::RoutingGrid::new(l, a);
     if a.flow {
         // Keep the bus end of every hidden cable visible, keyed to its tab.
         let mut marks = [[0u8; 64]; 2];
@@ -612,8 +618,8 @@ unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
                 } else {
                     tab_color(id)
                 };
-                let start = l.dot(p, a);
-                let end = l.dot(q, a);
+                let start = grid.dot(p);
+                let end = grid.dot(q);
                 d.line(start, end, ink);
                 for (x, y) in [start, end] {
                     d.rect((x - 3, y - 3, x + 4, y + 4), ink, BG, 6);
@@ -634,39 +640,21 @@ unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
                 }
             }
         }
-    }
-    for hot in [false, true] {
+
+        // Draw the selection last without scanning every route twice.
+        let mut selected = None;
         for &r in &a.routes {
-            if hot != (a.selected == Some(r)) || !l.shown(r, a) {
+            let Some([t, u]) = grid.endpoints(r) else {
                 continue;
-            }
-            let [p, q] = ends(r);
-            let t = l.dot(p, a);
-            let u = l.dot(q, a);
-            let c = if hot {
-                0xffffff
-            } else if r.level == 0 {
-                0x607286
-            } else {
-                if matches!(r.group, 4 | 5) {
-                    tab_color(a.tab())
-                } else {
-                    tone(r.group)
-                }
             };
-            d.line(t, u, c);
-            if hot {
-                d.line((t.0 + 1, t.1), (u.0 + 1, u.1), c)
+            if Some(r) == a.selected {
+                selected = Some((r, t, u));
+            } else {
+                draw_wire(d, a, r, t, u, false);
             }
-            let radius = if hot { 5 } else { 3 };
-            for (x, y) in [t, u] {
-                d.rect(
-                    (x - radius, y - radius, x + radius + 1, y + radius + 1),
-                    c,
-                    0x202c38,
-                    radius * 2,
-                )
-            }
+        }
+        if let Some((r, t, u)) = selected {
+            draw_wire(d, a, r, t, u, true);
         }
     }
     if let Some(drag) = a.drag {
@@ -677,8 +665,33 @@ unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
         } else {
             drag.origin
         };
-        let (x, y) = l.dot(from, a);
+        let (x, y) = grid.dot(from);
         d.line((x.clamp(6, w - 6), y), drag.xy, MINT)
+    }
+}
+
+unsafe fn draw_wire(d: &mut Canvas, a: &App, r: Route, t: Pt, u: Pt, hot: bool) {
+    let c = if hot {
+        0xffffff
+    } else if r.level == 0 {
+        0x607286
+    } else if matches!(r.group, 4 | 5) {
+        tab_color(a.tab())
+    } else {
+        tone(r.group)
+    };
+    d.line(t, u, c);
+    if hot {
+        d.line((t.0 + 1, t.1), (u.0 + 1, u.1), c)
+    }
+    let radius = if hot { 5 } else { 3 };
+    for (x, y) in [t, u] {
+        d.rect(
+            (x - radius, y - radius, x + radius + 1, y + radius + 1),
+            c,
+            0x202c38,
+            radius * 2,
+        )
     }
 }
 unsafe fn draw_endpoint_hint(d: &mut Canvas, l: Layout, a: &App) {

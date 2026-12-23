@@ -1,4 +1,85 @@
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct ChannelRow {
+    pub(super) count: u8,
+    columns: i32,
+    width: i32,
+    top: i32,
+    bottom: i32,
+}
+
+impl ChannelRow {
+    pub(super) fn cell(self, channel: u8) -> Area {
+        let i = i32::from(channel);
+        let x = |k| 16 + self.width * k / self.columns;
+        (x(i) + 1, self.top, x(i + 1) - 1, self.bottom)
+    }
+
+    fn hit(self, xy: Pt) -> Option<u8> {
+        if !(self.top..self.bottom).contains(&xy.1) || !(16..16 + self.width).contains(&xy.0) {
+            return None;
+        }
+        // Every clickable pixel is strictly inside the column. Check the
+        // actual rectangle as well to reject rounded boundaries and gutters.
+        let i = ((xy.0 - 16) * self.columns / self.width) as u8;
+        (i < self.count && inside(xy, self.cell(i))).then_some(i)
+    }
+}
+
+pub(super) fn connector(group: u32, (l, t, r, b): Area) -> Pt {
+    let offset = if group == DRIVER_OUT {
+        ((r - l) / 4).min(9)
+    } else {
+        0
+    };
+    let y = if matches!(group, 3 | 5 | 6 | DRIVER_OUT) {
+        t + 5
+    } else {
+        b - 6
+    };
+    ((l + r) / 2 + offset, y)
+}
+
+// Rebuild for each draw or hit test. A device switch, resize or rack change
+// must affect visibility and both endpoints at the same time.
+pub(super) struct RoutingGrid {
+    rows: [ChannelRow; ROWS.len()],
+    auxiliary: bool,
+}
+
+impl RoutingGrid {
+    pub(super) fn new(layout: Layout, a: &App) -> Self {
+        Self {
+            rows: ROWS.map(|g| layout.channel_row(g, a)),
+            auxiliary: a.preview.is_none() && a.tab_visible(a.tab()),
+        }
+    }
+
+    fn row(&self, group: u32) -> ChannelRow {
+        self.rows[row_index(group)]
+    }
+
+    pub(super) fn dot(&self, p: Pin) -> Pt {
+        connector(p.0, self.row(p.0).cell(p.1))
+    }
+
+    pub(super) fn endpoints(&self, route: Route) -> Option<[Pt; 2]> {
+        if !self.auxiliary && matches!(route.group, 4 | 5) {
+            return None;
+        }
+        let pins = ends(route);
+        if pins.iter().any(|p| p.1 >= self.row(p.0).count) {
+            return None;
+        }
+        Some(pins.map(|p| self.dot(p)))
+    }
+}
+
+fn row_index(group: u32) -> usize {
+    ROWS.iter().position(|&g| g == group).unwrap()
+}
+
 impl Layout {
     pub(crate) fn for_client(w: i32, h: i32, dpi: i32) -> Self {
         let scale = dpi.max(96);
@@ -32,7 +113,7 @@ impl Layout {
             + bar * i32::from(i >= 6)
     }
     pub(crate) fn row(self, g: u32, a: &App) -> (i32, i32) {
-        let i = ROWS.iter().position(|&x| x == g).unwrap() as i32;
+        let i = row_index(g) as i32;
         let strip = i == 5 && a.prefs.tabs().next().is_some();
         (self.top(i, a), self.top(i + 1, a) - 40 * i32::from(strip))
     }
@@ -43,73 +124,56 @@ impl Layout {
     pub(super) fn x(self, i: i32) -> i32 {
         16 + (self.w - 32) * i / 32
     }
-    pub(crate) fn cell(self, p: Pin, a: &App) -> Area {
-        let i = p.1 as i32;
-        let n = match p.0 {
+    pub(super) fn channel_row(self, g: u32, a: &App) -> ChannelRow {
+        let count = a.count(g);
+        let columns = match g {
             2 | 3 => 32,
             4 | 5 if a.tab() != 6 => 32,
-            1 | DRIVER_OUT => a.count(p.0).max(a.channels as u8).max(16),
-            _ => a.count(p.0).max(8),
+            1 | DRIVER_OUT => count.max(a.channels as u8).max(16),
+            _ => count.max(8),
         };
-        let x = |k| 16 + (self.w - 32) * k / i32::from(n);
-        let (y, z) = self.row(p.0, a);
-        (
-            x(i) + 1,
-            y + 25,
-            x(i + 1) - 1,
-            z - if matches!(p.0, 2 | 3) { 32 } else { 6 },
-        )
+        let (y, z) = self.row(g, a);
+        ChannelRow {
+            count,
+            columns: i32::from(columns),
+            width: self.w - 32,
+            top: y + 25,
+            bottom: z - if matches!(g, 2 | 3) { 32 } else { 6 },
+        }
     }
-    pub(super) fn dot(self, p: Pin, a: &App) -> Pt {
-        let (l, t, r, b) = self.cell(p, a);
-        (
-            (l + r) / 2
-                + if p.0 == DRIVER_OUT {
-                    ((r - l) / 4).min(9)
-                } else {
-                    0
-                },
-            if matches!(p.0, 3 | 5 | 6 | DRIVER_OUT) {
-                t + 5
-            } else {
-                b - 6
-            },
-        )
+    pub(crate) fn cell(self, p: Pin, a: &App) -> Area {
+        self.channel_row(p.0, a).cell(p.1)
     }
     pub fn pin(self, xy: Pt, a: &App) -> Option<Pin> {
-        for g in Layout::rows(a) {
-            if a.preview.is_some() && matches!(g, 4 | 5) {
-                continue;
-            }
-            for i in 0..a.count(g) {
-                let p = Pin(g, i);
-                if inside(xy, self.cell(p, a)) {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-    pub(super) fn shown(self, r: Route, a: &App) -> bool {
-        a.flow
-            && !((a.preview.is_some() || !a.tab_visible(a.tab())) && matches!(r.group, 4 | 5))
-            && ends(r).iter().all(|p| p.1 < a.count(p.0))
+        Layout::rows(a)
+            .filter(|g| a.preview.is_none() || !matches!(g, 4 | 5))
+            .find_map(|g| self.channel_row(g, a).hit(xy).map(|i| Pin(g, i)))
     }
     pub fn wire(self, xy: Pt, a: &App) -> Option<(Route, Pin)> {
+        const RADIUS: i32 = 5;
+        if !a.flow || a.routes.is_empty() {
+            return None;
+        }
+        let grid = RoutingGrid::new(self, a);
         let mut best = None;
-        let mut distance = 5.0;
+        let mut distance = f64::from(RADIUS);
         for &r in &a.routes {
-            if !self.shown(r, a) {
+            let Some([(x, y), (u, v)]) = grid.endpoints(r) else {
+                continue;
+            };
+            if xy.0 <= x.min(u) - RADIUS
+                || xy.0 >= x.max(u) + RADIUS
+                || xy.1 <= y.min(v) - RADIUS
+                || xy.1 >= y.max(v) + RADIUS
+            {
                 continue;
             }
-            let [p, q] = ends(r);
-            let (x, y) = self.dot(p, a);
-            let (u, v) = self.dot(q, a);
             let (dx, dy) = ((u - x) as f64, (v - y) as f64);
             let (mx, my) = ((xy.0 - x) as f64, (xy.1 - y) as f64);
             let t = ((mx * dx + my * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
             let d = (mx - t * dx).hypot(my - t * dy);
-            if d < distance || (Some(r) == a.selected && d < 5.) {
+            if d < distance || (Some(r) == a.selected && d < f64::from(RADIUS)) {
+                let [p, q] = ends(r);
                 best = Some((r, if t < 0.5 { p } else { q }));
                 distance = d;
                 if Some(r) == a.selected {
@@ -326,5 +390,80 @@ impl Layout {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_testing_matches_drawn_channels_including_gutters() {
+        let mut a = App::new();
+        a.prefs.network = true;
+        a.prefs.looper = true;
+        for (width, height, dpi, channels, preview) in [
+            (924, 531, 96, 32, None),
+            (1777, 1073, 144, 64, None),
+            (1183, 707, 96, 64, Some(6)),
+        ] {
+            let layout = Layout::for_client(width, height, dpi);
+            a.channels = channels;
+            a.prefs.inputs = channels;
+            a.prefs.outputs = channels / 2;
+            a.preview = preview;
+            for g in Layout::rows(&a) {
+                let (_, top, _, bottom) = layout.cell(Pin(g, 0), &a);
+                let mut expected = vec![None; layout.w as usize];
+                if preview.is_none() || !matches!(g, 4 | 5) {
+                    for i in 0..a.count(g) {
+                        let p = Pin(g, i);
+                        let (l, _, r, _) = layout.cell(p, &a);
+                        expected[l as usize..r as usize].fill(Some(p));
+                    }
+                }
+                for (x, pin) in expected.into_iter().enumerate() {
+                    for (y, hit) in [
+                        (top - 1, None),
+                        (top, pin),
+                        (bottom - 1, pin),
+                        (bottom, None),
+                    ] {
+                        assert_eq!(layout.pin((x as i32, y), &a), hit, "group {g}, {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_wire_wins_at_a_crossing_and_hidden_routes_are_ignored() {
+        let mut a = App::new();
+        let layout = Layout { w: 1184, h: 704 };
+        let left = Route {
+            group: DRIVER_OUT,
+            bank: 1,
+            row: 0,
+            column: 1,
+            level: 256,
+        };
+        let right = Route {
+            row: 1,
+            column: 0,
+            ..left
+        };
+        a.routes = vec![left, right];
+        let grid = RoutingGrid::new(layout, &a);
+        let [(x, y), (u, v)] = grid.endpoints(left).unwrap();
+        let cross = ((x + u) / 2, (y + v) / 2);
+        for route in [left, right] {
+            a.selected = Some(route);
+            assert_eq!(layout.wire(cross, &a).unwrap().0, route);
+            for pin in ends(route) {
+                assert_eq!(layout.wire(grid.dot(pin), &a), Some((route, pin)));
+            }
+        }
+        a.flow = false;
+        assert_eq!(layout.wire(cross, &a), None);
     }
 }
