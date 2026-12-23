@@ -13,7 +13,7 @@
 **Xrustaller** developed the Rust port with assistance from **GPT-6.3 Astra**. The original ASIO Link Pro was developed by John Shield / O Deus Audio.
 
 ![ASIO Link Pro X with 32 channels and the NETWORK tab open](docs/routing.png)
-*Example routes in v0.4.0. New profiles start with no connections.*
+*Example routing. New profiles start with no connections.*
 
 ## Features
 
@@ -43,7 +43,15 @@
 | **● / ■** | Click the red circle to record FLAC. Click the square on the red button to stop recording. |
 | **DAW** | The host controls the audio session. Release the driver in the DAW to stop ASIO. |
 
-With 64 inputs and outputs selected, all channels fit in a single view. Labels retain a minimum font size in compact windows. The audio interface driver determines how many physical inputs appear in **ASIO DRIVER IN**.
+With 64 inputs and outputs selected, all channels fit in a single view. Labels retain a minimum font size in compact windows. The audio interface driver determines the channel counts for **ASIO DRIVER IN** and **ASIO DRIVER OUT**.
+
+### Hardware outputs
+
+**ASIO HOST OUT** shows DAW returns and any signals routed into the output mix. To hear the DAW in a new profile, connect **ASIO HOST OUT 1/2** to **ASIO DRIVER OUT 1/2**. For direct monitoring, connect **ASIO HOST IN MIX** to **ASIO DRIVER OUT**. If the DAW also returns the same signal, the two paths add together.
+
+**ASIOVADPRO MIX OUT** works independently of the hardware outputs. For example, you can route **HOST IN 15/16** to **MIX OUT 5/6** with the speakers disconnected.
+
+Older OAS profiles and ALP sessions open with 1:1 hardware connections. Files retain their original format until you edit those connections. On the first in-place save in the extended format, the app keeps a backup alongside the file (for example, `PATCH.OAS.bak`). The new routes are stored in the profile itself. To use an older version of the app, restore a copy of the backup with the `.bak` suffix removed.
 
 <details>
 <summary>64 inputs and 64 outputs under DAW control</summary>
