@@ -154,7 +154,94 @@ fn snapshot<const KIND: i32>(width: usize, usage: BufferUse, embedded: bool) -> 
     })
 }
 
+// Speakers 08 -> HOST IN 15/16 -> MIX 03, with or without a DAW return.
+// Inspect the PCM sent to the driver, independent of the UI meters.
+fn host_to_mix(embedded: bool) {
+    with_stereo::<19, _>(32, BufferUse::Mixer, true, |stream, device| {
+        let mut profile = Profile::empty();
+        for side in 0..2 {
+            for (group, bank, row, column) in [
+                (2, 0, 14 + side, 14 + side),
+                (3, 0, 4 + side, 14 + side),
+                (3, 1, 4 + side, 8 + side),
+            ] {
+                profile
+                    .set(Route {
+                        group,
+                        bank,
+                        row,
+                        column,
+                        level: 256,
+                    })
+                    .unwrap();
+            }
+        }
+        stream.update(profile).unwrap();
+        let key = stream.add_daw(500).unwrap();
+        let mut daw = multi::Remote::reserve(key, N, F, 48000., &routes(N)).unwrap();
+        // OUT 09/10 are outside the two hardware outputs. Test silence,
+        // a crossfeed, then partial cancellation on the original side.
+        const BLOCKS: usize = 6;
+        let render = |step: usize, input: &[f64], out: &mut [f64]| {
+            let side = step % 2;
+            let sample = input[(14 + side) * F];
+            match step {
+                2 | 3 => out[(9 - side) * F] = 0.25 * sample,
+                4 | 5 => out[(8 + side) * F] = -0.25 * sample,
+                _ => {}
+            }
+        };
+        if embedded {
+            let mut step = 0;
+            assert!(daw.bind_embedded(move |_, input, out| {
+                render(step, input, out);
+                step += 1;
+                true
+            }));
+        }
+        daw.enable().unwrap();
+        std::thread::scope(|scope| {
+            if !embedded {
+                scope.spawn(move || {
+                    for step in 0..BLOCKS {
+                        assert!(daw
+                            .process(|_, input, out| render(step, input, out))
+                            .unwrap());
+                    }
+                });
+            }
+            for step in 0..BLOCKS {
+                let side = step % 2;
+                SPEAKER.set(14 + side);
+                CAPTURE.set(None);
+                unsafe { ((*device.callback).switch)(side as i32, 1) };
+                let pcm = CAPTURE.take().unwrap();
+                let mut expected = [0.; N];
+                expected[4 + side] = if step >= 4 { 0.75 } else { 1. };
+                if matches!(step, 2 | 3) {
+                    expected[5 - side] = 0.25;
+                }
+                for (i, sample) in pcm.into_iter().enumerate() {
+                    assert!(
+                        (sample - expected[i]).abs() < 0.0001,
+                        "MIX {} step {step}: {sample} vs {}",
+                        i + 1,
+                        expected[i]
+                    );
+                }
+                for output in &device.samples[N..N + 2] {
+                    assert!(unsafe { &*output[side].get() }.iter().all(|&x| x == 0.));
+                }
+            }
+        });
+        SPEAKER.set(N);
+        assert_eq!(stream.poll().unwrap().timing.missed, 0);
+    });
+}
+
 pub(super) fn compare_paths() {
+    host_to_mix(false);
+    host_to_mix(true);
     fn compare<const KIND: i32>(width: usize) {
         for embedded in [false, true] {
             let buffered = snapshot::<KIND>(width, BufferUse::Client, embedded);
