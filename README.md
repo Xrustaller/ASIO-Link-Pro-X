@@ -47,9 +47,9 @@ With 64 inputs and outputs selected, all channels fit in a single view. Labels r
 
 ### Hardware outputs
 
-**ASIO HOST OUT** shows DAW returns and any signals routed into the output mix. To hear the DAW in a new profile, connect **ASIO HOST OUT 1/2** to **ASIO DRIVER OUT 1/2**. For direct monitoring, connect **ASIO HOST IN MIX** to **ASIO DRIVER OUT**. If the DAW also returns the same signal, the two paths add together.
+**ASIO HOST OUT** shows DAW returns and any signals routed into the output mix. To hear the DAW in a new profile, connect **ASIO HOST OUT 1/2** to **ASIO DRIVER OUT 1/2**. For direct monitoring, connect **ASIO HOST IN** to **ASIO DRIVER OUT**. If the DAW also returns the same signal, the two paths add together.
 
-**ASIOVADPRO MIX OUT** works independently of the hardware outputs. For example, you can route **HOST IN 15/16** to **MIX OUT 5/6** with the speakers disconnected.
+**ASIOVADPRO MIX OUT** works independently of the hardware outputs. For example, in the 16 × 2 layout you can route **ASIO HOST IN 15/16** to channels **1/2** of **ASIOVADPRO MIX OUT 03** with the speakers disconnected.
 
 Older OAS profiles and ALP sessions open with 1:1 hardware connections. Files retain their original format until you edit those connections. On the first in-place save in the extended format, the app keeps a backup alongside the file (for example, `PATCH.OAS.bak`). The new routes are stored in the profile itself. To use an older version of the app, restore a copy of the backup with the `.bak` suffix removed.
 
