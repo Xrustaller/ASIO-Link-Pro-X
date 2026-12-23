@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "asio-desktop"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "asio-link-core",
  "asio-link-host",
@@ -13,14 +13,14 @@ dependencies = [
 
 [[package]]
 name = "asio-link-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "asio-link-driver"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "asio-desktop",
  "asio-link-core",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "asio-link-host"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "asio-link-core",
  "cc",

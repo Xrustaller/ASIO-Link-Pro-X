@@ -1,4 +1,4 @@
-# ASIO Link Pro X
+# ASIO Link Pro X v0.7.0
 
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -78,9 +78,9 @@ In embedded mode a driver crash can also close the DAW. Stop recordings and save
 
 ## ASIOVADPRO and upgrades
 
-When upgrading from v0.4.0, select **Reinstall the ASIOVADPRO driver** to install the driver. Leaving it unchecked preserves the current Windows driver configuration.
+To keep your current driver and channel layout, leave **Reinstall the ASIOVADPRO driver** unchecked. To switch between **16 × 2** and **4 × 8**, select this option and choose the new layout. Setup recreates the virtual devices and checks their channel counts.
 
-Starting with v0.4.1, the installer includes both ASIOVADPRO versions. **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.
+The [v0.7.0 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.7.0) includes both ASIOVADPRO versions. **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.
 
 **Reset ASIO Link Pro X settings** is optional. It backs up preferences under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and resets startup settings and DAW selections. Profile files and recordings are kept.
 
