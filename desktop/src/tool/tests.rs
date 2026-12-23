@@ -1,4 +1,63 @@
 use super::*;
+
+#[test]
+fn checkbox_contrast() {
+    use windows::Win32::UI::Controls::SetWindowTheme;
+
+    // Use the real menu without initializing a driver or loading user preferences.
+    unsafe extern "system" fn themed(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        theme::handle(w, msg, wp, lp).unwrap_or(0)
+    }
+
+    unsafe {
+        let previous = STATE.replace(Some(App::new()));
+        let data = layout::template();
+        STATE.set(previous);
+        let menu =
+            CreateDialogIndirectParamW(None, data.as_ptr().cast(), None, Some(themed), LPARAM(0))
+                .unwrap();
+        let child = GetDlgItem(Some(menu), 33).unwrap();
+        let mut r = RECT::default();
+        GetClientRect(child, &mut r).unwrap();
+        let screen = GetDC(Some(child));
+        let surface = Surface::new(screen, r.right, r.bottom).unwrap();
+        ReleaseDC(Some(child), screen);
+        let dc = surface.dc;
+        // A light Windows button theme can override WM_CTLCOLORSTATIC.
+        let _ = SetWindowTheme(child, w!("Explorer"), PCWSTR::null());
+        for (enabled, on) in [(true, false), (true, true), (false, true), (false, false)] {
+            let _ = EnableWindow(child, enabled);
+            check(menu, 33, on);
+            let _ = PatBlt(dc, 0, 0, r.right, r.bottom, BLACKNESS);
+            SendMessageW(
+                child,
+                WM_PRINTCLIENT,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM(PRF_CLIENT as isize)),
+            );
+            let green = |x, y| (GetPixel(dc, x, y).0 >> 8) & 255;
+            let background = green(r.right - 1, 0);
+            let mut peak = 0;
+            // Sample only the label, excluding the box and any focus outline.
+            for y in 2..r.bottom - 2 {
+                for x in r.bottom + 2..r.right.min(r.bottom * 6) {
+                    peak = peak.max(green(x, y));
+                }
+            }
+            assert!(
+                peak >= background + if enabled { 170 } else { 95 },
+                "low contrast: enabled={enabled} checked={on} background={background} peak={peak}"
+            );
+        }
+        let _ = EnableWindow(child, true);
+        send(menu, 33, BM_CLICK, 0, 0);
+        assert!(checked(menu, 33));
+        send(menu, 33, BM_CLICK, 0, 0);
+        assert!(!checked(menu, 33));
+        DestroyWindow(menu).unwrap();
+    }
+}
+
 pub unsafe fn choose_test_driver(main: HWND, index: usize) {
     let w = create(main).unwrap();
     assert!(IsWindowEnabled(GetDlgItem(Some(w), 10).unwrap()).as_bool());

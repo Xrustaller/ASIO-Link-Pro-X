@@ -3,8 +3,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::{
     Graphics::Dwm::*,
     UI::Controls::{
-        SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
-        ODT_BUTTON, ODT_COMBOBOX, ODT_MENU,
+        SetWindowTheme, BST_CHECKED, BST_HOT, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED,
+        ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX, ODT_MENU,
     },
 };
 const PANEL: u32 = 0x151d29;
@@ -304,8 +304,12 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
             caption(w);
             for id in 1..=102 {
                 if let Ok(child) = GetDlgItem(Some(w), id) {
-                    if (10..=15).contains(&id) {
-                        let _ = SetWindowSubclass(child, Some(combo), 1, 0);
+                    let checkbox = GetWindowLongW(child, GWL_STYLE) & BS_TYPEMASK
+                        == BS_AUTOCHECKBOX
+                        && SendMessageW(child, WM_GETDLGCODE, None, None).0 as u32 & DLGC_BUTTON
+                            != 0;
+                    if checkbox || (10..=15).contains(&id) {
+                        let _ = SetWindowSubclass(child, Some(field), 1, usize::from(checkbox));
                     }
                     let _ = SetWindowTheme(child, w!("DarkMode_Explorer"), PCWSTR::null());
                 }
@@ -367,17 +371,75 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
     }
 }
 
-unsafe extern "system" fn combo(
+// Keep the native auto-checkbox for input, accessibility and BM_* state.
+// Themed buttons can ignore WM_CTLCOLORSTATIC and draw black text on PANEL.
+unsafe fn draw_check(w: HWND, dc: HDC, r: &mut RECT, enabled: bool) {
+    let state = SendMessageW(w, BM_GETSTATE, None, None).0 as u32;
+    let checked = state & BST_CHECKED.0 != 0;
+    let pressed = state & BST_PUSHED != 0;
+    let accent = if !enabled {
+        DIM
+    } else if pressed {
+        TEXT
+    } else {
+        MINT
+    };
+    let border = if enabled && state & BST_FOCUS != 0 {
+        TEXT
+    } else if checked || state & (BST_PUSHED | BST_HOT) != 0 {
+        accent
+    } else if enabled {
+        DIM
+    } else {
+        0x536377
+    };
+    let size = scale(w, 13).min(r.bottom).min(r.right);
+    let top = (r.bottom - size) / 2;
+    let radius = scale(w, 5);
+    let fill = if checked {
+        accent
+    } else if pressed {
+        ACTIVE
+    } else {
+        FIELD
+    };
+    let _ = SetDCPenColor(dc, color(border));
+    let _ = SetDCBrushColor(dc, color(fill));
+    let _ = RoundRect(dc, 0, top, size, top + size, radius, radius);
+    if checked {
+        let point = |x, y| POINT {
+            x: x * size / 13,
+            y: top + y * size / 13,
+        };
+        let _ = SetDCPenColor(dc, color(BG));
+        let _ = SetDCBrushColor(dc, color(BG));
+        let _ = Polygon(
+            dc,
+            &[
+                point(2, 6),
+                point(3, 5),
+                point(5, 7),
+                point(10, 2),
+                point(11, 3),
+                point(5, 9),
+            ],
+        );
+    }
+    r.left += size + scale(w, 4);
+}
+
+unsafe extern "system" fn field(
     w: HWND,
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
     id: usize,
-    _: usize,
+    is_checkbox: usize,
 ) -> LRESULT {
+    let checkbox = is_checkbox != 0;
     match msg {
         WM_NCDESTROY => {
-            let _ = RemoveWindowSubclass(w, Some(combo), id);
+            let _ = RemoveWindowSubclass(w, Some(field), id);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PRINT | WM_PRINTCLIENT | WM_PAINT => {
@@ -394,24 +456,28 @@ unsafe extern "system" fn combo(
             let _ = SelectObject(dc, GetStockObject(DC_PEN));
             let _ = SetDCBrushColor(dc, color(PANEL));
             FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
-            let _ = SetDCBrushColor(dc, color(FIELD));
-            let _ = SetDCPenColor(dc, color(if GetFocus() == w { MINT } else { 0x35485c }));
-            let _ = RoundRect(dc, 0, 0, r.right, r.bottom, 6, 6);
+            let enabled = IsWindowEnabled(w).as_bool();
+            if checkbox {
+                draw_check(w, dc, &mut r, enabled);
+            } else {
+                let _ = SetDCBrushColor(dc, color(FIELD));
+                let _ = SetDCPenColor(dc, color(if GetFocus() == w { MINT } else { 0x35485c }));
+                let _ = RoundRect(dc, 0, 0, r.right, r.bottom, 6, 6);
+                r.left = scale(w, 7);
+                r.right -= scale(w, 21);
+                let x = r.right + scale(w, 10);
+                let y = r.bottom / 2;
+                let _ = SetDCPenColor(dc, color(DIM));
+                let _ = MoveToEx(dc, x - 4, y - 2, None);
+                let _ = LineTo(dc, x, y + 2);
+                let _ = LineTo(dc, x + 5, y - 3);
+            }
             let font = SendMessageW(w, WM_GETFONT, None, None);
             let _ = SelectObject(dc, HFONT(font.0 as _).into());
             let _ = SetBkMode(dc, TRANSPARENT);
-            let _ = SetTextColor(
-                dc,
-                color(if IsWindowEnabled(w).as_bool() {
-                    TEXT
-                } else {
-                    DIM
-                }),
-            );
+            let _ = SetTextColor(dc, color(if enabled { TEXT } else { DIM }));
             let mut label = [0u16; 512];
             let n = GetWindowTextW(w, &mut label) as usize;
-            r.left = scale(w, 7);
-            r.right -= scale(w, 21);
             if n > 0 {
                 DrawTextW(
                     dc,
@@ -420,12 +486,6 @@ unsafe extern "system" fn combo(
                     DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
             }
-            let x = r.right + scale(w, 10);
-            let y = r.bottom / 2;
-            let _ = SetDCPenColor(dc, color(DIM));
-            let _ = MoveToEx(dc, x - 4, y - 2, None);
-            let _ = LineTo(dc, x, y + 2);
-            let _ = LineTo(dc, x + 5, y - 3);
             let _ = RestoreDC(dc, saved);
             if msg == WM_PAINT {
                 let _ = EndPaint(w, &ps);
@@ -440,6 +500,10 @@ unsafe extern "system" fn combo(
         WM_SETFOCUS
             | WM_KILLFOCUS
             | CB_SETCURSEL
+            | BM_SETCHECK
+            | BM_SETSTATE
+            | WM_SETTEXT
+            | WM_THEMECHANGED
             | WM_ENABLE
             | WM_KEYDOWN
             | WM_LBUTTONUP
