@@ -193,6 +193,35 @@ fn hover_matches_control_bounds_and_save_state() {
 }
 
 #[test]
+#[ignore = "isolated channel and wire hit testing benchmark"]
+fn measure_routing_hits() {
+    use std::{hint::black_box, time::Instant};
+    let mut a = App::example();
+    let layout = Layout { w: 1183, h: 707 };
+    for width in [32, 64] {
+        a.channels = width;
+        for wires in [false, true] {
+            let mut times = [0; 7];
+            for t in &mut times {
+                let start = Instant::now();
+                for i in 0..4096 {
+                    let point = (i * 13 % layout.w, i * 7 % layout.h);
+                    if wires {
+                        black_box(layout.wire(point, black_box(&a)));
+                    } else {
+                        black_box(layout.pin(point, black_box(&a)));
+                    }
+                }
+                *t = start.elapsed().as_nanos() / 4096;
+            }
+            times.sort_unstable();
+            let kind = if wires { "wire" } else { "pin" };
+            println!("hits-{width}-{kind} {} ns/hit", times[3]);
+        }
+    }
+}
+
+#[test]
 #[ignore = "isolated control hit testing benchmark"]
 fn measure_hover() {
     use std::{hint::black_box, time::Instant};

@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+#[ignore = "isolated saved profile comparison benchmark"]
+fn measure_saved_profile() {
+    use std::{hint::black_box, time::Instant};
+    let mut a = App::new();
+    a.show_pair(6).unwrap();
+    a.show_pair(8).unwrap();
+    a.saved = a.encode(false).unwrap();
+    for rack in [4, 6, 8] {
+        a.show_pair(rack).unwrap();
+        assert!(!a.dirty());
+        let mut times = [0; 7];
+        for time in &mut times {
+            let start = Instant::now();
+            for _ in 0..512 {
+                black_box(black_box(&a).dirty());
+            }
+            *time = start.elapsed().as_nanos() / 512;
+        }
+        times.sort_unstable();
+        println!("saved-{rack} {} ns/check", times[3]);
+    }
+}
+
+#[test]
 fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
     use std::fs;
     for ext in ["oas", "alp"] {

@@ -342,6 +342,67 @@ pub(super) fn compare_paths() {
     compare::<20>(2);
 }
 
+fn output_route(bank: u8, row: u8, column: u8, level: i32) -> Route {
+    Route {
+        group: asio_link_core::oas::DRIVER_OUT,
+        bank,
+        row,
+        column,
+        level,
+    }
+}
+
+#[test]
+#[ignore = "isolated physical output callback timing"]
+fn measure_output_routes() {
+    fn measure(stream: &Standalone, device: &Device, physical: usize) {
+        let legacy = routes(N);
+        let mut direct = legacy.clone();
+        direct.set(output_route(1, 0, 0, 256)).unwrap();
+        let mut mixed = direct.clone();
+        mixed.set(output_route(0, 1, 0, 128)).unwrap();
+        let mut muted = legacy.clone();
+        for i in 0..64 {
+            muted.set(output_route(1, i, i, -1)).unwrap();
+        }
+        stream.test_signal(false, true).unwrap();
+        for samples in &device.samples[..physical] {
+            for half in samples {
+                // This thread drives both buffer halves synchronously.
+                unsafe { (&mut *half.get()).fill(0.25) };
+            }
+        }
+        for (name, profile, expected) in [
+            ("legacy", legacy, 0.25),
+            ("direct", direct, 0.25),
+            ("mixed", mixed, 0.375),
+            ("muted", muted, 0.),
+        ] {
+            stream.update_from(&profile).unwrap();
+            let block = |half| unsafe { ((*device.callback).switch)(half, 1) };
+            block(0);
+            assert_eq!(unsafe { (&*device.samples[N + 1][0].get())[0] }, expected);
+            let mut times = [0; 9];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for i in 0..128 {
+                    block(i % 2);
+                }
+                *time = start.elapsed().as_nanos() / 128;
+            }
+            times.sort_unstable();
+            println!("outputs-{physical}-{name} {} ns/block", times[4]);
+        }
+    }
+    with_stereo::<19, _>(N, BufferUse::Mixer, false, |s, d| measure(s, d, 2));
+    let (_table, device) = simulated_device(48000, F);
+    unsafe {
+        let bridge = Bridge::new(device.get().cast(), routes(N), N).unwrap();
+        let stream = Standalone::open(bridge, null_mut()).unwrap();
+        measure(&stream, &*device.get(), N);
+    }
+}
+
 #[test]
 #[ignore = "isolated control versus mixer timing"]
 fn measure_desktop_mixer() {
