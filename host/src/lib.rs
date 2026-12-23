@@ -143,6 +143,12 @@ impl Graph {
         for l in self.lanes.iter().filter(|l| !l.input) {
             let n = l.index * self.frames;
             let raw = std::slice::from_raw_parts_mut(l.halves[half], self.frames * l.codec.stride);
+            if n >= hardware.len() {
+                // Every supported ASIO format encodes positive zero as zero
+                // bytes. Clear the actual driver half, including on hot mute.
+                raw.fill(0);
+                continue;
+            }
             match l.codec.encode_device(&hardware[n..n + self.frames], raw) {
                 Ok(peak) => overload |= peak,
                 Err(_) => return,

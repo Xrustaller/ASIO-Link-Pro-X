@@ -1,5 +1,5 @@
 use super::*;
-use asio_link_core::oas::{Profile, DRIVER_OUT};
+use asio_link_core::oas::Profile;
 use asio_link_core::{
     wdm::{Bus, Delays, Outcome, Routing},
     LegacyDeviceLayout,
@@ -105,30 +105,14 @@ impl CallbackClock {
     }
 }
 
-struct HardwareRoutes {
-    host_in: Matrix,
-    host_out: Matrix,
-}
-impl HardwareRoutes {
-    fn prepare(profile: &Profile) -> Result<Option<Self>> {
-        if profile.legacy_outputs() {
-            return Ok(None);
-        }
-        let bank = |k| {
-            Matrix::from_profile(profile, DRIVER_OUT, k, true).map_err(|_| Error::InvalidConfig)
-        };
-        Ok(Some(Self {
-            host_in: bank(0)?,
-            host_out: bank(1)?,
-        }))
-    }
-}
+mod hardware;
+use hardware::HardwareRoutes;
 
 pub(super) struct Client {
     pub channels: Vec<ClientChannel>,
     pub(super) input_meter_samples: usize,
     pub(super) buffer_use: BufferUse,
-    hardware_routes: Option<HardwareRoutes>,
+    hardware_routes: HardwareRoutes,
     pub(super) hardware: Vec<f64>,
     input: Matrix,
     mix: Vec<f64>,
