@@ -645,5 +645,7 @@ mod tests {
     }
 }
 
+mod installed;
+pub use installed::verify_installed_layout;
 mod policy;
 pub use policy::{PolicySession, WaveTone};

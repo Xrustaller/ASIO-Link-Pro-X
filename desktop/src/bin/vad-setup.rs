@@ -55,16 +55,34 @@ unsafe fn existing() -> windows::core::Result<Option<(Set, SP_DEVINFO_DATA)>> {
     }
     Ok(found.map(|dev| (set, dev)))
 }
-unsafe fn register() -> windows::core::Result<(Set, SP_DEVINFO_DATA)> {
+fn root_instance(id: &str) -> bool {
+    let mut parts = id.split('\\');
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-&*".contains(&c))
+    };
+    parts.next().is_some_and(|s| s.eq_ignore_ascii_case("ROOT"))
+        && parts.next().is_some_and(valid)
+        && parts.next().is_some_and(valid)
+        && parts.next().is_none()
+}
+
+unsafe fn register(previous: Option<&str>) -> windows::core::Result<(Set, SP_DEVINFO_DATA)> {
+    let (name, flags) = match previous {
+        Some(id) if root_instance(id) => (HSTRING::from(id), SETUP_DI_DEVICE_CREATION_FLAGS(0)),
+        Some(_) => return Err(windows::Win32::Foundation::ERROR_INVALID_DATA.into()),
+        None => (HSTRING::from("MEDIA"), DICD_GENERATE_ID),
+    };
     let set = Set(SetupDiCreateDeviceInfoList(Some(&MEDIA), None)?);
     let mut dev = info();
     SetupDiCreateDeviceInfoW(
         set.0,
-        w!("MEDIA"),
+        &name,
         &MEDIA,
         PCWSTR::null(),
         None,
-        DICD_GENERATE_ID,
+        flags,
         Some(&mut dev),
     )?;
     let ids: Vec<u8> = "*ASIOVADPRO\0\0"
@@ -122,7 +140,20 @@ unsafe fn store_inf(name: &str) -> windows::core::Result<HSTRING> {
     ))
 }
 
-unsafe fn update(inf: &HSTRING) -> windows::core::Result<i32> {
+// A forced INF update alone can leave the old per-endpoint channel formats
+// in MMDevice. Remove the device tree, but retain its package for rollback.
+unsafe fn remove_tree(set: Set, dev: SP_DEVINFO_DATA) -> windows::core::Result<()> {
+    let mut reboot = BOOL(0);
+    DiUninstallDevice(Default::default(), set.0, &dev, 0, Some(&mut reboot))?;
+    drop(set);
+    if reboot.as_bool() {
+        // Removal is pending, so the new driver has NOT been installed.
+        return Err(windows::Win32::Foundation::ERROR_SUCCESS_RESTART_REQUIRED.into());
+    }
+    Ok(())
+}
+
+unsafe fn update(inf: &HSTRING, id: &str, verify_endpoints: bool) -> windows::core::Result<i32> {
     let mut reboot = BOOL(0);
     UpdateDriverForPlugAndPlayDevicesW(
         None,
@@ -135,7 +166,10 @@ unsafe fn update(inf: &HSTRING) -> windows::core::Result<i32> {
         return Ok(3010);
     }
     for _ in 0..30 {
-        if let Some((_set, dev)) = existing()? {
+        if let Some((set, dev)) = existing()? {
+            if instance(&set, &dev)? != id {
+                return Ok(1168);
+            }
             let mut status = CM_DEVNODE_STATUS_FLAGS(0);
             let mut problem = CM_PROB(0);
             if CM_Get_DevNode_Status(&mut status, &mut problem, dev.DevInst, 0) == CR_SUCCESS {
@@ -146,6 +180,19 @@ unsafe fn update(inf: &HSTRING) -> windows::core::Result<i32> {
                     return Ok(3010);
                 }
                 if status.0 & (DN_STARTED.0 | DN_HAS_PROBLEM.0) == DN_STARTED.0 {
+                    let active = store_inf(&driver_inf(&set, &dev)?)?;
+                    let read = |path: &HSTRING| std::fs::read(path.to_os_string());
+                    if !matches!((read(inf), read(&active)), (Ok(expected), Ok(bound)) if expected == bound)
+                    {
+                        return Ok(13);
+                    }
+                    if verify_endpoints
+                        && !asio_link_host::vad::configured_layout().is_ok_and(|layout| {
+                            asio_link_host::warm::verify_installed_layout(id, layout)
+                        })
+                    {
+                        return Ok(21);
+                    }
                     return Ok(0);
                 }
             }
@@ -164,17 +211,25 @@ unsafe fn rollback(state: &std::path::Path) -> windows::core::Result<i32> {
     let Some((id, old)) = data.split_once('\n') else {
         return Ok(13);
     };
-    let Some((set, mut dev)) = existing()? else {
-        return Ok(if old == "new" { 0 } else { 1168 });
+    let previous = if old == "new" {
+        None
+    } else {
+        Some(store_inf(old)?)
     };
-    if instance(&set, &dev)? != id {
-        return Ok(1168);
+    if let Some((set, dev)) = existing()? {
+        if instance(&set, &dev)? != id {
+            return Ok(1168);
+        }
+        if driver_inf(&set, &dev).is_ok_and(|name| name.eq_ignore_ascii_case(old)) {
+            return Ok(0);
+        }
+        remove_tree(set, dev)?;
     }
-    if old == "new" {
-        SetupDiRemoveDevice(set.0, &mut dev).ok()?;
+    let Some(inf) = previous else {
         return Ok(0);
-    }
-    let code = update(&store_inf(old)?)?;
+    };
+    register(Some(id))?;
+    let code = update(&inf, id, true)?;
     if code == 0 {
         let Some((set, dev)) = existing()? else {
             return Ok(1168);
@@ -187,31 +242,35 @@ unsafe fn rollback(state: &std::path::Path) -> windows::core::Result<i32> {
 }
 
 unsafe fn install(inf: &HSTRING, state: Option<&std::path::Path>) -> windows::core::Result<i32> {
-    let (set, mut dev, old) = if let Some((set, dev)) = existing()? {
-        let old = if state.is_some() {
-            let name = driver_inf(&set, &dev)?;
-            store_inf(&name)?;
-            name
-        } else {
-            String::new()
-        };
-        (set, dev, old)
-    } else {
-        let (set, dev) = register()?;
-        (set, dev, String::from("new"))
-    };
+    if let Some((set, dev)) = existing()? {
+        let id = instance(&set, &dev)?;
+        if let Some(path) = state {
+            if !root_instance(&id) {
+                return Ok(13);
+            }
+            let old = driver_inf(&set, &dev)?;
+            store_inf(&old)?;
+            if std::fs::write(path, format!("{id}\n{old}")).is_err() {
+                return Ok(29);
+            }
+            remove_tree(set, dev)?;
+            register(Some(&id))?;
+        }
+        return update(inf, &id, state.is_some());
+    }
+    let (set, mut dev) = register(None)?;
     let mut recorded = false;
     let result = (|| {
+        let id = instance(&set, &dev)?;
         if let Some(path) = state {
-            let id = instance(&set, &dev)?;
-            std::fs::write(path, format!("{id}\n{old}")).map_err(|_| {
+            std::fs::write(path, format!("{id}\nnew")).map_err(|_| {
                 windows::core::Error::from(windows::Win32::Foundation::ERROR_WRITE_FAULT)
             })?;
             recorded = true;
         }
-        update(inf)
+        update(inf, &id, state.is_some())
     })();
-    if !recorded && old == "new" && !matches!(result, Ok(0 | 3010)) {
+    if !recorded && !matches!(result, Ok(0 | 3010)) {
         SetupDiRemoveDevice(set.0, &mut dev).ok()?;
     }
     result
@@ -301,8 +360,28 @@ unsafe fn run() -> windows::core::Result<i32> {
     }
 }
 fn main() {
-    let code = unsafe { run() }.unwrap_or_else(|e| e.code().0);
+    let code = unsafe { run() }.unwrap_or_else(|e| {
+        if e.code() == windows::Win32::Foundation::ERROR_SUCCESS_RESTART_REQUIRED.to_hresult() {
+            3011
+        } else {
+            e.code().0
+        }
+    });
     std::process::exit(code)
+}
+#[test]
+fn only_restore_root_instances() {
+    assert!(root_instance(r"ROOT\MEDIA\0000"));
+    assert!(root_instance(r"root\*ASIOVADPRO\0001"));
+    for bad in [
+        "",
+        r"PCI\MEDIA\0000",
+        r"ROOT\\0001",
+        r"ROOT\MEDIA\..\0",
+        "ROOT\\MEDIA\\0000\n",
+    ] {
+        assert!(!root_instance(bad));
+    }
 }
 #[test]
 fn exact_hardware_id() {

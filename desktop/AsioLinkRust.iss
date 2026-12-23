@@ -177,6 +177,8 @@ begin
   if WantsVad then begin
     Result := Result + NewLine + 'ASIOVADPRO  ' + DriverPage.CheckListBox.Items[DriverPage.SelectedValueIndex] +
       NewLine + Space + Layout.CheckListBox.Items[Layout.SelectedValueIndex];
+    if RegKeyExists(HKLM64, ServiceKey) then
+      Result := Result + NewLine + Space + CustomMessage('RecreateDevices');
     if not UseLegacy then Result := Result + NewLine + CustomMessage('SignWarning');
   end;
 #endif
@@ -284,7 +286,9 @@ begin
 #ifdef LegacyVad
         if not UseLegacy then Result := Result + ' ' + CustomMessage('SignedAlternative');
 #endif
-      end else Result := FmtMessage(CustomMessage('DriverError'), [IntToStr(Code)]);
+      end else if Code = 3011 then Result := CustomMessage('RestartRetry')
+      else if Code = 21 then Result := CustomMessage('LayoutError')
+      else Result := FmtMessage(CustomMessage('DriverError'), [IntToStr(Code)]);
       exit;
     end;
     PendingRestart := Code = 3010;

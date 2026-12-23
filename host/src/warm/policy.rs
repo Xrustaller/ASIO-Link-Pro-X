@@ -102,10 +102,28 @@ unsafe fn default_id(flow: EDataFlow) -> Result<HSTRING, String> {
     s.map(HSTRING::from).map_err(|e| e.to_string())
 }
 impl PolicySession {
+    pub(super) unsafe fn open() -> Result<Self, String> {
+        let mut raw = null_mut();
+        check(create_policy(
+            &GUID::from_u128(0x294935ce_f637_4e7c_a41b_ab255460b862),
+            null_mut(),
+            23,
+            &GUID::from_u128(0x568b9108_44bf_40b4_9006_86afe5b5a620),
+            &mut raw,
+        ))?;
+        if raw.is_null() {
+            return Err(crate::tr!(IPOLICYCONFIG_UNAVAILABLE).into());
+        }
+        Ok(Self {
+            policy: IUnknown::from_raw(raw),
+            previous: vec![],
+            changed: vec![],
+        })
+    }
     unsafe fn set_default(&self, id: &HSTRING) -> Result<(), String> {
         check(call!(self.policy.as_raw(),12,i32,*const u16=>id.as_ptr(),i32=>0))
     }
-    unsafe fn format(&self, id: &HSTRING, b: &[u8]) -> Result<(), String> {
+    pub(super) unsafe fn format(&self, id: &HSTRING, b: &[u8]) -> Result<(), String> {
         check(
             call!(self.policy.as_raw(),5,i32,*const u16=>id.as_ptr(),*const u8=>b.as_ptr(),*const u8=>b.as_ptr()),
         )
@@ -134,22 +152,7 @@ impl PolicySession {
         if defaults.is_none() && (!format || (render.is_empty() && capture.is_empty())) {
             return Ok(None);
         }
-        let mut raw = null_mut();
-        check(create_policy(
-            &GUID::from_u128(0x294935ce_f637_4e7c_a41b_ab255460b862),
-            null_mut(),
-            23,
-            &GUID::from_u128(0x568b9108_44bf_40b4_9006_86afe5b5a620),
-            &mut raw,
-        ))?;
-        if raw.is_null() {
-            return Err(crate::tr!(IPOLICYCONFIG_UNAVAILABLE).into());
-        }
-        let mut s = Self {
-            policy: IUnknown::from_raw(raw),
-            previous: vec![],
-            changed: vec![],
-        };
+        let mut s = Self::open()?;
         if format {
             apply_formats(render.iter().chain(&capture), warnings, |device| {
                 let id = HSTRING::from(&device.id);

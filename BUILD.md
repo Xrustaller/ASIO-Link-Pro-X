@@ -72,7 +72,9 @@ The packaging script downloads ASIOVADPRO 2016 and 2017 with both 16 × 2 and 4 
 
 The [pinned DirkoAudio revision](https://github.com/DirkoAudio/ASIOLinkProRepack/tree/365d8609c2e13308d30193d18f03df9da02dd7f8) supplies the 2017 layouts and the original 2016 x64 SYS, CAT and 4 × 8 INF. The script restores the 2016 16 × 2 INF from the stereo template using the original DriverVer. Its SHA-256 must match the original signed file. The build checks all package hashes. Run `./check-vad-package.ps1` for separate SignTool checks. The `2016` subdirectory is required.
 
-With both packages, setup defaults to 2016. Select **Reinstall the ASIOVADPRO driver** to change versions during an upgrade. Use `/VAD=16x2` or `/VAD=4x8` with `/VADYEAR=2016` or `/VADYEAR=2017`. Use `/VAD=skip` to keep the current driver. The optional settings reset backs up the current user's settings under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and leaves OAS files and recordings in place.
+With both packages, setup defaults to 2016. Select **Reinstall the ASIOVADPRO driver** to change the version or layout. Windows recreates the audio devices, which may reset custom names and device assignments. Setup verifies the layout and attempts to restore the previous driver if installation fails.
+
+Use `/VAD=16x2` or `/VAD=4x8` with `/VADYEAR=2016` or `/VADYEAR=2017`. Use `/VAD=skip` to keep the current driver. The optional settings reset backs up the current user's settings under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and leaves OAS files and recordings in place.
 
 Packaging does not install the driver or change Windows settings. Both installer variants use the same output filenames.
 
