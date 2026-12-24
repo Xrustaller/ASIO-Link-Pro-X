@@ -572,14 +572,35 @@ pub struct ToolConfig {
     pub allow32: bool,
 }
 impl ToolConfig {
-    fn buffer(self, min: i32, max: i32, preferred: i32, rate: f64) -> Result<i32> {
+    fn buffer(self, min: i32, max: i32, preferred: i32, step: i32, rate: f64) -> Result<i32> {
         if min < 0 || max < min || self.frames < 0 {
             return Err(Error::InvalidConfig);
         }
         let n = if self.frames != 0 {
             self.frames.clamp(min, max)
         } else if preferred == 0 {
-            min.max((rate / 100.) as i32)
+            // Aim for 10 ms without exceeding the driver's supported sizes.
+            let target = ((rate / 100.) as i32).clamp(min, max);
+            match step {
+                _ if min == max => min,
+                -1 => {
+                    let upper = (target as u32).next_power_of_two();
+                    if upper <= max as u32 {
+                        upper as i32
+                    } else {
+                        (upper / 2) as i32
+                    }
+                }
+                2.. => {
+                    let lower = target - (target - min) % step;
+                    if lower < target && max - lower >= step {
+                        lower + step
+                    } else {
+                        lower
+                    }
+                }
+                _ => target,
+            }
         } else {
             preferred
         };
@@ -639,13 +660,26 @@ mod tool_tests {
     #[test]
     fn preferred_and_forced_buffer() {
         let mut c = ToolConfig::default();
-        assert_eq!(c.buffer(64, 1024, 256, 48000.), Ok(256));
-        assert_eq!(c.buffer(64, 1024, 0, 44100.), Ok(441));
+        assert_eq!(c.buffer(64, 1024, 256, -1, 48000.), Ok(256));
+        assert_eq!(c.buffer(64, 1024, 0, 1, 44100.), Ok(441));
         c.frames = 4;
-        assert_eq!(c.buffer(64, 1024, 256, 48000.), Ok(64));
+        assert_eq!(c.buffer(64, 1024, 256, -1, 48000.), Ok(64));
         c.frames = 2048;
-        assert_eq!(c.buffer(64, 1024, 256, 48000.), Ok(1024));
-        assert!(c.buffer(512, 64, 256, 48000.).is_err());
+        assert_eq!(c.buffer(64, 1024, 256, -1, 48000.), Ok(1024));
+        assert!(c.buffer(512, 64, 256, -1, 48000.).is_err());
+    }
+    #[test]
+    fn short_buffer_and_granularity_without_preference() {
+        let c = ToolConfig::default();
+        assert_eq!(c.buffer(32, 32, 0, 0, 48000.), Ok(32));
+        assert_eq!(c.buffer(32, 1024, 0, -1, 48000.), Ok(512));
+        assert_eq!(c.buffer(32, 400, 0, -1, 48000.), Ok(256));
+        assert_eq!(c.buffer(24, 1024, 0, 64, 48000.), Ok(536));
+        assert_eq!(c.buffer(24, 500, 0, 64, 48000.), Ok(472));
+        assert_eq!(c.buffer(32, 1024, 0, 32, 48000.), Ok(480));
+        assert!(c.buffer(33, 50, 0, -1, 48000.).is_err());
+        assert!(c.buffer(0, 0, 0, 0, 48000.).is_err());
+        assert!(c.buffer(32, 128, 256, -1, 48000.).is_err());
     }
     #[test]
     fn stereo_tone_and_smaller_input() {

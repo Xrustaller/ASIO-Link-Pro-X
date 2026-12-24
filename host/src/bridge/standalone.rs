@@ -114,7 +114,7 @@ impl Standalone {
             11,
             call!(p,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut frames,*mut i32=>&mut step),
         )?;
-        frames = config.buffer(min, max, frames, current)?;
+        frames = config.buffer(min, max, frames, step, current)?;
         let plan = media::Plan::new(&bridge.settings.lock().map_err(|_| Error::Init)?.profile)?;
         let ports = media::Ports::new(plan, frames as usize, bridge.count)?;
         let mut buffers: Vec<_> = (0..config.inputs + config.outputs)
