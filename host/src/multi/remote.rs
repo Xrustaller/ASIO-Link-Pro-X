@@ -231,6 +231,17 @@ impl Remote {
         self.detach();
         signal(&self.pipe.done)
     }
+    // The host queues the last reset before closing the old pipe. Recheck
+    // after observing CLOSED, even if it happened inside the DAW callback.
+    // Give the worker one more turn to drain notices without returning audio.
+    fn closed_result(&self) -> Result<bool> {
+        if self.pipe.get(NOTICES) != 0 {
+            Ok(false)
+        } else {
+            Err(Error::Init)
+        }
+    }
+
     pub fn process(&mut self, process: impl FnOnce(Block, &[f64], &mut [f64])) -> Result<bool> {
         self.process_until(|| false, process)
     }
@@ -246,11 +257,7 @@ impl Remote {
                 return Ok(false);
             }
             if p.get(CLOSED) != 0 {
-                // A reset may have arrived between the notices and closed loads.
-                if p.get(NOTICES) != 0 {
-                    return Ok(false);
-                }
-                return Err(Error::Init);
+                return self.closed_result();
             }
             let s = p.get(REQUEST);
             if s != p.get(FINISHED) {
@@ -299,7 +306,7 @@ impl Remote {
             &mut self.output,
         );
         if p.get(CLOSED) != 0 {
-            return Err(Error::Init);
+            return self.closed_result();
         }
         if self.passthrough {
             // Identity routes have no LOOPER or capture dependencies. Fold

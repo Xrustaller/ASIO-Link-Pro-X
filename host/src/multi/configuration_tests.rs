@@ -524,6 +524,43 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
 }
 
 #[test]
+fn closing_during_render_preserves_the_last_driver_notice_without_returning_audio() {
+    for replacement in [
+        None,
+        Some((48000, 32)),
+        Some((48000, 64)),
+        Some((96000, 32)),
+        Some((96000, 64)),
+    ] {
+        let mut peer = Peer::new(2, 32, 48000., None).unwrap();
+        let mut daw = Remote::open(peer.key, 2, 32, 48000., &direct_profile(2)).unwrap();
+        peer.publish(&[0.5; 64], None, Callback::default(), None);
+        let finished = daw.pipe.get(FINISHED);
+        let result = daw.process(move |_, _, output| {
+            output.fill(0.75);
+            if let Some((rate, frames)) = replacement {
+                peer.replaced(rate, frames);
+            }
+            drop(peer);
+        });
+        assert_eq!(daw.pipe.get(FINISHED), finished);
+        if let Some((rate, frames)) = replacement {
+            assert_eq!(result, Ok(false));
+            let hz = if rate == 48000 { 0 } else { rate };
+            let size = if frames == 32 { 0 } else { frames as i32 };
+            assert_eq!(daw.take_events(), (1 << 3, hz, size));
+        } else {
+            assert_eq!(result, Err(Error::Init));
+        }
+        assert_eq!(daw.take_events(), (0, 0, 0));
+        assert_eq!(
+            daw.process(|_, _, _| panic!("closed stream")),
+            Err(Error::Init)
+        );
+    }
+}
+
+#[test]
 fn primary_slot_checks_are_bounded_and_reset_on_a_new_request() {
     let mut peer = Peer::new(2, 32, 48000., None).unwrap();
     peer.primary = true;

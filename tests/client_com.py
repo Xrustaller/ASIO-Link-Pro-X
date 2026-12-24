@@ -80,11 +80,19 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again
         _fields_=[('input',I),('index',I),('halves',P*2)]
     lanes=(Buffer*2)(Buffer(1,2),Buffer(0,7))
     received=[]
+    released_after_close=[]
     @c.WINFUNCTYPE(None,I,I)
     def process(half,direct):
         src,dst=[c.c_double.from_address(l.halves[half]) for l in lanes]
         dst.value=src.value*.5
         received.append(src.value)
+        if sys.argv[1]=='daw' and len(received)==3:
+            # The host deletes the marker after queuing a reset and closing the pipe.
+            marker.touch()
+            deadline=time.monotonic()+4
+            while marker.exists() and time.monotonic()<deadline:
+                time.sleep(.002)
+            released_after_close.append(not marker.exists())
     messages=[]
     updates=[]
     rates=[]
@@ -234,11 +242,12 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again
     assert call(device,19,P,I,I,P)(lanes,2,256,callbacks)==0
     assert call(device,7)()==0
     until=time.monotonic()+5
-    while len(received)<2 and time.monotonic()<until:time.sleep(.005)
+    while (len(received)<3 or len(messages)<4) and time.monotonic()<until:time.sleep(.005)
     assert call(device,8)()==0
     assert call(device,20)()==0
-    assert received==[1.,0.],received
-    assert messages==[6,5,3],messages
+    assert received==[1.,0.,1.],received
+    assert released_after_close==[True]
+    assert messages==[6,5,3,3],messages
     assert updates==[(0,23,41)],updates
     assert call(device,2)()==0
 elif sys.argv[1] in ('yes','looper'):

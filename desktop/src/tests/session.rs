@@ -92,7 +92,7 @@ pub(super) unsafe fn exercise_session(win: HWND) {
             }
             .publish_daw(std::path::Path::new(&exe), child.id())
             .unwrap();
-            std::fs::remove_file(marker).unwrap();
+            std::fs::remove_file(&marker).unwrap();
             while live.stream().peer_status(key) != Some(1) && std::time::Instant::now() < deadline
             {
                 assert!(child.try_wait().unwrap().is_none());
@@ -108,9 +108,21 @@ pub(super) unsafe fn exercise_session(win: HWND) {
             let signal = live.pulse(34);
             assert_eq!((signal[2], signal[39]), (1., 0.5));
             assert_eq!(live.mock().silence().unwrap()[39], 0.);
+            // Hold the final callback across a reset and the old pipe's closure.
+            // The late output must stay silent, but the DAW must receive the reset.
+            assert_eq!(live.pulse(34)[39], 0.);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !marker.exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            live.stream().request_daw_reset(key).unwrap();
+            live.stream().remove_peer(key).unwrap();
+            std::fs::remove_file(marker).unwrap();
             assert!(child.wait().unwrap().success());
             drop(ticket);
-            live.stream().remove_peer(key).unwrap();
             eprintln!("Primary DAW COM callback and HOST IN passed");
             // Separate COM process sends on LOOPER 64. The server contributes
             // 0.5 and the client 0.25, then both see exactly one block of 0.75.
