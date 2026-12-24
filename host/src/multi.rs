@@ -622,8 +622,9 @@ impl Peer {
             self.input_misses = 0;
         }
         if !self.pending {
-            // publish() resets this marker at the beginning of each block.
-            self.missed_last_return = self.skipped;
+            // A busy client can pause or disconnect between publish and
+            // collect. Count a missed block only while it is still active.
+            self.missed_last_return = self.skipped && self.pipe.get(CLAIM) == 1;
             return self.missed_last_return;
         }
         self.pending = false;

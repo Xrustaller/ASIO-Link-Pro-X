@@ -479,6 +479,52 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
 }
 
 #[test]
+fn stalled_primary_does_not_count_pause_or_disconnect_as_another_miss() {
+    let profile = direct_profile(2);
+    for disconnect in [false, true] {
+        let mut peer = Peer::new(2, 64, 48000., None).unwrap();
+        peer.primary = true;
+        let mut daw = Some(Remote::open(peer.key, 2, 64, 48000., &profile).unwrap());
+        let mut out = [0.125; 128];
+        let expired = Instant::now() - Duration::from_secs(1);
+        peer.publish(&[0.75; 128], None, Callback::default(), None);
+        assert!(peer.collect(expired, &mut out, None, None));
+        let outstanding = peer.seq;
+
+        // No more requests or waits while the primary owns the only slot.
+        signal(&peer.pipe.done);
+        for _ in 0..32 {
+            peer.publish(&[0.5; 128], None, Callback::default(), None);
+            assert!(peer.collect(Instant::now(), &mut out, None, None));
+            assert_eq!(peer.seq, outstanding);
+        }
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
+            WAIT_OBJECT_0
+        );
+
+        // The client stops between the busy-slot check and collection.
+        peer.publish(&[0.5; 128], None, Callback::default(), None);
+        if disconnect {
+            daw = None;
+        } else {
+            daw.as_mut().unwrap().pause();
+        }
+        assert!(!peer.collect(Instant::now(), &mut out, None, None));
+        assert!(!peer.missed_last_return);
+        assert_eq!(out, [0.125; 128]);
+
+        let mut daw =
+            daw.unwrap_or_else(|| Remote::reserve(peer.key, 2, 64, 48000., &profile).unwrap());
+        daw.enable().unwrap();
+        peer.publish(&[0.25; 128], None, Callback::default(), None);
+        assert!(daw.process(|_, src, dst| dst.copy_from_slice(src)).unwrap());
+        assert!(!peer.collect(expired, &mut out, None, None));
+        assert_eq!(out, [0.375; 128]);
+    }
+}
+
+#[test]
 fn stalled_input_never_waits_again_for_an_unpublished_block() {
     let mut input = Peer::new(2, 256, 48000., None).unwrap();
     input.to_input = true;
