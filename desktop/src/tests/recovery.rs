@@ -435,6 +435,12 @@ pub(super) fn negotiation(exe: &std::path::Path) {
 #[inline(never)]
 pub(super) unsafe fn recovery_edges(win: HWND) {
     use asio_link_host::{invite::Invite, multi::Remote};
+    let check_clients = |l: &live::Live| {
+        assert_eq!(l.clients.len(), 2);
+        assert_eq!(Invite::current().unwrap().key, l.clients[0].key);
+        assert_eq!(l.stream().peer_input(l.clients[0].key, None), Ok(true));
+        assert_eq!(l.stream().peer_input(l.clients[1].key, None), Ok(false));
+    };
     let client = || {
         let i = Invite::daw().unwrap();
         Remote::open(
@@ -453,19 +459,13 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
         a.profile = daw::direct(32).main;
         let mut l = live::Live::simulated(daw::direct(32).main);
         daw::publish(a, &mut l, false).unwrap();
-        let key = l.stream().add_peer(50).unwrap();
-        l.stream().peer_input(key, Some(true)).unwrap();
-        l.clients.push(
-            Invite {
-                key,
-                rate: 48000.,
-                frames: 256,
-                channels: 32,
-                profile: daw::direct(32),
-            }
-            .publish(&std::env::current_exe().unwrap())
-            .unwrap(),
-        );
+        let input = std::env::current_exe().unwrap();
+        let output = PathBuf::from(std::env::var_os("ASIO_TEST_CLIENT_EXE").unwrap());
+        l.invite_client(&input, daw::direct(32), true).unwrap();
+        l.invite_client(&output, daw::direct(32), false).unwrap();
+        // A duplicate must leave the existing invitation and route intact.
+        assert!(l.invite_client(&input, daw::direct(32), false).is_err());
+        check_clients(&l);
         a.live = Some(l);
     });
     // No reset while the DAW is unclaimed, paused, or just resuming.
@@ -523,8 +523,7 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
     let next = client();
     app(|a| {
         let l = a.live.as_mut().unwrap();
-        assert_eq!(l.clients.len(), 1);
-        assert!(l.stream().peer_input(l.clients[0].key, None).unwrap());
+        check_clients(l);
         assert!(l.mock().request_reset()); // second reset before the first block
     });
     live::tick(win, 71);
@@ -533,6 +532,7 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
     live::tick(win, 71);
     app(|a| {
         let l = a.live.as_mut().unwrap();
+        check_clients(l);
         assert_eq!(l.activity.daw_progress, Some((1, 0)));
         l.simulate_missing_blocks();
         assert!(l.lost_row(1, std::time::Instant::now()));
@@ -540,6 +540,7 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
     live::tick(win, 71);
     assert_eq!(starved.take_notices(), 8);
     app(|a| {
+        check_clients(a.live.as_ref().unwrap());
         assert!(a.live.as_ref().unwrap().waiting().is_some());
         a.live = None;
         a.daw = None;

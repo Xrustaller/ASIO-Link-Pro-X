@@ -175,7 +175,10 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
                 .as_ref()
                 .is_some_and(|old| old.to_input(ticket.key));
             if let Some((exe, data)) = ticket.into_client() {
-                if let Err(e) = reinvite(&mut next, &exe, data, input) {
+                let result = asio_link_core::oas::Document::parse(data)
+                    .map_err(str::to_owned)
+                    .and_then(|profile| next.invite_client(&exe, profile, input));
+                if let Err(e) = result {
                     warnings.push(e);
                 }
             }
@@ -243,40 +246,4 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         }
     }
     drop(deferred);
-}
-
-fn reinvite(
-    next: &mut Live,
-    exe: &std::path::Path,
-    data: Vec<u8>,
-    input: bool,
-) -> Result<(), String> {
-    let s = next.stream();
-    let profile = asio_link_core::oas::Document::parse(data).map_err(str::to_owned)?;
-    let key = s.add_realtime_peer().map_err(|e| format!("{e:?}"))?;
-    let result = (|| {
-        if input {
-            s.peer_input(key, Some(true))
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        asio_link_host::invite::Invite {
-            key,
-            rate: s.rate(),
-            frames: s.frames() as u32,
-            channels: s.width() as u32,
-            profile,
-        }
-        .publish(exe)
-        .map_err(|e| e.to_string())
-    })();
-    match result {
-        Ok(t) => {
-            next.clients.push(t);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = s.remove_peer(key);
-            Err(e)
-        }
-    }
 }

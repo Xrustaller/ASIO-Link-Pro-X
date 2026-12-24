@@ -1,4 +1,49 @@
 use super::*;
+use asio_link_host::Error;
+use std::{path::Path, time::Duration};
+
+// Owner thread only. As for the primary DAW, a running hardware callback
+// may briefly own GRAPH. Never repeat file publication or other side effects.
+fn client_control<T>(mut op: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    for _ in 0..20 {
+        match op() {
+            Err(Error::Busy) => std::thread::sleep(Duration::from_millis(2)),
+            result => return result,
+        }
+    }
+    op()
+}
+
+impl Live {
+    pub(crate) fn invite_client(
+        &mut self,
+        exe: &Path,
+        profile: Document,
+        to_input: bool,
+    ) -> Result<(), String> {
+        let s = self.stream();
+        let key = client_control(|| s.add_realtime_peer_routed(to_input))
+            .map_err(|e| format!("{e:?}"))?;
+        let invite = Invite {
+            key,
+            rate: s.rate(),
+            channels: s.width() as u32,
+            frames: s.frames() as u32,
+            profile,
+        };
+        match invite.publish(exe) {
+            Ok(ticket) => {
+                self.clients.push(ticket);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = client_control(|| s.remove_peer(key));
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
 pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     let mut items = vec![asio_link_host::tr!(ADD_APPLICATION).to_owned()];
     app(|a| {
@@ -24,7 +69,10 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         let (key, on) = app(|a| {
             let l = a.live.as_ref()?;
             let key = l.clients.get(i - 1)?.key;
-            Some((key, l.stream().peer_input(key, None).ok()?))
+            Some((
+                key,
+                client_control(|| l.stream().peer_input(key, None)).ok()?,
+            ))
         })
         .ok_or(asio_link_host::tr!(CLIENT_UNAVAILABLE))?;
         match menu(
@@ -40,8 +88,7 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         ) {
             Some(0) => {
                 return control(|l| {
-                    l.stream()
-                        .peer_input(key, Some(!on))
+                    client_control(|| l.stream().peer_input(key, Some(!on)))
                         .map(|_| ())
                         .map_err(|e| format!("{e:?}"))
                 })
@@ -58,7 +105,7 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
                 .get(i - 1)
                 .ok_or(asio_link_host::tr!(SESSION_ENDED))?
                 .key;
-            l.stream().remove_peer(key).map_err(|e| format!("{e:?}"))?;
+            client_control(|| l.stream().remove_peer(key)).map_err(|e| format!("{e:?}"))?;
             l.clients.remove(i - 1);
             Ok(())
         });
@@ -102,30 +149,36 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     ) {
         return Ok(());
     }
-    control(|l| {
-        let s = l.stream();
-        let key = s.add_realtime_peer().map_err(|e| format!("{e:?}"))?;
-        let invite = Invite {
-            key,
-            rate: s.rate(),
-            channels: s.width() as u32,
-            frames: s.frames() as u32,
-            profile,
-        };
-        match invite.publish(&exe) {
-            Ok(t) => {
-                l.clients.push(t);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = s.remove_peer(key);
-                Err(e.to_string())
-            }
-        }
-    })?;
+    control(|l| l.invite_client(&exe, profile, false))?;
     if let Some(key) = key {
         profiles::save_client(&key, &path)
             .map_err(|e| asio_link_host::local_format!(FMT_CONNECTED_PROFILE_NOT_SAVED, e = e))?;
     }
     Ok(())
+}
+
+#[test]
+fn client_control_retries_only_busy_and_stops_at_the_limit() {
+    let mut calls = 0;
+    let result = client_control(|| {
+        calls += 1;
+        if calls < 3 {
+            Err(Error::Busy)
+        } else {
+            Ok(42)
+        }
+    });
+    assert_eq!((calls, result), (3, Ok(42)));
+    calls = 0;
+    let result = client_control::<()>(|| {
+        calls += 1;
+        Err(Error::InvalidConfig)
+    });
+    assert_eq!((calls, result), (1, Err(Error::InvalidConfig)));
+    calls = 0;
+    let result = client_control::<()>(|| {
+        calls += 1;
+        Err(Error::Busy)
+    });
+    assert_eq!((calls, result), (21, Err(Error::Busy)));
 }

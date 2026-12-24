@@ -379,6 +379,32 @@ fn check_daw_queries(stream: &Standalone) {
 }
 
 #[cfg(test)]
+fn check_peer_routes_after_restart() {
+    let mut probe = Probe::new(Profile::empty()).unwrap();
+    let stream = probe.stream();
+    {
+        let _guard = GRAPH.lock().unwrap();
+        assert_eq!(stream.add_realtime_peer_routed(true), Err(Error::Busy));
+    }
+    let primary = stream.add_realtime_daw(false, false).unwrap();
+    let input = stream.add_realtime_peer_routed(true).unwrap();
+    let output = stream.add_realtime_peer().unwrap();
+    assert_eq!(stream.peer_input(primary, None), Err(Error::InvalidConfig));
+    assert_eq!(stream.peer_input(input, None), Ok(true));
+    assert_eq!(stream.peer_input(output, None), Ok(false));
+    assert!(probe.request_buffer_change());
+    let (_, held) = probe.stream().poll_for_restart(None).unwrap();
+    let mut held = held.unwrap();
+    held.release_primary();
+    let reopened = probe.reopen(Profile::empty()).unwrap();
+    let stream = reopened.stream();
+    for (key, to_input) in [(input, true), (output, false)] {
+        let restored = stream.add_realtime_peer_routed(held.to_input(key)).unwrap();
+        assert_eq!(stream.peer_input(restored, None), Ok(to_input));
+    }
+}
+
+#[cfg(test)]
 fn check_fixed_buffer_without_preference() {
     unsafe extern "system" fn fixed(
         _: Ptr,
@@ -409,6 +435,7 @@ fn check_fixed_buffer_without_preference() {
 pub(crate) fn check_tool() {
     mixer_tests::compare_paths();
     check_fixed_buffer_without_preference();
+    check_peer_routes_after_restart();
     {
         let mut probe = Probe::new(Profile::empty()).unwrap();
         assert!(!probe.request_buffer_size(16));

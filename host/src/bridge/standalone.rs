@@ -289,10 +289,15 @@ impl Standalone {
         auto_size: bool,
     ) -> Result<multi::Key> {
         let caps = self.daw_capabilities(auto_rate, auto_size);
-        self.bridge.join_peer(Some(timeout), Some(caps))
+        self.bridge
+            .join_peer(Some(timeout), PeerRole::Primary(caps))
     }
     pub fn add_realtime_peer(&self) -> Result<multi::Key> {
-        self.bridge.join_peer(None, None)
+        self.add_realtime_peer_routed(false)
+    }
+    /// Register an additional client with its initial HOST IN or output route.
+    pub fn add_realtime_peer_routed(&self, to_input: bool) -> Result<multi::Key> {
+        self.bridge.join_peer(None, PeerRole::Client { to_input })
     }
     pub fn add_realtime_daw(&self, auto_rate: bool, auto_size: bool) -> Result<multi::Key> {
         self.add_realtime_daw_with_retries(auto_rate, auto_size, 0, Duration::ZERO)
@@ -308,12 +313,12 @@ impl Standalone {
     ) -> Result<multi::Key> {
         let caps = self.daw_capabilities(auto_rate, auto_size);
         for _ in 0..retries {
-            match self.bridge.join_peer(None, Some(caps)) {
+            match self.bridge.join_peer(None, PeerRole::Primary(caps)) {
                 Err(Error::Busy) => std::thread::sleep(interval),
                 result => return result,
             }
         }
-        self.bridge.join_peer(None, Some(caps))
+        self.bridge.join_peer(None, PeerRole::Primary(caps))
     }
 
     fn daw_capabilities(&self, auto_rate: bool, auto_size: bool) -> multi::Capabilities {

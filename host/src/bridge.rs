@@ -133,6 +133,11 @@ struct Settings {
     active_rate: Option<f64>,
 }
 
+enum PeerRole {
+    Primary(multi::Capabilities),
+    Client { to_input: bool },
+}
+
 /// One private hosted IASIO reference. Stream controls run serially on the
 /// owner thread. Read-only queries can occur inside an application callback.
 pub struct Bridge {
@@ -247,13 +252,9 @@ impl Bridge {
     /// Register only after createBuffers. The key belongs to one client
     /// and is invalidated on removal or disposal of this buffer set.
     pub fn add_peer(&self, timeout_ms: u32) -> Result<multi::Key> {
-        self.join_peer(Some(timeout_ms), None)
+        self.join_peer(Some(timeout_ms), PeerRole::Client { to_input: false })
     }
-    fn join_peer(
-        &self,
-        timeout_ms: Option<u32>,
-        daw: Option<multi::Capabilities>,
-    ) -> Result<multi::Key> {
+    fn join_peer(&self, timeout_ms: Option<u32>, role: PeerRole) -> Result<multi::Key> {
         let settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
         let rate = settings.active_rate.ok_or(Error::Init)?;
         let frames = {
@@ -261,11 +262,14 @@ impl Bridge {
             guard.as_ref().ok_or(Error::Init)?.frames
         };
         let mut peer = multi::Peer::new(self.count, frames, rate, timeout_ms)?;
-        // Publish the entire invitation in one graph update. No extra locking
-        // or partially configured primary between registration and notification.
-        if let Some(capabilities) = daw {
-            peer.primary = true;
-            peer.capabilities(capabilities);
+        // Publish the complete routing decision in the same graph update as
+        // registration. A retry can never leave a partially configured peer.
+        match role {
+            PeerRole::Primary(capabilities) => {
+                peer.primary = true;
+                peer.capabilities(capabilities);
+            }
+            PeerRole::Client { to_input } => peer.to_input = to_input,
         }
         let key = peer.key;
         let (mut li, mut lo) = (0, 0);
