@@ -7,7 +7,7 @@ use windows::Win32::{
         ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX, ODT_MENU,
     },
 };
-const PANEL: u32 = 0x151d29;
+pub(super) const PANEL: u32 = 0x151d29;
 const FIELD: u32 = 0x1d2a39;
 const ACTIVE: u32 = 0x21483f;
 pub const INFO_BUTTON: u16 = 58;
@@ -298,6 +298,14 @@ unsafe fn draw_popup_row(w: HWND, d: &DRAWITEMSTRUCT) -> bool {
     .is_ok()
 }
 
+pub(super) unsafe fn control_brush(wp: WPARAM, background: u32, text: u32) -> isize {
+    let dc = HDC(wp.0 as _);
+    let _ = SetBkColor(dc, color(background));
+    let _ = SetTextColor(dc, color(text));
+    let _ = SetDCBrushColor(dc, color(background));
+    GetStockObject(DC_BRUSH).0 as isize
+}
+
 pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
     match msg {
         WM_INITDIALOG => {
@@ -318,24 +326,14 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
         }
         WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
         | WM_CTLCOLORLISTBOX => {
-            let dc = HDC(wp.0 as _);
-            let static_id = if msg == WM_CTLCOLORSTATIC {
-                GetDlgCtrlID(HWND(lp.0 as _))
-            } else {
-                0
-            };
-            let bg = if (100..=106).contains(&static_id) {
-                0x35485d
-            } else if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+            let heading =
+                msg == WM_CTLCOLORSTATIC && (90..=96).contains(&GetDlgCtrlID(HWND(lp.0 as _)));
+            let bg = if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                 FIELD
             } else {
                 PANEL
             };
-            let _ = SetBkColor(dc, color(bg));
-            let heading = (90..=96).contains(&static_id);
-            let _ = SetTextColor(dc, color(if heading { MINT } else { TEXT }));
-            let _ = SetDCBrushColor(dc, color(bg));
-            Some(GetStockObject(DC_BRUSH).0 as isize)
+            Some(control_brush(wp, bg, if heading { MINT } else { TEXT }))
         }
         WM_MEASUREITEM if lp.0 != 0 => {
             let m = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
@@ -513,6 +511,25 @@ unsafe extern "system" fn field(
         let _ = InvalidateRect(Some(w), None, false);
     }
     result
+}
+
+#[cfg(test)]
+pub(super) unsafe fn assert_static_colors(w: HWND, id: i32, background: u32, text: u32) {
+    let child = GetDlgItem(Some(w), id).unwrap();
+    let dc = CreateCompatibleDC(None);
+    SendMessageW(
+        w,
+        WM_CTLCOLORSTATIC,
+        Some(WPARAM(dc.0 as usize)),
+        Some(LPARAM(child.0 as isize)),
+    );
+    let actual = (GetBkColor(dc), GetDCBrushColor(dc), GetTextColor(dc));
+    let _ = DeleteDC(dc);
+    assert_eq!(
+        actual,
+        (color(background), color(background), color(text)),
+        "control {id}"
+    );
 }
 
 #[cfg(test)]

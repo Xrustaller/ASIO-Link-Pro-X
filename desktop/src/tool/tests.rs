@@ -6,7 +6,7 @@ fn checkbox_contrast() {
 
     // Use the real menu without initializing a driver or loading user preferences.
     unsafe extern "system" fn themed(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
-        theme::handle(w, msg, wp, lp).unwrap_or(0)
+        menu_theme(w, msg, wp, lp).unwrap_or(0)
     }
 
     unsafe {
@@ -16,6 +16,15 @@ fn checkbox_contrast() {
         let menu =
             CreateDialogIndirectParamW(None, data.as_ptr().cast(), None, Some(themed), LPARAM(0))
                 .unwrap();
+        theme::assert_static_colors(menu, 90, theme::PANEL, MINT);
+        for id in 100..=106 {
+            theme::assert_static_colors(menu, id, 0x35485d, TEXT);
+        }
+        let warning = WARNING.replace(true);
+        theme::assert_static_colors(menu, 70, theme::PANEL, 0xffce56);
+        WARNING.set(false);
+        theme::assert_static_colors(menu, 70, theme::PANEL, TEXT);
+        WARNING.set(warning);
         let child = GetDlgItem(Some(menu), 33).unwrap();
         let mut r = RECT::default();
         GetClientRect(child, &mut r).unwrap();

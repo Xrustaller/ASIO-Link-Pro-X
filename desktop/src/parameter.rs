@@ -212,6 +212,7 @@ fn native_controls() {
             let n = GetDlgItemTextW(win, 101, &mut s);
             assert_eq!(String::from_utf16_lossy(&s[..n as usize]), "12.5");
             assert_eq!(GetDlgItem(Some(win), 102).is_ok(), timing);
+            theme::assert_static_colors(win, 100, theme::PANEL, TEXT);
             DestroyWindow(win).unwrap();
         }
     }
@@ -363,6 +364,7 @@ fn notice_controls() {
             .unwrap();
             assert!(GetDlgItem(Some(w), 1).is_ok());
             assert_eq!(GetDlgItem(Some(w), 2).is_ok(), question);
+            theme::assert_static_colors(w, 100, theme::PANEL, TEXT);
             assert_eq!(
                 SendMessageW(w, DM_GETDEFID, None, None).0 & 65535,
                 if question { 2 } else { 1 }

@@ -584,11 +584,20 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
     }
     Ok(())
 }
-unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
-    if let Some(result) = theme::handle(w, msg, wp, lp) {
-        if msg == WM_CTLCOLORSTATIC && WARNING.get() && GetDlgCtrlID(HWND(lp.0 as _)) == 70 {
-            let _ = SetTextColor(HDC(wp.0 as _), color(0xffce56));
+unsafe fn menu_theme(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
+    if msg == WM_CTLCOLORSTATIC {
+        // These IDs belong to this dialog only. Other dialogs use 100 for text.
+        match GetDlgCtrlID(HWND(lp.0 as _)) {
+            100..=106 => return Some(theme::control_brush(wp, 0x35485d, TEXT)),
+            70 if WARNING.get() => return Some(theme::control_brush(wp, theme::PANEL, 0xffce56)),
+            _ => {}
         }
+    }
+    theme::handle(w, msg, wp, lp)
+}
+
+unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(result) = menu_theme(w, msg, wp, lp) {
         return result;
     }
     match msg {
