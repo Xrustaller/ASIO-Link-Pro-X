@@ -334,7 +334,8 @@ fn switch_output_routes() {
         let mut mixed = prefix.clone();
         mixed.set(output_route(0, 0, 1, 128)).unwrap();
         stream.test_signal(false, true).unwrap();
-        for (profile, expected) in [
+        let mut overloads = 0;
+        for (profile, before_clip) in [
             (&legacy, [0.25_f32, -1.5]),
             (&prefix, [0.25, 0.]),
             (&right, [0., -1.5]),
@@ -347,22 +348,60 @@ fn switch_output_routes() {
                     (&mut *device.samples[0][h].get()).fill(0.25);
                     (&mut *device.samples[1][h].get()).fill(-1.5);
                     ((*device.callback).switch)(h as i32, 1);
-                    for (i, sample) in expected.iter().enumerate() {
+                    for (i, sample) in before_clip.into_iter().enumerate() {
                         assert!((&*device.samples[N + i][h].get())[..F]
                             .iter()
-                            .all(|v| v.to_bits() == sample.to_bits()));
+                            .all(|v| v.to_bits() == sample.clamp(-1., 1.).to_bits()));
                     }
                 }
                 let report = stream.poll().unwrap();
-                assert_eq!(report.peaks[0].0[..2], expected.map(f32::abs));
+                overloads += u64::from(before_clip.iter().any(|v| v.abs() > 1.));
+                assert_eq!(report.timing.overloads, overloads);
+                assert_eq!(report.peaks[0].0[..2], before_clip.map(f32::abs));
                 assert_eq!(report.peaks[7].0[..2], [0.25, 1.5]);
             }
         }
     });
 }
 
+fn summed_device_peaks() {
+    with_stereo::<19, _>(2, BufferUse::Mixer, false, |stream, device| {
+        // Sum the direct input with the same signal returned by the host.
+        let mut profile = routes(2);
+        for i in 0..2 {
+            profile.set(output_route(0, i, i, 256)).unwrap();
+        }
+        stream.update_from(&profile).unwrap();
+        stream.test_signal(false, true).unwrap();
+        for (block, (input, overloads)) in [(0.5_f32, 0), (0.75, 1), (0., 1), (0.25, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let h = block % 2;
+            unsafe {
+                for (i, sample) in [input, -input].into_iter().enumerate() {
+                    let lane = &mut *device.samples[i][h].get();
+                    lane.fill(0.);
+                    lane[F / 2] = sample;
+                }
+                ((*device.callback).switch)(h as i32, 1);
+                for (i, sample) in [input, -input].into_iter().enumerate() {
+                    let mut expected = [0.; F];
+                    expected[F / 2] = (2. * sample).clamp(-1., 1.);
+                    assert_eq!((&*device.samples[N + i][h].get())[..F], expected);
+                }
+            }
+            let report = stream.poll().unwrap();
+            assert_eq!(report.timing.overloads, overloads);
+            assert_eq!(report.peaks[0].0[..2], [2. * input; 2]);
+            assert_eq!(report.peaks[7].0[..2], [input; 2]);
+        }
+    });
+}
+
 pub(super) fn compare_paths() {
     switch_output_routes();
+    summed_device_peaks();
     mono_to_stereo_device();
     host_to_mix(false);
     host_to_mix(true);

@@ -190,7 +190,7 @@ for _ in range(2):
     assert apply_profile(bytes(len(profile)))==-998
     backend[1](time_ptr,1,1)
     assert seen[-1][-1]==[0]*4
-    assert list(out[1])==[.25,-1.25,.25,.75],list(out[1])
+    assert list(out[1])==[.25,-1.,.25,.75],list(out[1])
     assert apply_profile(profile)==0
     backend[0](0,1)
     assert seen[-1][-1]==list(inp[0]) and list(out[0])==[.75,-.25,-.25,-.25]

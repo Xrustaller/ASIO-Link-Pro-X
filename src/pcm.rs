@@ -103,34 +103,28 @@ impl Channel {
         }
         Ok(())
     }
-    /// Saturate only at the physical integer output, after all sends have been summed.
+    /// Limit the final physical output after all sends have been summed.
     /// Returns true if this lane exceeded full scale.
     pub fn encode_device(self, src: &[f64], bytes: &mut [u8]) -> Result<bool, &'static str> {
         self.check(bytes.len(), src.len())?;
-        let integer = matches!(self.format, Format::I16 | Format::I24 | Format::I32);
         let mut overload = false;
+        let mut limit = |x: f64| {
+            overload |= x.abs() > 1. || x.is_nan();
+            if x.is_nan() {
+                0.
+            } else {
+                x.clamp(-1., 1.)
+            }
+        };
         if self.stride == 4 && self.format == Format::F32 {
             let (words, _) = bytes.as_chunks_mut::<4>();
             for (&x, word) in src.iter().zip(words) {
-                overload |= x.abs() > 1. || x.is_nan();
-                *word = if x.is_nan() {
-                    [0; 4]
-                } else {
-                    (x as f32).to_le_bytes()
-                };
+                *word = (limit(x) as f32).to_le_bytes();
             }
             return Ok(overload);
         }
         for (&x, chunk) in src.iter().zip(bytes.chunks_mut(self.stride)) {
-            overload |= x.abs() > 1. || x.is_nan();
-            let sample = if x.is_nan() {
-                0.
-            } else if integer {
-                x.clamp(-1., 1.)
-            } else {
-                x
-            };
-            self.format.put(chunk, sample);
+            self.format.put(chunk, limit(x));
         }
         Ok(overload)
     }
@@ -244,14 +238,33 @@ fn game_music_and_mic_keep_polarity_on_device_overload() {
             .encode_device(&[peak, -peak, 0.25, -0.25, 0., f64::NAN], &mut raw)
             .unwrap());
         c.decode(&raw, &mut result, 256, false, None).unwrap();
-        let limit = if matches!(format, Format::F32 | Format::F64) {
-            peak
-        } else {
-            1.
-        };
-        for (x, y) in result.into_iter().zip([limit, -limit, 0.25, -0.25, 0., 0.]) {
+        for (x, y) in result.into_iter().zip([1., -1., 0.25, -0.25, 0., 0.]) {
             assert!((x - y).abs() < 0.00004, "{format:?} {x} != {y}");
         }
         assert!(!c.encode_device(&[-1., 0., 1.], &mut raw).unwrap());
+    }
+}
+
+#[test]
+fn float_headroom_is_preserved_until_physical_output() {
+    for format in [Format::F32, Format::F64] {
+        for stride in [format.width(), format.width() + 4] {
+            let c = Channel { format, stride };
+            let mut raw = [0; 24];
+            let mut decoded = [0.; 2];
+            let mix = [1.5, -1.5];
+            c.encode(&mix, &mut raw, 256, None).unwrap();
+            c.decode(&raw, &mut decoded, 256, false, None).unwrap();
+            assert_eq!(decoded, mix);
+
+            for samples in [mix, [f64::INFINITY, f64::NEG_INFINITY]] {
+                assert!(c.encode_device(&samples, &mut raw).unwrap());
+                c.decode(&raw, &mut decoded, 256, false, None).unwrap();
+                assert_eq!(decoded, [1., -1.]);
+            }
+            assert!(c.encode_device(&[f64::NAN, 0.5], &mut raw).unwrap());
+            c.decode(&raw, &mut decoded, 256, false, None).unwrap();
+            assert_eq!(decoded, [0., 0.5]);
+        }
     }
 }

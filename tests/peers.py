@@ -44,6 +44,9 @@ def client():
             print('waiting',flush=True)
             sys.stdin.readline()
         for i in range(4):dst[i]=src[(8 if role=='wdm' else 12)+i]
+        # Keep a quieter sample so clipping cannot hide a missing peer.
+        if role=='wdm':dst[1]=dst[0]*.25
+        else:dst[2+h]*=.25
     print('ready',flush=True)
     for i in range(1 if role=='late' else 2):
         for _ in range(10):
@@ -87,6 +90,7 @@ def asio_client(dll,key,profile):
         src=(D*4).from_address(buffers[0].halves[h])
         dst=(D*4).from_address(buffers[1].halves[h])
         dst[:]=src[:]
+        dst[2+h]*=.25
         n,t=(U*2)(),(U*2)()
         rc=method(17,P,P)(n,t)
         seen.append((h,direct,list(src),rc,list(n),list(t),list((U*10).from_address(time))[6:10]))
@@ -122,10 +126,10 @@ def check(dll,obj,call,backend,outputs,wdm=False):
             assert p.stdout.readline().strip()=='ready',role
         assert call(7)()==0
         if wdm:
-            assert list(outputs[0])==[1.75,-.25,.25,-.25],list(outputs[0])
+            assert list(outputs[0])==[1.,0.,.25,-.25],list(outputs[0])
         else:
-            assert list(outputs[0])==[2.25,-.25,-1.75,-.25],list(outputs[0])
-            assert list(outputs[1])==[.25,-2.25,.25,1.75],list(outputs[1])
+            assert list(outputs[0])==[1.,-.25,-.625,-.25],list(outputs[0])
+            assert list(outputs[1])==[.25,-1.,.25,.625],list(outputs[1])
         for key,p,role in workers:
             if role=='late':
                 assert p.stdout.readline().strip()=='waiting'
