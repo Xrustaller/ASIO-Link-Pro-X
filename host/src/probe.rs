@@ -161,7 +161,9 @@ fn short_wdm_block_stays_in_first_stereo_pair() {
         INPUT.set(Some([1234; F]));
         vad::Port::invoke(&mut port, vad::TRANSFER, &mut packet, false).unwrap();
         let (signal, silence) = packet[HEADER..].split_at(frames.min(F) * 4);
-        assert!(signal.chunks_exact(4).all(|s| s == [0xd2, 0x04, 0, 0]));
+        let (stereo, remainder) = signal.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(stereo.iter().all(|&s| s == 1234u32.to_le_bytes()));
         assert!(silence.iter().all(|&b| b == 0), "{frames} frames");
     }
 }
@@ -377,8 +379,36 @@ fn check_daw_queries(stream: &Standalone) {
 }
 
 #[cfg(test)]
+fn check_fixed_buffer_without_preference() {
+    unsafe extern "system" fn fixed(
+        _: Ptr,
+        min: *mut i32,
+        max: *mut i32,
+        preferred: *mut i32,
+        step: *mut i32,
+    ) -> i32 {
+        [*min, *max, *preferred, *step] = [32, 32, 0, 0];
+        0
+    }
+
+    let (table, device) = simulated_device(48000, 32);
+    let mut fixed_table = *table;
+    fixed_table[11] = fixed as Ptr;
+    // Both the replacement vtable and the device outlive the stream.
+    unsafe {
+        (*device.get()).table = fixed_table.as_ptr();
+        let bridge = Bridge::new(device.get().cast(), Profile::empty(), N).unwrap();
+        let stream = Standalone::open(bridge, null_mut()).unwrap();
+        assert_eq!(stream.frames(), 32);
+        ((*(*device.get()).callback).switch)(0, 1);
+        assert_eq!(stream.poll().unwrap().blocks, 1);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn check_tool() {
     mixer_tests::compare_paths();
+    check_fixed_buffer_without_preference();
     {
         let mut probe = Probe::new(Profile::empty()).unwrap();
         assert!(!probe.request_buffer_size(16));
