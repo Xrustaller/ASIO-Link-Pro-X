@@ -198,29 +198,35 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
                 return LRESULT(0);
             }
-            if msg == WM_LBUTTONDBLCLK {
-                app(|a| {
-                    if let Some((r, _)) = l.wire(xy, a) {
-                        a.selected = Some(r);
-                        a.edit(-1);
-                    }
-                });
-                redraw();
-                return LRESULT(0);
-            }
             if msg == WM_RBUTTONDOWN && app(|a| l.route_menu(xy, a)) {
                 action(win, Action::List);
                 redraw();
                 return LRESULT(0);
             }
             let dragging = app(|a| {
-                if let Some(p) = l.pin(xy, a) {
+                let pin = l.pin(xy, a);
+                let wire = if pin.is_none() || msg == WM_LBUTTONDBLCLK {
+                    l.wire(xy, a)
+                } else {
+                    None
+                };
+                if let Some(p) = pin {
                     a.begin(p, None, xy)
-                } else if let Some((r, p)) = l.wire(xy, a) {
+                } else if let Some((r, p)) = wire {
                     a.begin(p, Some(r), xy)
                 } else {
+                    a.drag = None;
                     a.selected = None;
                     a.note.clear()
+                }
+                if msg == WM_LBUTTONDBLCLK {
+                    if let (Some(d), Some((r, _))) = (&mut a.drag, wire) {
+                        // A line crossing a tile is still clickable. At a shared
+                        // dot require a selected cable instead of guessing one.
+                        if !ends(r).contains(&d.origin) || d.cable == Some(r) {
+                            d.delete_at = Some((xy, r));
+                        }
+                    }
                 }
                 if msg == WM_RBUTTONDOWN {
                     a.drag = None
@@ -250,7 +256,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 if a.knob.is_some() {
                     a.turn(xy.1)
                 } else if let Some(d) = &mut a.drag {
-                    std::mem::replace(&mut d.xy, xy) != xy
+                    d.move_to(xy)
                 } else {
                     let (hit, hand) = l.hover(a, xy);
                     if (hand || a.pressed_reset.is_some()) && IsWindowVisible(win).as_bool() {
@@ -297,7 +303,8 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 if a.knob.is_some() {
                     a.turn(xy.1);
                     a.finish_turn(false);
-                } else if a.drag.is_some() {
+                } else if let Some(d) = &mut a.drag {
+                    d.move_to(xy);
                     a.drop_at(l.pin(xy, a))
                 }
                 None

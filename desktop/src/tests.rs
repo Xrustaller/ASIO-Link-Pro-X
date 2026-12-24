@@ -147,6 +147,18 @@ fn desktop_roundtrip() {
             a.undo();
             assert!(a.routes.contains(&original));
         });
+        // A fast second press on a connected dot can arrive as DBLCLK.
+        // Releasing on another channel must complete the drag, not delete the feed.
+        proc(win, WM_LBUTTONDOWN, WPARAM(1), dot);
+        proc(win, WM_LBUTTONUP, WPARAM(0), dot);
+        proc(win, WM_LBUTTONDBLCLK, WPARAM(1), dot);
+        proc(win, WM_LBUTTONUP, WPARAM(0), point(Pin(DRIVER_OUT, 1)));
+        app(|a| {
+            assert!(a.routes.contains(&original));
+            assert_eq!(ends(a.selected.unwrap()), [Pin(DRIVER_OUT, 1), Pin(6, 0)]);
+            a.undo();
+            assert!(!a.dirty());
+        });
         drag(Pin(7, 15), Pin(DRIVER_OUT, 0));
         app(|a| {
             let r = a.selected.unwrap();
@@ -268,6 +280,26 @@ fn desktop_roundtrip() {
             a.undo();
             assert!(a.routes.contains(&route));
         });
+        // Grabbing the line itself still moves just the chosen endpoint.
+        let [rack, bus] = ends(route);
+        proc(win, WM_LBUTTONDOWN, WPARAM(1), wire);
+        let near = app(|a| a.drag.unwrap().origin);
+        let target = Pin(near.0, 20);
+        proc(win, WM_LBUTTONUP, WPARAM(0), point(target));
+        app(|a| {
+            assert!(!a.routes.contains(&route));
+            assert_eq!(a.routes.len(), count);
+            assert_eq!(
+                ends(a.selected.unwrap()),
+                if near == rack {
+                    [target, bus]
+                } else {
+                    [rack, target]
+                }
+            );
+            a.undo();
+            assert!(a.routes.contains(&route));
+        });
         let base = app(|a| {
             a.prefs.looper = true;
             a.prefs.net2 = true;
@@ -356,10 +388,35 @@ fn desktop_roundtrip() {
             a.measure();
             assert_eq!(a.levels.unwrap()[2], 1.);
         });
+        // SPEAKERS IN and DRIVER IN feed the same HOST IN. Adding physical
+        // monitoring must leave both feeds and the older DAW outputs intact.
+        drag(Pin(2, 2), Pin(1, 0));
+        app(|a| {
+            assert_eq!(ends(a.selected.unwrap()), [Pin(1, 0), Pin(6, 2)]);
+            a.edit(128);
+        });
+        drag(Pin(2, 2), Pin(DRIVER_OUT, 1));
+        app(|a| {
+            assert_eq!(ends(a.selected.unwrap()), [Pin(DRIVER_OUT, 1), Pin(6, 2)]);
+            let samples = a.levels.unwrap();
+            assert_eq!((samples[2], samples[33]), (1., 1.));
+            a.source = Some(0);
+            a.measure();
+            let samples = a.levels.unwrap();
+            assert_eq!((samples[0], samples[2], samples[33]), (1., 0.5, 0.5));
+            a.source = Some(65);
+            a.measure();
+            assert_eq!(a.levels.unwrap()[33], 1.);
+            a.source = Some(34);
+            a.undo();
+            a.undo();
+            a.undo();
+            assert!(!a.dirty());
+        });
         drag(Pin(6, 2), Pin(6, 5));
         app(|a| {
             assert_eq!(a.levels.unwrap()[5], 1.);
-            assert_eq!(a.levels.unwrap()[2], 0.);
+            assert_eq!(a.levels.unwrap()[2], 1.);
             a.edit(128);
             assert_eq!(a.levels.unwrap()[5], 0.5);
         });
@@ -599,7 +656,7 @@ fn desktop_roundtrip() {
         app(|a| {
             assert!(a.probe.is_none() && a.levels.is_none());
             let data = a.live.as_mut().unwrap().pulse(34);
-            assert_eq!((data[2], data[5]), (0., 1.));
+            assert_eq!((data[2], data[5]), (1., 1.));
             a.undo();
             assert_eq!(a.live.as_mut().unwrap().pulse(34)[2], 1.);
         });

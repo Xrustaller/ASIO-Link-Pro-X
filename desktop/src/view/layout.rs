@@ -173,11 +173,17 @@ impl Layout {
             let (mx, my) = ((xy.0 - x) as f64, (xy.1 - y) as f64);
             let t = ((mx * dx + my * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
             let d = (mx - t * dx).hypot(my - t * dy);
-            if d < distance || (Some(r) == a.selected && d < f64::from(RADIUS)) {
+            if d >= f64::from(RADIUS) {
+                continue;
+            }
+            // Endpoints and mouse coordinates are rounded to whole pixels.
+            // Prefer the selection only within one pixel of a crossing.
+            let score = if Some(r) == a.selected { d - 1. } else { d };
+            if score < distance {
                 let [p, q] = ends(r);
                 best = Some((r, if t < 0.5 { p } else { q }));
-                distance = d;
-                if Some(r) == a.selected {
+                distance = score;
+                if score < 0. {
                     break;
                 }
             }
@@ -493,6 +499,10 @@ mod tests {
         for route in [left, right] {
             a.selected = Some(route);
             assert_eq!(layout.wire(cross, &a).unwrap().0, route);
+            let neighbor = if route == left { right } else { left };
+            let [(x, y), (u, v)] = grid.endpoints(neighbor).unwrap();
+            let near = ((x * 3 + u * 2) / 5, (y * 3 + v * 2) / 5);
+            assert_eq!(layout.wire(near, &a).unwrap().0, neighbor);
             for pin in ends(route) {
                 assert_eq!(layout.wire(grid.dot(pin), &a), Some((route, pin)));
             }

@@ -18,6 +18,9 @@ impl Pin {
     pub fn bus(self) -> bool {
         self.0 == 6 || self.0 == 7
     }
+    fn input(self) -> bool {
+        matches!(self.0, 1 | 2 | 4)
+    }
 }
 pub fn ends(r: Route) -> [Pin; 2] {
     [Pin(r.group, r.row), Pin(6 + r.bank as u32, r.column)]
@@ -28,6 +31,19 @@ pub struct Drag {
     pub cable: Option<Route>,
     pub wire: bool,
     pub xy: (i32, i32),
+    pub delete_at: Option<((i32, i32), Route)>,
+}
+impl Drag {
+    pub fn move_to(&mut self, xy: (i32, i32)) -> bool {
+        // A second mouse-down may start a drag even if Windows reports a double-click.
+        if self
+            .delete_at
+            .is_some_and(|((x, y), _)| x.abs_diff(xy.0) > 4 || y.abs_diff(xy.1) > 4)
+        {
+            self.delete_at = None;
+        }
+        std::mem::replace(&mut self.xy, xy) != xy
+    }
 }
 #[derive(Clone, Copy)]
 pub struct Knob {

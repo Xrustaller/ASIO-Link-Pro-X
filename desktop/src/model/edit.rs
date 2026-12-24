@@ -198,29 +198,66 @@ impl App {
         }
         self.commit(old)
     }
+    fn cable_at(&self, pin: Pin) -> Option<Route> {
+        let visible = |r: &Route| {
+            let pins = ends(*r);
+            pins.contains(&pin)
+                && (!matches!(r.group, 4 | 5)
+                    || (self.preview.is_none() && self.tab_visible(self.rack)))
+                && pins.iter().all(|p| p.1 < self.count(p.0))
+        };
+        // A shared endpoint alone does not identify which cable to extend.
+        self.selected.filter(visible).or_else(|| {
+            let mut candidates = self.routes.iter().copied().filter(visible);
+            let first = candidates.next()?;
+            candidates.next().is_none().then_some(first)
+        })
+    }
+    fn extend_route(&self, d: Drag, to: Pin) -> Option<Route> {
+        // Rack-to-rack gestures share a HOST channel. In either direction
+        // prefer the source feed over an unrelated return on the output.
+        let (mut route, target) = if !d.origin.input() && to.input() {
+            (self.cable_at(to)?, d.origin)
+        } else if let Some(route) = d.cable {
+            (route, to)
+        } else if d.origin.input() && to.input() {
+            (self.cable_at(to)?, d.origin)
+        } else {
+            return None;
+        };
+        if target.bus() {
+            route.bank = (target.0 - 6) as u8;
+            route.column = target.1;
+        } else {
+            route.group = target.0;
+            route.row = target.1;
+        }
+        if d.origin.input() != to.input() {
+            // The input gain has already been applied before the split.
+            route.level = 256;
+        }
+        Some(route)
+    }
     pub fn begin(&mut self, origin: Pin, wire: Option<Route>, xy: (i32, i32)) {
-        let cable = wire
-            .or(self.selected.filter(|r| ends(*r).contains(&origin)))
-            .or_else(|| {
-                let mut candidates = self
-                    .available_routes()
-                    .filter(|r| ends(*r).contains(&origin));
-                let first = candidates.next()?;
-                candidates.next().is_none().then_some(first)
-            });
+        let cable = wire.or_else(|| self.cable_at(origin));
         self.selected = cable;
         self.drag = Some(Drag {
             origin,
             cable,
             wire: wire.is_some(),
             xy,
+            delete_at: None,
         });
         self.note.clear();
     }
     pub fn drop_at(&mut self, pin: Option<Pin>) {
-        let (Some(d), Some(to)) = (self.drag.take(), pin) else {
+        let Some(d) = self.drag.take() else { return };
+        if let Some((_, route)) = d.delete_at.filter(|_| pin.is_none_or(|p| p == d.origin)) {
+            self.selected = Some(route);
+            self.edit(-1);
             return;
-        };
+        }
+        let Some(to) = pin else { return };
         if to == d.origin {
             return;
         }
@@ -228,18 +265,13 @@ impl App {
         if !same && d.wire {
             return;
         }
-        let mut r = if same {
-            let Some(mut r) = d.cable else {
+        // A pin starts an additional route. Only a cable grabbed by its line
+        // can move, and an output must never replace the input feeding its bus.
+        let r = if same {
+            let Some(r) = self.extend_route(d, to) else {
                 self.note = asio_link_host::tr!(SELECT_A_CONNECTION).into();
                 return;
             };
-            if to.bus() {
-                r.bank = (to.0 - 6) as u8;
-                r.column = to.1
-            } else {
-                r.group = to.0;
-                r.row = to.1
-            }
             r
         } else {
             let (a, b) = if to.bus() {
@@ -261,14 +293,138 @@ impl App {
             return;
         }
         let old = self.profile.bytes().to_vec();
-        if same {
-            let from = d.cable.unwrap();
-            self.profile.set(Route { level: -1, ..from }).unwrap();
-            r.level = from.level
+        if d.wire && d.origin.input() == to.input() {
+            self.profile
+                .set(Route {
+                    level: -1,
+                    ..d.cable.unwrap()
+                })
+                .unwrap();
         }
         self.profile.set(r).unwrap();
         self.commit(old);
         self.selected = Some(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drag(a: &mut App, from: Pin, to: Pin) {
+        a.begin(from, None, (0, 0));
+        a.drop_at(Some(to));
+    }
+
+    #[test]
+    fn branch_input_to_outputs_without_replacing_the_feed() {
+        let mut a = App::new();
+        let input = Pin(1, 0);
+        let bus = Pin(6, 3);
+        drag(&mut a, input, bus);
+        a.edit(128);
+        let feed = a.selected.unwrap();
+        let base = a.encode(false).unwrap();
+        for target in [Pin(DRIVER_OUT, 0), Pin(DRIVER_OUT, 1), Pin(3, 5)] {
+            let before = a.routes.clone();
+            drag(&mut a, input, target);
+            assert!(a.routes.contains(&feed), "lost DRIVER IN -> HOST IN");
+            assert!(before.iter().all(|r| a.routes.contains(r)));
+            let branch = a.selected.unwrap();
+            assert_eq!(ends(branch), [target, bus]);
+            assert_eq!(branch.level, 256);
+            a.edit(64);
+            drag(&mut a, input, target);
+            assert_eq!(a.selected.unwrap().level, 64);
+            assert_eq!(a.routes.len(), before.len() + 1);
+        }
+        let disk = a.encode(false).unwrap();
+        let mut restored = App::new();
+        restored.restore_tool(&disk);
+        assert_eq!(restored.routes, a.routes);
+        for _ in 0..6 {
+            a.undo();
+        }
+        assert!(a.profile.bytes() == base);
+    }
+
+    #[test]
+    fn shared_input_and_returns_survive_reverse_drags_and_duplicate_moves() {
+        let mut a = App::with_profile(Profile::empty(), None);
+        let speakers = Pin(2, 14);
+        let mic = Pin(1, 0);
+        let bus = Pin(6, 14);
+        let out = Pin(DRIVER_OUT, 0);
+        drag(&mut a, mic, bus);
+        drag(&mut a, speakers, mic);
+        let feed = a.selected.unwrap();
+        assert_eq!(ends(feed), [speakers, bus]);
+        drag(&mut a, speakers, out);
+        let monitor = a.selected.unwrap();
+        assert_eq!(ends(monitor), [out, bus]);
+        assert!(a.routes.iter().any(|r| ends(*r) == [out, Pin(7, 0)]));
+        let before = a.encode(false).unwrap();
+        drag(&mut a, out, speakers);
+        assert_eq!(a.selected, Some(monitor));
+        a.begin(bus, Some(monitor), (0, 0));
+        a.drop_at(Some(Pin(7, 0)));
+        assert!(a.profile.bytes() == before);
+        a.undo();
+        assert!(a.profile.legacy_outputs());
+        assert!(a.routes.contains(&feed));
+        drag(&mut a, out, speakers);
+        assert!(a.profile.bytes() == before);
+        a.edit(-1);
+        assert!(a.routes.contains(&feed) && !a.routes.contains(&monitor));
+        a.undo();
+        assert!(a.profile.bytes() == before);
+    }
+
+    #[test]
+    fn ambiguous_feed_needs_a_selection_and_hidden_channels_are_ignored() {
+        let mut a = App::new();
+        a.channels = 64;
+        let speakers = Pin(2, 31);
+        let out = Pin(DRIVER_OUT, 1);
+        drag(&mut a, speakers, Pin(6, 31));
+        drag(&mut a, Pin(7, 63), speakers);
+        let selected = a.selected.take().unwrap();
+        drag(&mut a, speakers, out);
+        assert_eq!(a.routes.len(), 2);
+        assert!(!a.note.is_empty());
+        a.selected = Some(selected);
+        drag(&mut a, speakers, out);
+        assert_eq!(ends(a.selected.unwrap()), [out, Pin(7, 63)]);
+        a.channels = 32;
+        a.selected = Some(selected);
+        drag(&mut a, speakers, out);
+        assert_eq!(ends(a.selected.unwrap()), [out, Pin(6, 31)]);
+        assert_eq!(a.routes.len(), 4);
+    }
+
+    #[test]
+    fn fan_out_in_each_auxiliary_rack_uses_only_its_own_host_bus() {
+        let mut a = App::new();
+        a.prefs.network = true;
+        a.prefs.looper = true;
+        a.prefs.net2 = true;
+        a.channels = 64;
+        for (rack, i) in [(4, 1), (6, 63), (8, 15)] {
+            a.show_pair(rack).unwrap();
+            let bus = Pin(7, i);
+            drag(&mut a, Pin(4, i), bus);
+            drag(&mut a, Pin(4, i), Pin(5, i));
+            assert_eq!(ends(a.selected.unwrap()), [Pin(5, i), bus]);
+        }
+        let disk = a.encode(false).unwrap();
+        a.restore_tool(&disk);
+        for (rack, i) in [(8, 15), (4, 1), (6, 63)] {
+            a.show_pair(rack).unwrap();
+            assert_eq!(a.routes.len(), 2);
+            for g in [4, 5] {
+                assert!(a.routes.iter().any(|r| ends(*r) == [Pin(g, i), Pin(7, i)]));
+            }
+        }
     }
 }
 
