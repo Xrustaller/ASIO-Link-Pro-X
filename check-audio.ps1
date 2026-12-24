@@ -24,6 +24,7 @@ try {
         'warm::tests::first_sample_after_idle'
     )
     $desktopChecks = @(
+        'tests::recovery::idle_driver_reinit'
         'devices::tools::wdm_failure_survives_replacement_and_clean_stop'
         'live::wdm_delay_retry_uses_the_current_profile'
         'live::refresh::tests::service_matches_full_frame'

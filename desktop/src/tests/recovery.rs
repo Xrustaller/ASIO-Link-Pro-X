@@ -100,8 +100,10 @@ fn resume_after_cancel() {
     }
 }
 
-#[inline(never)]
-pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str) {
+fn start_test_daw(
+    exe: &std::path::Path,
+    mode: &str,
+) -> (std::process::Child, PathBuf, std::time::Instant) {
     use std::time::{Duration, Instant};
     let marker =
         std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
@@ -120,6 +122,88 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
         assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(5));
     }
+    (child, marker, deadline)
+}
+
+#[test]
+#[ignore = "requires the isolated ASIO probe and the x64 COM test client"]
+fn idle_driver_reinit() {
+    use asio_link_host::{invite::Invite, probe::Probe, DawReset};
+    use std::time::{Duration, Instant};
+    let exe = PathBuf::from(std::env::var_os("ASIO_TEST_CLIENT_EXE").unwrap());
+    let (mut child, marker, deadline) = start_test_daw(&exe, "idle");
+    let wait_marker = |child: &mut std::process::Child| {
+        while !marker.exists() {
+            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let mut probe = Probe::new(daw::direct(32).main).unwrap();
+    let mut previous: Option<DawReset> = None;
+    for step in 0..3 {
+        let stream = probe.stream();
+        let key = stream.add_daw(500).unwrap();
+        let invite = Invite {
+            key,
+            rate: stream.rate(),
+            frames: stream.frames() as u32,
+            channels: 32,
+            profile: daw::direct(32),
+        };
+        // Simulate a gap after the old stream closes, before the next
+        // invitation is published. init must not report a usable stale stream.
+        if step == 2 {
+            drop(previous.take());
+            std::fs::remove_file(&marker).unwrap();
+            wait_marker(&mut child);
+        }
+        let ticket = invite.publish_daw(&exe, child.id()).unwrap();
+        if let Some(old) = previous.as_mut() {
+            old.replacement(invite.rate as u32, invite.frames);
+        }
+        std::fs::remove_file(&marker).unwrap();
+        while stream.peer_status(key) != Some(1) {
+            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let block = probe.measure(2).unwrap();
+        assert_eq!(block[32 + 7], 0.5, "first DAW return at step {step}");
+        // A redundant init during playback must keep the same stream alive.
+        wait_marker(&mut child);
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(probe.silence().unwrap()[32 + 7], 0.);
+        if step == 2 {
+            break;
+        }
+        // CLAIM=3 alone cannot distinguish stop() from disposeBuffers().
+        wait_marker(&mut child);
+        assert_eq!(probe.stream().peer_status(key), Some(3));
+        if step == 0 {
+            assert!(probe.request_buffer_change());
+        } else {
+            probe.request_rate(44100);
+        }
+        let (activity, deferred) = probe.stream().poll_for_restart(None).unwrap();
+        assert!(activity.reset);
+        previous = Some(deferred.unwrap());
+        drop(ticket);
+        probe = probe.reopen(daw::direct(32).main).unwrap();
+    }
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("test DAW did not release its ASIO object");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+#[inline(never)]
+pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str) {
+    use std::time::{Duration, Instant};
+    let (mut child, marker, deadline) = start_test_daw(exe, mode);
     if matches!(mode, "first" | "again" | "retry") {
         // Use the enumerated ID only. The test host must never activate hardware.
         let (id, has_catalog) = app(|a| {

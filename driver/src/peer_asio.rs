@@ -220,8 +220,26 @@ unsafe fn device<'a>(p: This) -> &'a Device {
     (*p).peer.as_ref().unwrap()
 }
 pub(super) unsafe extern "system" fn init(p: This, _: Ptr) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) && refresh(p).is_none() {
-        return 0;
+    let d = device(p);
+    // A card can change format after disposeBuffers, while the DAW retains
+    // this object and no worker is listening for reset notifications.
+    // halt holds the thread lock while joining. A callback re-entering init
+    // during stop must not wait on its own thread's completion.
+    let idle_reinit = (*p).desktop
+        && d.initialized.load(SeqCst)
+        && d.thread.try_lock().is_ok_and(|worker| worker.is_none())
+        && d.work.lock().unwrap().buffers.is_none();
+    if idle_reinit || d.awaiting_driver.load(SeqCst) {
+        let _ = refresh(p);
+        let d = device(p);
+        // There may be a gap between retiring the old stream and publishing
+        // its replacement. Keep format queries disabled until init succeeds.
+        if d.work.lock().unwrap().remote.is_closed() {
+            d.awaiting_driver.store(true, SeqCst);
+        }
+        if d.awaiting_driver.load(SeqCst) {
+            return 0;
+        }
     }
     device(p).initialized.store(true, SeqCst);
     1

@@ -64,9 +64,12 @@ impl Remote {
     pub fn capabilities(&self) -> Capabilities {
         self.pipe.capabilities()
     }
+    pub fn is_closed(&self) -> bool {
+        self.pipe.get(CLOSED) != 0
+    }
     // Called only during serialized IASIO setup, never from a render callback.
     pub fn request_change(&self, hz: u32, n: i32) -> bool {
-        if self.pipe.get(CLAIM) != 3 || self.pipe.get(CLOSED) != 0 {
+        if self.pipe.get(CLAIM) != 3 || self.is_closed() {
             return false;
         }
         let word = self.pipe.word(CHANGE);
@@ -127,14 +130,14 @@ impl Remote {
             return false;
         }
         let deadline = Instant::now() + Duration::from_secs(3);
-        while self.pipe.get(CLOSED) == 0 && Instant::now() < deadline {
+        while !self.is_closed() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         // Cancel only an unclaimed release. Once the host owns it, the old
         // format is invalid even if the new driver is still opening.
         slot.compare_exchange(released, 0, std::sync::atomic::Ordering::AcqRel, Acquire)
             .is_err()
-            || self.pipe.get(CLOSED) != 0
+            || self.is_closed()
     }
     pub fn take_notices(&self) -> u32 {
         self.take_events().0
@@ -209,7 +212,7 @@ impl Remote {
     }
 
     pub fn enable(&mut self) -> Result<()> {
-        if self.pipe.get(CLOSED) != 0 {
+        if self.is_closed() {
             return Err(Error::Init);
         }
         let p = &self.pipe;

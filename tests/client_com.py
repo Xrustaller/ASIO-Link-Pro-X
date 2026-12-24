@@ -18,7 +18,7 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again','retry'):
+if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first','again','retry'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
@@ -149,12 +149,45 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again
             assert not u.FindWindowExW(None,win,name,None)
         assert call(factory,2)()==0
         sys.exit(0)
-    if sys.argv[1]=='switch':
+    if sys.argv[1] in ('idle','switch'):
         def wait_for(check):
             deadline=time.monotonic()+8
             while not check() and time.monotonic()<deadline:
                 time.sleep(.002)
             assert check(), (messages,received)
+    if sys.argv[1]=='idle':
+        # The DAW keeps its COM object, but the card changes format after
+        # disposeBuffers, when no callback thread can deliver reset notices.
+        def next_stage():
+            marker.touch()
+            wait_for(lambda:not marker.exists())
+        for i,(hz,frames) in enumerate([(48000,256),(48000,512),(44100,512)]):
+            if i==2:
+                next_stage()
+                assert call(device,3,P)(None)==0
+                assert call(device,13,P)(c.byref(c.c_double()))!=0
+            if i:
+                next_stage()
+                assert call(device,3,P)(None)==1
+            sizes=[I() for _ in range(4)]
+            rate=c.c_double()
+            assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
+            assert call(device,13,P)(c.byref(rate))==0
+            actual=rate.value,sizes[2].value
+            assert actual==(hz,frames),(actual,(hz,frames))
+            assert call(device,19,P,I,I,P)(lanes,2,frames,callbacks)==0
+            assert call(device,7)()==0
+            wait_for(lambda:len(received)==2*i+1)
+            # A redundant init while running must not wait on the audio worker.
+            assert call(device,3,P)(None)==1
+            next_stage()
+            wait_for(lambda:len(received)==2*i+2)
+            assert call(device,8)()==0 and call(device,20)()==0
+            assert received==[1.,0.]*(i+1),received
+            assert not messages and not rates,(messages,rates)
+        assert call(device,2)()==0 and call(factory,2)()==0
+        sys.exit(0)
+    if sys.argv[1]=='switch':
         sizes=[I() for _ in range(4)]
         hz=c.c_double()
         for i in range(3):
