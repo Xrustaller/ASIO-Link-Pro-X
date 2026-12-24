@@ -88,7 +88,8 @@ The [v0.7.0 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/ta
 
 ## Mixer and monitoring
 
-- A red border marks a peak above 0 dBFS. A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Tools → WDM diagnostics**.
+- **ASIO DRIVER OUT** clips the final sum at 0 dBFS before sending it to the audio interface. The meters and overload counter use the peak before clipping. A red border marks peaks above 0 dBFS.
+- A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Tools → WDM diagnostics**.
 - In **Menu → Monitoring**, check processing times, period overruns and missed client blocks. If you hear crackling with a small buffer, try a larger buffer in the ASIO control panel.
 - Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately under **Menu → Routing tabs**. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
 
