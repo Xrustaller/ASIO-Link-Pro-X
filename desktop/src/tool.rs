@@ -131,8 +131,11 @@ unsafe fn notify() {
         );
     }
 }
+pub(super) fn settings_changed(msg: u32) -> bool {
+    msg >= 0xc000 && CHANGED.with(|m| *m == msg)
+}
 pub unsafe fn sync(main: HWND, msg: u32, wp: WPARAM) -> bool {
-    if msg < 0xc000 || !CHANGED.with(|m| *m == msg) {
+    if !settings_changed(msg) {
         return false;
     }
     if wp.0 == std::process::id() as usize {
@@ -181,11 +184,14 @@ pub unsafe fn close() {
     }
 }
 pub unsafe fn load_language() {
+    i18n::set_language(saved_language());
+}
+pub(super) unsafe fn saved_language() -> Language {
     // Per-user override takes precedence over the installer's machine default.
     let saved = file()
         .ok()
         .and_then(|f| std::fs::read_to_string(f.with_file_name("Language.txt")).ok());
-    let language = Language::preferred(saved.as_deref(), || {
+    Language::preferred(saved.as_deref(), || {
         let mut buf = [0u16; 64];
         let mut size = size_of_val(&buf) as u32;
         if !RegGetValueW(
@@ -203,8 +209,7 @@ pub unsafe fn load_language() {
         }
         let end = buf.iter().position(|&c| c == 0)?;
         Some(String::from_utf16_lossy(&buf[..end]))
-    });
-    i18n::set_language(language);
+    })
 }
 pub fn check_at_start() -> bool {
     file()

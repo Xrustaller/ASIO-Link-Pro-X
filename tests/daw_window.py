@@ -1,7 +1,7 @@
 """Exercise the real DLL and UI on an isolated Win32 desktop without audio or registration."""
 import ctypes as c
 from ctypes import wintypes as w
-import os, shutil, sys, tempfile, time, threading, uuid
+import os, shutil, sys, tempfile, time, threading, uuid, winreg
 from pathlib import Path
 import subprocess
 
@@ -10,7 +10,58 @@ k=c.WinDLL("kernel32",use_last_error=True)
 P=c.c_void_p
 I=c.c_int32
 
-def shared_settings(daw_pid):
+LANGUAGE_FILE=Path("AsioLinkRust")/"Language.txt"
+LANGUAGE_CODES=(b"ru",b"en")
+SAVED_LANGUAGE={"embedded":1,"external":0}
+
+def installer_language():
+    # Read the x64 installer default without modifying the machine registry.
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"Software\ASIO Link Pro X") as key:
+            code,kind=winreg.QueryValueEx(key,"Language")
+    except FileNotFoundError:
+        return 0  # Portable build without an installer.
+    if kind!=winreg.REG_SZ:return 0
+    return 0 if code.strip().lower()=="ru" else 1
+
+def control_text(win,item):
+    buf=c.create_unicode_buffer(128)
+    u.GetDlgItemTextW(win,item,buf,len(buf))
+    return buf.value
+
+def check_language(menu,lang):
+    assert u.SendDlgItemMessageW(menu,15,0x147,0,0)==lang
+    assert control_text(menu,85)==('Язык','Language')[lang]
+
+def check_picker_language(dlg,lang):
+    assert control_text(dlg,90)==('Выберите ASIO-драйвер.','Select an ASIO driver.')[lang]
+    assert control_text(dlg,20)==('Включить ASIOVADPRO','Enable ASIOVADPRO')[lang]
+    assert control_text(dlg,1)==('ОК','OK')[lang]
+    assert control_text(dlg,2)==('Отмена','Cancel')[lang]
+    count=u.SendDlgItemMessageW(dlg,10,0x146,0,0)
+    prompt=c.create_unicode_buffer(128)
+    assert 0<u.SendDlgItemMessageW(dlg,10,0x149,0,0)<len(prompt)
+    u.SendDlgItemMessageW(dlg,10,0x148,0,prompt)
+    labels=(('ASIO-драйверы x64 не найдены','No x64 ASIO drivers found'),
+            ('Выберите ASIO x64','Select ASIO x64'))
+    assert prompt.value==labels[count>1][lang]
+
+def switch_open_picker(dlg,lang,selection):
+    # Deliver the settings notification to this dialog alone. Its DAW thread
+    # must work even when the mixer has not processed the broadcast yet.
+    msg=u.RegisterWindowMessageW("ASIO.Link.Pro.X.SettingsChanged.1")
+    assert msg
+    count=u.SendDlgItemMessageW(dlg,10,0x146,0,0)
+    for language in (1-lang,lang):
+        LANGUAGE_FILE.write_bytes(LANGUAGE_CODES[language])
+        u.SendMessageW(dlg,msg,0,0)
+        check_picker_language(dlg,language)
+        assert u.SendDlgItemMessageW(dlg,10,0x146,0,0)==count
+        assert u.SendDlgItemMessageW(dlg,10,0x147,0,0)==selection
+        assert u.SendDlgItemMessageW(dlg,20,0xf0,0,0)==0
+        assert bool(u.IsWindowEnabled(P(u.GetDlgItem(dlg,1))))==bool(selection)
+
+def shared_settings(daw_pid,lang):
     # This desktop and LOCALAPPDATA are private to the test.
     u.FindWindowExW.restype=P
     u.GetDlgItem.restype=P
@@ -61,6 +112,7 @@ def shared_settings(daw_pid):
         click(win,1)
         wait_for(lambda:not u.IsWindow(win) and u.IsWindowEnabled(settings))
     daw=wait_for(lambda:dialog(daw_pid))
+    check_language(daw,lang)
     online=os.environ.get('ASIO_TEST_GITHUB')=='1'
     assert checked(daw,31)==online
     if online:
@@ -73,10 +125,12 @@ def shared_settings(daw_pid):
                     or 'GitHub' in status(window,57))
         wait_for(lambda:released(daw))
         click(daw,31)
-    proc=subprocess.Popen([str(Path.cwd()/"ASIO Link Pro X.exe")])
+    command=[str(Path.cwd()/"ASIO Link Pro X.exe")]
+    proc=subprocess.Popen(command)
     try:
         main=P(wait_for(lambda:u.FindWindowW("AsioRustDesktopX64",None)))
         other=wait_for(lambda:dialog(proc.pid))
+        check_language(other,lang)
         embedded=daw_pid==os.getpid()
         assert checked(daw,33)==checked(other,33)==embedded
         click(other,33)
@@ -99,12 +153,12 @@ def shared_settings(daw_pid):
         assert saved_check.read_bytes()==b"0"
         # Language updates must not discard unsaved controls either.
         click(other,25)
-        lang=u.SendDlgItemMessageW(other,15,0x147,0,0)
-        assert lang in (0,1)
         about(other,lang)
         u.SendDlgItemMessageW(daw,15,0x14e,1-lang,0)
         u.SendMessageW(daw,0x111,15|(1<<16),0)
         wait_for(lambda:u.SendDlgItemMessageW(other,15,0x147,0,0)==1-lang)
+        assert LANGUAGE_FILE.read_bytes()==LANGUAGE_CODES[1-lang]
+        check_language(other,1-lang)
         about(daw,1-lang)
         assert checked(other,25)
         # A local edit must survive an incoming update.
@@ -125,11 +179,7 @@ def shared_settings(daw_pid):
         assert saved[23]==saved[25]==1
         assert not checked(restored,32) and saved[24]==2
         # A DAW owns its session. Its menu button must only dismiss the dialog.
-        def caption(win):
-            buf=c.create_unicode_buffer(64)
-            u.GetDlgItemTextW(win,59,buf,len(buf))
-            return buf.value
-        assert caption(restored)==('Закрыть меню','Close menu')[1-lang]
+        assert control_text(restored,59)==('Закрыть меню','Close menu')[1-lang]
         click(restored,59)
         wait_for(lambda:not dialog(daw_pid))
         assert u.FindWindowW("AsioLinkProX-"+str(os.getpid()),None)
@@ -140,12 +190,20 @@ def shared_settings(daw_pid):
         # Escape closes the menu. Only the explicit exit button quits.
         assert u.PostMessageW(main,0x100,115,0)
         menu=wait_for(lambda:dialog(proc.pid))
-        assert caption(menu)==('Выход','Exit')[1-lang]
+        assert control_text(menu,59)==('Выход','Exit')[1-lang]
         assert u.PostMessageW(P(u.GetDlgItem(menu,59)),0x100,27,0)
         wait_for(lambda:not dialog(proc.pid))
         assert proc.poll() is None
         assert u.PostMessageW(main,0x100,115,0)
         click(wait_for(lambda:dialog(proc.pid)),59)
+        assert proc.wait(timeout=5)==0
+        # A fresh process must load the saved language without a change notification.
+        proc=subprocess.Popen(command)
+        main=P(wait_for(lambda:u.FindWindowW("AsioRustDesktopX64",None)))
+        assert u.PostMessageW(main,0x100,115,0)
+        menu=wait_for(lambda:dialog(proc.pid))
+        check_language(menu,1-lang)
+        click(menu,59)
         assert proc.wait(timeout=5)==0
     finally:
         if proc.poll() is None:
@@ -217,11 +275,14 @@ def worker():
                 if (owner.value!=os.getpid() or not u.IsWindowVisible(dlg)
                     or not u.GetDlgItem(dlg,10) or u.GetDlgItem(dlg,27)):continue
                 assert not u.IsWindowEnabled(hwnd)
+                lang=('Отмена','Cancel').index(control_text(dlg,2))
+                check_picker_language(dlg,lang)
                 assert u.SendDlgItemMessageW(dlg,10,0x147,0,0)==selection
                 assert bool(u.IsWindowEnabled(P(u.GetDlgItem(dlg,1))))==bool(selection)
                 if menu:
                     assert not u.IsWindowEnabled(menu)
                     assert u.SendDlgItemMessageW(dlg,20,0xf0,0,0)==0
+                    switch_open_picker(dlg,lang,selection)
                 else:
                     assert not selection
                     u.SendMessageW(dlg,0x111,1,0)
@@ -230,11 +291,19 @@ def worker():
                 assert u.PostMessageW(dlg,16,0,0)
                 thread.join(2)
                 assert not thread.is_alive() and result[-1]==0
-                return
+                return lang
             time.sleep(.025)
         raise AssertionError("first-run driver picker missing")
-    cancel_picker(3.2)
+    mode=sys.argv[-1]
+    lang=cancel_picker(3.2)
+    if mode=='default':
+        # Opening the picker must not pin the machine default.
+        assert lang==installer_language()
+        assert not LANGUAGE_FILE.exists()
+    else:
+        assert lang==SAVED_LANGUAGE[mode]
     menu=wait_menu()
+    check_language(menu,lang)
     assert u.SendDlgItemMessageW(menu,20,0xf0,0,0)==1
     u.SendDlgItemMessageW(menu,20,0xf5,0,0)
     selection=int(u.SendDlgItemMessageW(menu,10,0x146,0,0)>1)
@@ -248,7 +317,7 @@ def worker():
     assert b"retry" in message.value,message.value
     thread=threading.Thread(target=lambda:result.append(call(device,3,P)(None)),daemon=True)
     thread.start()
-    cancel_picker(.05,menu,selection)
+    assert cancel_picker(.05,menu,selection)==lang
     assert wait_menu().value==menu.value and u.IsWindowEnabled(hwnd)
     assert u.SendDlgItemMessageW(menu,25,0xf0,0,0)==1
     u.SendDlgItemMessageW(menu,25,0xf5,0,0)
@@ -261,10 +330,9 @@ def worker():
     # Closing the independent configuration window must still work.
     pid=w.DWORD()
     u.GetWindowThreadProcessId(hwnd,c.byref(pid))
-    mode=sys.argv[-1]
     embedded=mode in ('default','embedded')
     assert (pid.value==os.getpid())==embedded,(mode,pid.value,os.getpid())
-    shared_settings(pid.value)
+    shared_settings(pid.value,lang)
     # Wait for the engine thread, never the test's own process.
     if embedded:
         k.OpenThread.restype=P
@@ -298,6 +366,7 @@ def main(mode='default'):
         # A first launch has no preference file. Upgrades keep either saved choice.
         if mode!='default':
             (d/'AsioLinkRust'/'Engine.txt').write_bytes({'embedded':b'1','external':b'0'}[mode])
+            (d/LANGUAGE_FILE).write_bytes(LANGUAGE_CODES[SAVED_LANGUAGE[mode]])
         if os.environ.get('ASIO_TEST_GITHUB')!='1':
             (d/'AsioLinkRust'/'Updates.txt').write_bytes(b"0")
         desktop='ASIO-test-'+uuid.uuid4().hex
@@ -324,6 +393,7 @@ def main(mode='default'):
         print("PASS: DAW reconnected after cancelled close and first setup started ASIO")
         return
     print(f"PASS: engine mode {mode}, DAW and standalone settings sync, pending edits and persistence")
+    print("PASS: language in the open driver picker, DAW and standalone menus, and after restart")
     print("PASS: About opens and closes in both languages")
     print("PASS: startup update preference shared between DAW and standalone")
     print("PASS: first init waits for driver selection, cancel and retry, one DAW window, controlPanel and COM release")
