@@ -82,6 +82,10 @@ pub unsafe fn needs_setup(win: HWND) {
         Some(HANDLE(1usize as _)),
     );
 }
+fn saved_snapshot(data: &[u8], id: GUID) -> Option<tool::Snapshot<'_>> {
+    let snapshot = tool::Prefs::decode(data)?;
+    (snapshot.prefs.auto && snapshot.driver == Some(id)).then_some(snapshot)
+}
 pub fn restore(a: &mut App, id: GUID) -> bool {
     let Some(session) = &a.daw else { return false };
     let Ok(data) = fs::read(session.snapshot(id)) else {
@@ -89,15 +93,12 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
     };
     let Some(tool::Snapshot {
         prefs: mut cfg,
-        driver: Some(saved),
         profile,
-    }) = tool::Prefs::decode(&data)
+        ..
+    }) = saved_snapshot(&data, id)
     else {
         return false;
     };
-    if !cfg.auto || saved != id {
-        return false;
-    }
     // A valid snapshot with a changed external profile still needs manual review.
     // Missing or damaged settings must instead return to driver selection.
     a.driver = Some(id);
@@ -222,10 +223,9 @@ pub unsafe fn startup(win: HWND, auto: bool, since: Instant) -> windows::core::R
     if SetTimer(Some(win), TIMER, 250, None) == 0 {
         return Err(windows::core::Error::from_thread());
     }
-    // Leave the mixer hidden while IASIO::init owns the modal picker.
-    if !auto && app(|a| a.driver.is_none()) {
-        return request_driver(win);
-    }
+    startup::start(win, auto, since)
+}
+unsafe fn show_mixer(win: HWND, auto: bool) {
     // A DAW may release its ASIO device whenever another window takes focus.
     let mode = app(|a| {
         if auto && a.prefs.minimized {
@@ -241,12 +241,9 @@ pub unsafe fn startup(win: HWND, auto: bool, since: Instant) -> windows::core::R
         }
     });
     let _ = ShowWindow(win, mode);
-    if auto {
-        startup::start_saved(win, since);
-    } else {
+    if !auto {
         needs_setup(win);
     }
-    Ok(())
 }
 fn picker_state() -> usize {
     if app(|a| a.prefs.wdm) {
@@ -409,8 +406,8 @@ pub unsafe fn tick(win: HWND) {
     }
 }
 
-#[test]
-fn restores_profile_by_driver() {
+#[cfg(test)]
+fn test_session() -> (App, PathBuf) {
     let dir = std::env::temp_dir().join(format!("asio-host-{:?}", GUID::new().unwrap()));
     fs::create_dir(&dir).unwrap();
     let pid = std::process::id();
@@ -428,6 +425,48 @@ fn restores_profile_by_driver() {
         resume: false,
         pending: None,
     });
+    (a, dir)
+}
+
+#[test]
+fn only_wait_for_a_missing_driver_with_a_valid_saved_session() {
+    let (mut a, dir) = test_session();
+    let id = GUID::new().unwrap();
+    let other = GUID::new().unwrap();
+    let path = a.daw.as_ref().unwrap().snapshot(id);
+    a.drivers = vec![asio_link_host::catalog::Entry {
+        id: other,
+        name: "Other".into(),
+    }];
+    a.driver = Some(other);
+    assert_eq!(startup::missing_driver(&a), None);
+    fs::write(dir.join("driver"), id.to_u128().to_le_bytes()).unwrap();
+    assert_eq!(startup::missing_driver(&a), None);
+    fs::write(&path, b"bad").unwrap();
+    assert_eq!(startup::missing_driver(&a), None);
+    a.prefs.auto = true;
+    fs::write(
+        &path,
+        a.prefs.bytes(Some(other), &a.host_snapshot().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(startup::missing_driver(&a), None);
+    a.driver = Some(id);
+    save(&a, true).unwrap();
+    assert!(!restore_selected(&mut a, Some(id)));
+    assert_eq!(a.driver, None);
+    assert_eq!(startup::missing_driver(&a), Some(id));
+    a.drivers[0].id = id;
+    assert_eq!(startup::missing_driver(&a), None);
+    assert!(restore_selected(&mut a, Some(id)));
+    fs::remove_file(path).unwrap();
+    fs::remove_file(dir.join("driver")).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn restores_profile_by_driver() {
+    let (mut a, dir) = test_session();
     let ids = [GUID::new().unwrap(), GUID::new().unwrap()];
     for (i, id) in ids.into_iter().enumerate() {
         a.drivers.push(asio_link_host::catalog::Entry {
