@@ -145,10 +145,13 @@ impl Layout {
     pub(crate) fn cell(self, p: Pin, a: &App) -> Area {
         self.channel_row(p.0, a).cell(p.1)
     }
+    pub fn hovered_pin(self, xy: Pt, a: &App) -> Option<Pin> {
+        Layout::rows(a).find_map(|g| self.channel_row(g, a).hit(xy).map(|i| Pin(g, i)))
+    }
     pub fn pin(self, xy: Pt, a: &App) -> Option<Pin> {
-        Layout::rows(a)
-            .filter(|g| a.preview.is_none() || !matches!(g, 4 | 5))
-            .find_map(|g| self.channel_row(g, a).hit(xy).map(|i| Pin(g, i)))
+        // Read-only racks still have meters, but cannot start or accept a cable.
+        self.hovered_pin(xy, a)
+            .filter(|p| a.preview.is_none() || !matches!(p.0, 4 | 5))
     }
     pub fn wire(self, xy: Pt, a: &App) -> Option<(Route, Pin)> {
         const RADIUS: i32 = 5;

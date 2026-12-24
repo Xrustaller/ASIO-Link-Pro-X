@@ -437,7 +437,7 @@ impl App {
     pub fn show_pair(&mut self, rack: u8) -> Result<(), String> {
         if self.live.is_some() && matches!(rack, 4 | 6 | 8) && self.has_pair(rack) {
             self.preview = (rack != 4).then_some(rack);
-            self.hover_bus = None;
+            self.hover_pin = None;
             self.selected = None;
             self.drag = None;
             self.note.clear();

@@ -27,6 +27,7 @@ try {
         'devices::tools::wdm_failure_survives_replacement_and_clean_stop'
         'live::wdm_delay_retry_uses_the_current_profile'
         'live::refresh::tests::service_matches_full_frame'
+        'live::refresh::tests::stationary_peak_hint_and_falling_marker'
     )
     cargo test --release --locked -j 1 -p asio-link-host --lib -- --ignored --exact --test-threads=1 @hostChecks
     if($LASTEXITCODE){throw 'Offline audio regression tests failed'}

@@ -18,6 +18,7 @@ pub(crate) fn asio_status(a: &App) -> (&'static str, u32) {
 fn meter_height(peak: f32, height: i32) -> i32 {
     (peak.clamp(0., 1.) * height as f32).round() as i32
 }
+const PEAK_GREEN: u32 = 0x108653;
 #[test]
 fn fixed_full_scale() {
     for (level, percent) in [
@@ -113,7 +114,7 @@ pub(crate) unsafe fn draw_frame(dc: HDC, l: Layout, a: &App, meters_only: bool, 
     }
     // Keep routes and the drag preview above all labels and controls.
     draw_routes(&mut d, l, a);
-    draw_endpoint_hint(&mut d, l, a);
+    draw_channel_hint(&mut d, l, a, now);
 }
 
 unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
@@ -176,6 +177,22 @@ fn meter_row(a: &App, g: u32) -> usize {
         (Some(rack @ (6 | 8)), 4 | 5) => 8 + (rack - 6) as usize + (g - 4) as usize,
         _ => g as usize,
     }
+}
+fn lost_endpoint(a: &App, Pin(g, i): Pin) -> bool {
+    matches!(g, 2 | 3)
+        && a.live
+            .as_ref()
+            .filter(|l| l.started)
+            .and_then(|l| l.activity.wdm.as_ref())
+            .is_some_and(|m| {
+                let pair = usize::from(WdmChannel::new(i, a.wdm_width()).slot);
+                let mismatch = if g == 2 {
+                    m.mismatched_hz[pair]
+                } else {
+                    m.mix_mismatched_hz[pair]
+                };
+                wdm_lost(m.streams[(g - 2) as usize][pair].code, mismatch.is_some())
+            })
 }
 pub(crate) fn meter_cells(a: &App, l: Layout, dirty: [u64; 12], mut mark: impl FnMut(Area)) {
     for g in Layout::rows(a) {
@@ -256,21 +273,7 @@ unsafe fn draw_channels(
             }
             let highlighted = a.selected.is_some_and(|r| ends(r).contains(&p))
                 || a.drag.is_some_and(|t| t.origin == p);
-            let lost = row_lost
-                || matches!(g, 2 | 3)
-                    && a.live
-                        .as_ref()
-                        .filter(|l| l.started)
-                        .and_then(|l| l.activity.wdm.as_ref())
-                        .is_some_and(|m| {
-                            let pair = usize::from(WdmChannel::new(i, a.wdm_width()).slot);
-                            let mismatch = if g == 2 {
-                                m.mismatched_hz[pair]
-                            } else {
-                                m.mix_mismatched_hz[pair]
-                            };
-                            wdm_lost(m.streams[row - 2][pair].code, mismatch.is_some())
-                        });
+            let lost = row_lost || lost_endpoint(a, p);
             let hot = a.live.as_ref().is_some_and(|l| l.hot(row, i as usize, now));
             let peak = if lost {
                 0.
@@ -333,7 +336,22 @@ unsafe fn draw_channels(
                 );
                 bright = edge <= (top + bottom) / 2;
             }
-            labels.push((area, num, bright, signal, bg, lost));
+            let line = a
+                .live
+                .as_ref()
+                .filter(|live| live.started && !lost)
+                .map_or(0., |live| live.peak_line(row, i as usize));
+            let height = bottom - top - 2 * inset;
+            if line > 0. && height >= 2 {
+                let y = bottom - inset - meter_height(line, height).max(2);
+                d.rect(
+                    (left + inset, y, right - inset, y + 2),
+                    PEAK_GREEN,
+                    PEAK_GREEN,
+                    0,
+                );
+            }
+            labels.push((area, num, bright, signal || line > 0., bg, lost));
             let (x, y) = layout::connector(g, area);
             d.rect((x - 2, y - 2, x + 3, y + 3), 0x546479, 0x546479, 4)
         }
@@ -346,10 +364,10 @@ unsafe fn draw_channels(
     }
     let mut background = None;
     let mut transparent = false;
-    for (area, num, bright, signal, bg, lost) in labels {
-        if transparent != signal {
-            let _ = SetBkMode(dc, if signal { TRANSPARENT } else { OPAQUE });
-            transparent = signal;
+    for (area, num, bright, metered, bg, lost) in labels {
+        if transparent != metered {
+            let _ = SetBkMode(dc, if metered { TRANSPARENT } else { OPAQUE });
+            transparent = metered;
         }
         if background != Some(bg) {
             let _ = SetBkColor(dc, color(bg));
@@ -543,8 +561,8 @@ unsafe fn draw_controls(d: &mut Canvas, l: Layout, a: &App, recorder: Recording)
 unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
     let (w, h) = (l.w, l.h);
     let hidden = a
-        .hover_bus
-        .filter(|_| a.flow)
+        .hover_pin
+        .filter(|p| a.flow && p.bus())
         .map(|p| {
             a.tab_routes()
                 .filter(|(id, r)| a.tab_visible(*id) && *id != a.tab() && ends(*r)[1] == p)
@@ -694,24 +712,106 @@ unsafe fn draw_wire(d: &mut Canvas, a: &App, r: Route, t: Pt, u: Pt, hot: bool) 
         )
     }
 }
-unsafe fn draw_endpoint_hint(d: &mut Canvas, l: Layout, a: &App) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeakHint {
+    pub(crate) pin: Pin,
+    tenths: Option<i32>,
+}
+
+impl PeakHint {
+    pub(crate) fn read(a: &App, now: std::time::Instant) -> Option<Self> {
+        let pin @ Pin(g, i) = a.hover_pin?;
+        let live = a.live.as_ref()?;
+        let row = meter_row(a, g);
+        if !live.started
+            || i >= a.count(g)
+            || !Layout::rows(a).any(|r| r == g)
+            || live.lost_row(row, now)
+            || lost_endpoint(a, pin)
+        {
+            return None;
+        }
+        Some(Self::from_peak(pin, live.last_peak(row, usize::from(i))))
+    }
+
+    fn from_peak(pin: Pin, peak: f32) -> Self {
+        Self {
+            pin,
+            tenths: (peak > 0. && peak.is_finite()).then(|| (200. * peak.log10()).round() as i32),
+        }
+    }
+
+    fn label(self) -> String {
+        let value = match self.tenths {
+            Some(n) if n > 0 => format!("+{:.1}", n as f32 / 10.),
+            Some(n) => format!("{:.1}", n as f32 / 10.),
+            None => "−∞".into(),
+        };
+        asio_link_host::local_format!(FMT_PEAK_DBFS, value)
+    }
+}
+
+#[test]
+fn hint_uses_raw_amplitude_and_dbfs() {
+    let hint = |raw| PeakHint::from_peak(Pin(7, 0), raw);
+    for (raw, text) in [
+        (0., "−∞"),
+        (0.1, "-20.0"),
+        (0.5, "-6.0"),
+        (1., "0.0"),
+        (1.5, "+3.5"),
+    ] {
+        assert!(hint(raw).label().contains(text));
+    }
+    assert!(hint(0.5) == hint(0.50001));
+}
+
+unsafe fn draw_channel_hint(d: &mut Canvas, l: Layout, a: &App, now: std::time::Instant) {
     let (dc, w) = (d.dc, l.w);
-    if let (Some(pin), Some(text)) = (a.endpoints.pin, a.endpoints.label(a.wdm_width())) {
+    if let Some(pin) = a.hover_pin {
+        let peak = PeakHint::read(a, now);
+        let alias = a
+            .endpoints
+            .pin
+            .filter(|p| *p == pin)
+            .and_then(|_| a.endpoints.label(a.wdm_width()));
+        if peak.is_none() && alias.is_none() {
+            return;
+        }
+        let text = alias.unwrap_or_else(|| pin_text(pin, a.tab(), a.wdm_width()));
         let (left, top, right, _) = l.cell(pin, a);
         let mut size = windows::Win32::Foundation::SIZE::default();
         d.select_font(1);
         let _ = GetTextExtentPoint32W(dc, d.wide(&text), &mut size);
-        let width = (size.cx + 26).clamp(100, w - 32);
+        // Reserve stable space for the number so the bubble never moves with the signal.
+        let readout = if peak.is_some() { 146 } else { 0 };
+        let width = (size.cx + 26 + readout).clamp(100, w - 32);
         let x = ((left + right - width) / 2).clamp(16, w - 16 - width);
         let ink = tone(pin.0);
         d.rect((x, top - 34, x + width, top - 3), 0x111c2a, ink, 6);
         d.label(
-            (x + 8, top - 34, x + width - 8, top - 3),
+            (x + 8, top - 34, x + width - readout - 8, top - 3),
             &text,
             TEXT,
             1,
             true,
         );
-        d.rect((left, top, right, top + 2), ink, ink, 0);
+        if let Some(peak) = peak {
+            let divider = x + width - readout;
+            d.line((divider, top - 27), (divider, top - 10), 0x364659);
+            let color = if peak.tenths.is_some_and(|db| db > 0) {
+                0xff6879
+            } else {
+                MINT
+            };
+            d.label(
+                (divider + 3, top - 34, x + width - 4, top - 3),
+                &peak.label(),
+                color,
+                1,
+                true,
+            );
+        }
+        d.rect((left, top - 2, right, top), ink, ink, 0);
     }
 }

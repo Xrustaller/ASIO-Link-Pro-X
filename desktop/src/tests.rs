@@ -377,7 +377,7 @@ fn desktop_roundtrip() {
                 assert_eq!(a.profile.bytes(), base);
             }
             a.live = None;
-            a.hover_bus = Some(Pin(6, 7));
+            a.hover_pin = Some(Pin(6, 7));
         });
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             preview(win, PathBuf::from(path).with_file_name("inactive.bmp"));

@@ -10,6 +10,7 @@ struct WdmLabel {
 }
 
 pub(super) struct Frame {
+    peak_hint: Option<PeakHint>,
     status: String,
     note: String,
     waiting: Option<&'static str>,
@@ -44,6 +45,7 @@ impl Frame {
             })
         });
         Some(Self {
+            peak_hint: PeakHint::read(a, now),
             status: l.status(),
             note: a.note.clone(),
             waiting: l.waiting(),
@@ -105,6 +107,13 @@ fn changes(a: &mut App, layout: Layout, now: Instant) -> Option<([u64; 12], Vec<
                     }
                 }
             }
+        }
+    }
+    // The hint lies above the channel, outside the fast meter repaint region.
+    if previous.peak_hint != next.peak_hint {
+        if let Some(hint) = next.peak_hint.or(previous.peak_hint) {
+            let top = layout.cell(hint.pin, a).1;
+            areas.push((0, top - 34, layout.w, top + 2));
         }
     }
     for (i, changed) in labels.into_iter().enumerate() {

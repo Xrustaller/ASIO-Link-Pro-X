@@ -139,7 +139,10 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
             let (l, xy) = mouse();
-            app(|a| a.endpoints.select(win, None));
+            app(|a| {
+                a.hover_pin = None;
+                a.endpoints.select(win, None);
+            });
             redraw();
             let button = app(|a| {
                 l.controls(a).into_iter().find(|(area, act, _, enabled)| {
@@ -245,7 +248,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             if app(|a| {
                 let shown = a.endpoints.pin.is_some();
                 a.endpoints.select(win, None);
-                shown | a.hover.take().is_some() | a.hover_bus.take().is_some()
+                shown | a.hover.take().is_some() | a.hover_pin.take().is_some()
             }) {
                 redraw()
             }
@@ -266,13 +269,16 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             let _ = SetCursor(Some(cursor));
                         }
                     }
-                    let pin = if hit.is_none() { l.pin(xy, a) } else { None };
-                    let bus = pin.filter(|p| a.flow && p.bus());
+                    let pin = if hit.is_none() {
+                        l.hovered_pin(xy, a)
+                    } else {
+                        None
+                    };
                     let wdm = pin.filter(|p| matches!(p.0, 2 | 3));
-                    if hit != a.hover || bus != a.hover_bus || wdm != a.endpoints.pin {
-                        a.hover_bus = bus;
+                    if hit != a.hover || pin != a.hover_pin || wdm != a.endpoints.pin {
+                        a.hover_pin = pin;
                         a.endpoints.select(win, wdm);
-                        if hit.is_some() || bus.is_some() || wdm.is_some() {
+                        if hit.is_some() || pin.is_some() {
                             let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                                 dwFlags: TME_LEAVE,

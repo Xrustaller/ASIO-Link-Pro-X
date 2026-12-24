@@ -87,7 +87,7 @@ pub struct App {
     pub flow: bool,
     pub hover: Option<crate::view::Action>,
     pub pressed_reset: Option<crate::view::Action>,
-    pub hover_bus: Option<Pin>,
+    pub hover_pin: Option<Pin>,
     pub endpoints: crate::endpoint_names::Hover,
     wdm_width: u8,
     pub path: Option<PathBuf>,
@@ -167,7 +167,7 @@ impl App {
             flow: true,
             hover: None,
             pressed_reset: None,
-            hover_bus: None,
+            hover_pin: None,
             endpoints: Default::default(),
             wdm_width: asio_link_host::vad::configured_layout().map_or(2, |v| v.settings().1 as u8),
             path: None,
@@ -213,7 +213,7 @@ impl App {
         self.drag = None;
         self.knob = None;
         self.selected = None;
-        self.hover_bus = None;
+        self.hover_pin = None;
         if self.tab() != next {
             let note = std::mem::take(&mut self.note);
             let _ = self.show_pair(next);
@@ -311,7 +311,7 @@ impl App {
         self.drag = None;
         self.knob = None;
         self.selected = None;
-        self.hover_bus = None;
+        self.hover_pin = None;
         self.routes = self.profile.routes().collect();
         if self.profile.legacy_outputs() {
             // Keep the entire diagonal available across driver/width changes.

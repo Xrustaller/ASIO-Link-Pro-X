@@ -138,6 +138,7 @@ FMT_IN_OUT_MS=  ·  вход {:.1} / выход {:.1} мс
 FMT_KEEP_OPEN_IN_WASAPI_SHARED_MODE=Удерживать «{}» открытым в общем режиме WASAPI?
 FMT_LEVEL=Уровень  {}    ▾
 FMT_MS={:.2} мс
+FMT_PEAK_DBFS=Пик {} дБFS
 FMT_PROCESSING_TIMES=ASIO {} · макс. {} мкс      Клиенты {} · макс. {} мкс
 FMT_PROFILE_LIST=Список профилей · {e}
 FMT_RATE_MISMATCH_WDM_HZ_ASIO_HZ=Несовпадение частот · WDM {:02} — {} Гц · ASIO — {} Гц

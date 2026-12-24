@@ -84,7 +84,7 @@ pub(super) unsafe fn action(win: HWND, act: Action) {
         ResetNetwork | ResetAsio | Devices | Record | Net(_) => devices::handle(win, act),
         Flow => app(|a| {
             a.flow = !a.flow;
-            a.hover_bus = None;
+            a.hover_pin = None;
         }),
         Audio => live::toggle(win),
         Tool => tool::show(win),

@@ -138,6 +138,7 @@ FMT_IN_OUT_MS=  ·  in {:.1} / out {:.1} ms
 FMT_KEEP_OPEN_IN_WASAPI_SHARED_MODE=Keep “{}” open in WASAPI shared mode?
 FMT_LEVEL=Level  {}    ▾
 FMT_MS={:.2} ms
+FMT_PEAK_DBFS=Peak {} dBFS
 FMT_PROCESSING_TIMES=ASIO {} · peak {} µs      Clients {} · peak {} µs
 FMT_PROFILE_LIST=Profile list · {e}
 FMT_RATE_MISMATCH_WDM_HZ_ASIO_HZ=Rate mismatch · WDM {:02} — {} Hz · ASIO — {} Hz

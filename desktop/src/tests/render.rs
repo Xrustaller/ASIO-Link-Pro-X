@@ -394,6 +394,7 @@ pub(super) unsafe fn channel_indicators(win: HWND) {
                 (y..b).any(|j| (x..r).any(|i| GetPixel(dc, i, j) == view::color(ink)))
             };
             assert!(contains(a, Pin(7, 0), 0xff394d));
+            assert!(contains(a, Pin(7, 0), 0x108653));
             assert!(!contains(a, Pin(7, 1), 0xff394d));
             assert!(contains(a, Pin(2, a.wdm_width()), 0xff5264));
             assert!(contains(a, Pin(2, a.wdm_width() + 1), 0xff5264));
@@ -402,6 +403,11 @@ pub(super) unsafe fn channel_indicators(win: HWND) {
             let net2 = std::mem::replace(&mut a.prefs.net2, true);
             for (tab, hot) in [(None, 0), (Some(8), 1)] {
                 a.preview = tab;
+                let p = Pin(5, hot);
+                let (x, y, r, b) = layout.cell(p, a);
+                let point = ((x + r) / 2, (y + b) / 2);
+                assert_eq!(layout.hovered_pin(point, a), Some(p));
+                assert_eq!(layout.pin(point, a), tab.is_none().then_some(p));
                 draw(dc, layout, a);
                 assert!(contains(a, Pin(5, hot), 0xff394d));
                 assert!(!contains(a, Pin(5, 1 - hot), 0xff394d));

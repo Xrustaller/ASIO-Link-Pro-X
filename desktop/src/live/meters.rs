@@ -6,12 +6,45 @@ const FAST: u32 = 15;
 const IDLE: u32 = 30;
 const RELEASE: Duration = Duration::from_millis(250);
 const IDLE_AFTER: Duration = Duration::from_millis(500);
+const PEAK_FALL: Duration = Duration::from_millis(900);
+
+#[derive(Clone, Copy, Default)]
+struct PeakMarker {
+    // Keep the measured amplitude for the hint, even after the line has fallen.
+    value: f32,
+    line: f32,
+    age: Duration,
+}
+
+impl PeakMarker {
+    fn update(&mut self, raw: f32, elapsed: Duration) {
+        self.age = self.age.saturating_add(elapsed);
+        if self.age > PEAK_HOLD {
+            // Smoothstep uses elapsed time so a delayed frame never extends the fall.
+            let t = ((self.age - PEAK_HOLD).as_secs_f32() / PEAK_FALL.as_secs_f32()).min(1.);
+            self.line = self.value.min(1.) * (1. - t * t * (3. - 2. * t));
+        }
+        if raw > 0. && (raw >= self.value || (self.age > PEAK_HOLD && raw >= self.line)) {
+            self.value = raw;
+            self.line = raw.min(1.);
+            self.age = Duration::ZERO;
+        }
+    }
+}
+
+struct PeakRow([PeakMarker; 64]);
+impl Default for PeakRow {
+    fn default() -> Self {
+        Self([PeakMarker::default(); 64])
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Display {
     pub(super) service_changes: [u64; 12],
     pub(super) previous: Option<refresh::Frame>,
     levels: [Meter; 12],
+    markers: [PeakRow; 12],
     // Fast reads drain the host. Return their maxima to the next service poll.
     pending: [Meter; 12],
     block: Option<(u64, Instant)>,
@@ -51,17 +84,20 @@ impl Display {
         for (r, meter) in rows.enumerate() {
             for (ch, &raw) in meter.0.iter().enumerate() {
                 let shown = &mut self.levels[r].0[ch];
+                let marker = &mut self.markers[r].0[ch];
                 if raw > 0. {
                     self.active = Some(now);
                     if fast {
                         let peak = &mut self.pending[r].0[ch];
                         *peak = peak.max(raw);
                     }
-                } else if *shown == 0. {
+                } else if *shown == 0. && marker.line == 0. {
                     continue;
                 }
+                let previous = marker.line;
+                marker.update(raw, elapsed);
                 let next = raw.clamp(0., 1.).max(*shown - fall);
-                if next != *shown || raw > 1. {
+                if next != *shown || marker.line != previous || raw > 1. {
                     dirty[r] |= 1 << ch;
                     *shown = next;
                 }
@@ -110,6 +146,14 @@ impl Display {
 impl Live {
     pub(crate) fn level(&self, row: usize, channel: usize) -> f32 {
         self.meters.levels[row].0[channel]
+    }
+
+    pub(crate) fn peak_line(&self, row: usize, channel: usize) -> f32 {
+        self.meters.markers[row].0[channel].line
+    }
+
+    pub(crate) fn last_peak(&self, row: usize, channel: usize) -> f32 {
+        self.meters.markers[row].0[channel].value
     }
 
     fn sample_meters(&mut self, now: Instant) -> [u64; 12] {
@@ -174,6 +218,60 @@ pub(super) unsafe fn frame(win: HWND) {
     if let Some(changes) = changes {
         surface::refresh_meters(win, changes);
     }
+}
+
+#[test]
+fn marker_holds_then_falls_without_losing_the_readout() {
+    let mut display = Display::default();
+    let now = Instant::now();
+    let mut input = [Meter::default(); 12];
+    input[7].0[63] = 1.5;
+    input[11].0[63] = 0.5;
+    display.update(input.iter(), 1, now, true);
+    let mut report = Activity::default();
+    display.service(&mut report, now + RELEASE);
+    assert_eq!(report.peaks[7].0[63], 1.5);
+    assert_eq!(display.levels[7].0[63], 0.);
+    assert_eq!(display.markers[7].0[63].line, 1.);
+    assert_eq!(display.markers[11].0[63].line, 0.5);
+    assert_eq!(display.markers[7].0[62].line, 0.);
+    let end = now + PEAK_HOLD;
+    let silence = [Meter::default(); 12];
+    assert_eq!(display.update(silence.iter(), 2, end, true), [0; 12]);
+    for (i, expected) in [(1, 0.84375), (2, 0.5), (3, 0.15625), (4, 0.)] {
+        let dirty = display.update(
+            silence.iter(),
+            3 + u64::from(i),
+            end + PEAK_FALL * i / 4,
+            true,
+        );
+        assert_eq!(dirty[7], 1 << 63);
+        assert_eq!(dirty[11], 1 << 63);
+        assert!((display.markers[7].0[63].line - expected).abs() < 1e-6);
+        assert!((display.markers[11].0[63].line - expected * 0.5).abs() < 1e-6);
+    }
+    assert_eq!(display.markers[7].0[63].value, 1.5);
+    assert_eq!(
+        display.update(silence.iter(), 8, end + PEAK_FALL * 2, true),
+        [0; 12]
+    );
+}
+
+#[test]
+fn marker_tracks_new_peaks_and_catches_up_after_a_timer_gap() {
+    let mut marker = PeakMarker::default();
+    marker.update(0.75, Duration::ZERO);
+    marker.update(0.5, PEAK_HOLD / 2);
+    assert_eq!(marker.value, 0.75);
+    marker.update(1.25, PEAK_HOLD / 2);
+    marker.update(1.1, PEAK_HOLD);
+    assert_eq!(marker.value, 1.25);
+    marker.update(0.625, PEAK_FALL / 2);
+    assert_eq!((marker.value, marker.line), (0.625, 0.625));
+    marker.update(0., Duration::from_secs(5));
+    assert_eq!((marker.value, marker.line), (0.625, 0.));
+    marker.update(0.25, Duration::ZERO);
+    assert_eq!((marker.value, marker.line), (0.25, 0.25));
 }
 
 #[test]
