@@ -68,16 +68,20 @@ unsafe fn asio_counter(words: *const u32, index: usize) -> u64 {
 }
 
 enum CallbackClock {
-    Windows(u64),
+    Windows { stamp: u64, at: Instant },
     Driver { stamp: u64, at: Instant },
 }
 impl CallbackClock {
-    fn update(
-        &mut self,
-        driver: Option<u64>,
-        now: Instant,
-        millis: impl FnOnce() -> u32,
-    ) -> (u64, bool) {
+    // Sample Windows uptime once, outside the callback. Instant then tracks
+    // sub-millisecond buffers and keeps advancing across timeGetTime rollover.
+    fn windows(millis: u32, at: Instant) -> Self {
+        Self::Windows {
+            stamp: u64::from(millis) * 1_000_000,
+            at,
+        }
+    }
+
+    fn update(&mut self, driver: Option<u64>, now: Instant) -> (u64, bool) {
         if let Some(stamp) = driver {
             // Compare only genuine hardware timestamps, even across a gap
             // of plain callbacks. A forward counter wrap is not a rollback.
@@ -85,23 +89,15 @@ impl CallbackClock {
                 Self::Driver {
                     stamp: previous, ..
                 } => previous.wrapping_sub(stamp) as i64 > 1_000_000_000,
-                Self::Windows(_) => false,
+                Self::Windows { .. } => false,
             };
             *self = Self::Driver { stamp, at: now };
             return (stamp, reset);
         }
-        let stamp = match self {
-            Self::Windows(ms) => {
-                // Extend timeGetTime across its 32-bit rollover.
-                *ms += u64::from(millis().wrapping_sub(*ms as u32));
-                ms.wrapping_mul(1_000_000)
-            }
-            Self::Driver { stamp, at } => {
-                // Preserve the driver's epoch when timeInfo is temporarily absent.
-                stamp.wrapping_add(now.saturating_duration_since(*at).as_nanos() as u64)
-            }
-        };
-        (stamp, false)
+        // Keep the last known epoch if hardware timeInfo is temporarily absent.
+        let (Self::Windows { stamp, at } | Self::Driver { stamp, at }) = *self;
+        let elapsed = now.saturating_duration_since(at);
+        (stamp.wrapping_add(elapsed.as_nanos() as u64), false)
     }
 }
 
@@ -471,7 +467,7 @@ impl Bridge {
             endpoint: None,
             peers: Vec::new(),
             sample_position: 0,
-            clock: CallbackClock::Windows(0),
+            clock: CallbackClock::windows(timeGetTime(), Instant::now()),
             ports: None,
             timing: Timing::default(),
             period: None,
@@ -713,32 +709,39 @@ mod tool_tests {
 }
 
 #[test]
+fn short_plain_callbacks_have_distinct_timestamps() {
+    let now = Instant::now();
+    let mut clock = CallbackClock::windows(1000, now);
+    for elapsed in [0, 666_667, 1_333_333, 2_000_000] {
+        let at = now + Duration::from_nanos(elapsed);
+        assert_eq!(clock.update(None, at), (1_000_000_000 + elapsed, false));
+    }
+}
+
+#[test]
 fn callback_clock_rollovers_and_source_changes() {
     let now = Instant::now();
-    let mut clock = CallbackClock::Windows(0);
-    let stamp = clock.update(None, now, || u32::MAX - 1);
-    assert_eq!(clock.update(None, now, || 1), (stamp.0 + 3_000_000, false));
+    let mut clock = CallbackClock::windows(u32::MAX - 1, now);
+    let stamp = clock.update(None, now);
+    let now = now + Duration::from_millis(3);
+    assert_eq!(clock.update(None, now), (stamp.0 + 3_000_000, false));
     // The device epoch can be much smaller than the Windows uptime.
     assert_eq!(
-        clock.update(Some(2_000_000_000), now, || unreachable!()),
+        clock.update(Some(2_000_000_000), now),
         (2_000_000_000, false)
     );
     assert_eq!(
-        clock.update(None, now + Duration::from_secs(3), || unreachable!()),
+        clock.update(None, now + Duration::from_secs(3)),
         (5_000_000_000, false)
     );
     assert_eq!(
-        clock.update(
-            Some(1_000_000_000),
-            now + Duration::from_secs(4),
-            || unreachable!()
-        ),
+        clock.update(Some(1_000_000_000), now + Duration::from_secs(4)),
         (1_000_000_000, false)
     );
     let mut clock = CallbackClock::Driver {
         stamp: u64::MAX - 100,
         at: now,
     };
-    assert_eq!(clock.update(Some(25), now, || unreachable!()), (25, false));
-    assert_eq!(clock.update(Some(0), now, || unreachable!()), (0, false));
+    assert_eq!(clock.update(Some(25), now), (25, false));
+    assert_eq!(clock.update(Some(0), now), (0, false));
 }

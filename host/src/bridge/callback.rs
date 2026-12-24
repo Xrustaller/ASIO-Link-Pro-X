@@ -105,7 +105,7 @@ impl Client {
         };
         let stamp = if peers || self.endpoint.is_some() {
             let driver = (flags & SYSTEM_TIME_VALID != 0).then(|| asio_counter(words, 6));
-            let (stamp, reset) = self.clock.update(driver, callback_start, || timeGetTime());
+            let (stamp, reset) = self.clock.update(driver, callback_start);
             if reset {
                 let _ = RESET.compare_exchange(0, CLOCK_RESET, Ordering::AcqRel, Ordering::Acquire);
             }
