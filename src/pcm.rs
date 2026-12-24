@@ -107,24 +107,15 @@ impl Channel {
     /// Returns true if this lane exceeded full scale.
     pub fn encode_device(self, src: &[f64], bytes: &mut [u8]) -> Result<bool, &'static str> {
         self.check(bytes.len(), src.len())?;
-        let mut overload = false;
-        let mut limit = |x: f64| {
-            overload |= x.abs() > 1. || x.is_nan();
-            if x.is_nan() {
-                0.
-            } else {
-                x.clamp(-1., 1.)
-            }
-        };
         if self.stride == 4 && self.format == Format::F32 {
             let (words, _) = bytes.as_chunks_mut::<4>();
-            for (&x, word) in src.iter().zip(words) {
-                *word = (limit(x) as f32).to_le_bytes();
-            }
-            return Ok(overload);
+            return Ok(encode_device_f32(src, &mut words[..src.len()]));
         }
+        let mut overload = false;
         for (&x, chunk) in src.iter().zip(bytes.chunks_mut(self.stride)) {
-            self.format.put(chunk, limit(x));
+            let limited = limit(x);
+            overload |= x != limited;
+            self.format.put(chunk, limited);
         }
         Ok(overload)
     }
@@ -145,6 +136,40 @@ impl Channel {
         Ok(())
     }
 }
+
+fn limit(x: f64) -> f64 {
+    if x.is_nan() {
+        0.
+    } else {
+        x.clamp(-1., 1.)
+    }
+}
+
+fn encode_device_f32(src: &[f64], words: &mut [[u8; 4]]) -> bool {
+    let (blocks, tail) = src.as_chunks::<8>();
+    let (output, rest) = words.as_chunks_mut::<8>();
+    for (i, (block, out)) in blocks.iter().zip(output).enumerate() {
+        // Check all lanes together before rounding to f32. NaN also fails <=.
+        let in_range = block.iter().fold(true, |ok, x| ok & (x.abs() <= 1.));
+        if !in_range {
+            // Once overloaded, the remaining samples only need limiting.
+            let start = i * block.len();
+            for (&x, word) in src[start..].iter().zip(&mut words[start..]) {
+                *word = (limit(x) as f32).to_le_bytes();
+            }
+            return true;
+        }
+        *out = block.map(|x| (x as f32).to_le_bytes());
+    }
+    let mut overload = false;
+    for (&x, word) in tail.iter().zip(rest) {
+        let limited = limit(x);
+        overload |= x != limited;
+        *word = (limited as f32).to_le_bytes();
+    }
+    overload
+}
+
 pub(crate) struct Peak<'a> {
     out: Option<&'a mut i64>,
     peak: f64,
@@ -215,6 +240,47 @@ fn contiguous_pcm_matches_strided_reference() {
                 .zip(right)
                 .all(|(x, y)| x.to_bits() == y.to_bits()));
         }
+    }
+}
+
+#[test]
+fn device_f32_detects_overload_before_rounding_and_limits_the_remaining_lane() {
+    let c = Channel {
+        format: Format::F32,
+        stride: 4,
+    };
+    let mut samples = [0.25; 27];
+    let mut out = [0x5a; 4 * 28];
+    for pos in 0..samples.len() {
+        for (x, expected, overload) in [
+            (1., 1_f32, false),
+            (-1., -1., false),
+            (-0., -0., false),
+            (1_f64.next_up(), 1., true),
+            (-1_f64.next_up(), -1., true),
+            (f64::NAN, 0., true),
+            (f64::INFINITY, 1., true),
+            (f64::NEG_INFINITY, -1., true),
+        ] {
+            samples[pos] = x;
+            assert_eq!(c.encode_device(&samples, &mut out), Ok(overload));
+            assert_eq!(out[pos * 4..pos * 4 + 4], expected.to_le_bytes());
+            assert_eq!(out[4 * samples.len()..], [0x5a; 4]);
+        }
+        samples[pos] = 0.25;
+    }
+
+    samples[8] = 1.5;
+    samples[17] = f64::NAN;
+    samples[26] = -1.5;
+    assert_eq!(c.encode_device(&samples, &mut out), Ok(true));
+    for (i, &x) in samples.iter().enumerate() {
+        let expected = if x.is_nan() {
+            0.
+        } else {
+            x.clamp(-1., 1.) as f32
+        };
+        assert_eq!(out[i * 4..i * 4 + 4], expected.to_le_bytes());
     }
 }
 
