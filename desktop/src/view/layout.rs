@@ -161,15 +161,20 @@ impl Layout {
         let grid = RoutingGrid::new(self, a);
         let mut best = None;
         let mut distance = f64::from(RADIUS);
-        for &r in &a.routes {
+        // All wires between the same two rows span the same Y range, even
+        // when the first channel in the run is hidden. Keep the draw order.
+        let candidates = a
+            .routes
+            .chunk_by(|a, b| a.group == b.group && a.bank == b.bank)
+            .filter(|run| {
+                let [y, v] = ends(run[0]).map(|p| grid.dot(p).1);
+                xy.1 > y.min(v) - RADIUS && xy.1 < y.max(v) + RADIUS
+            });
+        for &r in candidates.flatten() {
             let Some([(x, y), (u, v)]) = grid.endpoints(r) else {
                 continue;
             };
-            if xy.0 <= x.min(u) - RADIUS
-                || xy.0 >= x.max(u) + RADIUS
-                || xy.1 <= y.min(v) - RADIUS
-                || xy.1 >= y.max(v) + RADIUS
-            {
+            if xy.0 <= x.min(u) - RADIUS || xy.0 >= x.max(u) + RADIUS {
                 continue;
             }
             let (dx, dy) = ((u - x) as f64, (v - y) as f64);
@@ -476,6 +481,31 @@ mod tests {
                 let input = Pin(1, 0);
                 assert_eq!(l.wire(grid.dot(input), &a), Some((route, input)));
             }
+        }
+    }
+
+    #[test]
+    fn wire_bounds_follow_the_bank_even_when_the_first_route_is_hidden() {
+        let mut a = App::new();
+        let layout = Layout { w: 1183, h: 707 };
+        let visible = Route {
+            group: 2,
+            bank: 1,
+            row: 0,
+            column: 0,
+            level: 256,
+        };
+        let hidden = Route {
+            column: 63,
+            ..visible
+        };
+        a.routes = vec![Route { bank: 0, ..hidden }, hidden, visible];
+        let grid = RoutingGrid::new(layout, &a);
+        assert!(grid.endpoints(hidden).is_none());
+        for (pin, outward) in ends(visible).into_iter().zip([-1, 1]) {
+            let (x, y) = grid.dot(pin);
+            assert_eq!(layout.wire((x, y + outward * 4), &a), Some((visible, pin)));
+            assert_eq!(layout.wire((x, y + outward * 5), &a), None);
         }
     }
 
