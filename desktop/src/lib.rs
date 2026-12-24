@@ -55,6 +55,10 @@ unsafe fn confirm(win: HWND, msg: &str) -> bool {
 #[cfg(test)]
 thread_local! { static REDRAW_REQUESTED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == asio_link_host::Standalone::RESET_MESSAGE {
+        live::driver_reset(win, wp.0);
+        return LRESULT(0);
+    }
     if msg == WM_TIMER && wp.0 == devices::FINISH_TIMER {
         devices::poll_finalizers(win);
         return LRESULT(0);
@@ -380,6 +384,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         | asio_link_host::invite::START_DAW_WDM
         | asio_link_host::invite::CANCEL_DAW_SETUP => daw::first_choice(win, msg, wp, lp),
         WM_DESTROY => {
+            asio_link_host::Standalone::unwatch_resets(win);
             surface::invalidate();
             tray::remove(win);
             PostQuitMessage(0)

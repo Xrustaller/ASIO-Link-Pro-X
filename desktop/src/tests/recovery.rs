@@ -1,4 +1,97 @@
 use super::*;
+
+#[inline(never)]
+pub(super) unsafe fn reset_notifications(win: HWND) {
+    use asio_link_host::Standalone;
+    let take = || {
+        let id = Standalone::RESET_MESSAGE;
+        let mut msg = MSG::default();
+        PeekMessageW(&mut msg, Some(win), id, id, PM_REMOVE)
+            .as_bool()
+            .then_some(msg)
+    };
+    let format = || {
+        app(|a| {
+            let stream = a.live.as_ref().unwrap().stream();
+            (stream.rate() as u32, stream.frames())
+        })
+    };
+    app(|a| {
+        let mut l = live::Live::simulated(a.profile.clone());
+        l.stream().watch_resets(win);
+        l.mock().silence().unwrap();
+        assert_eq!(l.mock().notify(5), 1);
+        assert_eq!(l.mock().change_latency([23, 41]), 1);
+        a.live = Some(l);
+    });
+    assert!(take().is_none());
+    app(|a| {
+        let p = a.live.as_mut().unwrap().mock();
+        assert!(p.request_buffer_change());
+        assert!(p.request_reset());
+        assert!(p.request_buffer_size(128));
+    });
+    let first = take().unwrap();
+    assert!(take().is_none(), "multiple wakeups for one burst");
+    assert_eq!(format(), (48000, 256));
+    DispatchMessageW(&first);
+    assert_eq!(format(), (48000, 128));
+
+    // The timer may have handled the previous request before its message
+    // arrived. Even with a new request pending the old wake must be inert.
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.stream().watch_resets(win);
+        l.mock().request_rate(44100);
+    });
+    let second = take().unwrap();
+    DispatchMessageW(&first);
+    assert_eq!(format(), (48000, 128));
+    DispatchMessageW(&second);
+    assert_eq!(format(), (44100, 128));
+
+    // A nested message pump must not re-enter a borrowed model. Losing
+    // that wake must leave the normal timer able to recover the session.
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.stream().watch_resets(win);
+        assert!(l.mock().request_reset());
+        assert!(l.mock().request_buffer_change());
+    });
+    let nested = take().unwrap();
+    STATE.with(|state| {
+        let _borrow = state.borrow();
+        DispatchMessageW(&nested);
+    });
+    assert_eq!(format(), (44100, 128));
+    assert!(take().is_none());
+    proc(win, WM_TIMER, WPARAM(71), LPARAM(0));
+    assert_eq!(format(), (44100, 512));
+
+    // The ASIO panel temporarily owns Live and can run a modal message loop.
+    devices::control(|l| {
+        l.stream().watch_resets(win);
+        l.mock().request_rate(96000);
+        DispatchMessageW(&take().unwrap());
+        assert!(take().is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(format(), (44100, 512));
+    proc(win, WM_TIMER, WPARAM(71), LPARAM(0));
+    assert_eq!(format(), (96000, 512));
+
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        l.stream().watch_resets(win);
+        Standalone::unwatch_resets(win);
+        assert!(l.mock().request_reset());
+        a.live = None;
+    });
+    assert!(take().is_none());
+    DispatchMessageW(&nested);
+}
+
 #[inline(never)]
 pub(super) unsafe fn first_block_timeout(win: HWND) {
     app(|a| {

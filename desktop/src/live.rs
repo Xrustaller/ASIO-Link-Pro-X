@@ -7,7 +7,7 @@ mod refresh;
 pub(crate) use meters::check_fast_read;
 pub(crate) use meters::sync_timer;
 use poll::stopped_message;
-pub use poll::tick;
+pub use poll::{driver_reset, tick};
 mod startup;
 use startup::open;
 #[cfg(test)]

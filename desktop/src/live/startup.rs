@@ -153,6 +153,7 @@ pub(super) unsafe fn open(
     }
     let mut stream = Standalone::prepare(bridge, win.0, config)
         .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_INITIALIZE, name = name, e = e))?;
+    stream.watch_resets(win);
     let mut policy_warnings = Vec::new();
     let mut policy = if wdm {
         asio_link_host::warm::PolicySession::apply(

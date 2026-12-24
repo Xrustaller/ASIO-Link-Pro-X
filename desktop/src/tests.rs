@@ -675,6 +675,7 @@ fn desktop_roundtrip() {
         slow_recording(win);
         recording_stall(win);
         network_stall(win);
+        reset_notifications(win);
         first_block_timeout(win);
         unstable_restarts(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {

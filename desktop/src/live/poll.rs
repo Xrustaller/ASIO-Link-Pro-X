@@ -92,6 +92,24 @@ pub(super) fn stopped_message(why: &str, recording: bool) -> String {
     }
 }
 
+pub unsafe fn driver_reset(win: HWND, generation: usize) {
+    // A modal driver panel may pump messages while the model is borrowed or
+    // the stream is changing. Leave RESET pending for the normal timer then.
+    let ready = STATE.with(|state| {
+        let Ok(state) = state.try_borrow_mut() else {
+            return false;
+        };
+        state
+            .as_ref()
+            .filter(|a| !a.switching)
+            .and_then(|a| a.live.as_ref())
+            .is_some_and(|l| l.started && l.stream().reset_pending(win, generation))
+    });
+    if ready {
+        tick(win, TIMER);
+    }
+}
+
 pub unsafe fn tick(win: HWND, id: usize) {
     if id == meters::TIMER {
         meters::frame(win);

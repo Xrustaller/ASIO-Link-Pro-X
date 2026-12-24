@@ -75,6 +75,7 @@ struct Lane {
     codec: Channel,
 }
 mod bridge;
+mod reset;
 pub use bridge::{
     Activity, Bridge, ClientCallbacks, DawReset, Meter, ResetReason, Standalone, ToolConfig,
     Transfer,
@@ -213,16 +214,16 @@ unsafe extern "system" fn time(t: Ptr, index: i32, direct: i32) -> Ptr {
     t
 }
 unsafe extern "system" fn changed(_rate: f64) {
-    RESET.store(RATE_CHANGED, Ordering::Release);
+    reset::request(RATE_CHANGED);
     if let Some(cb) = client_callbacks().and_then(|c| c.rate) {
         cb(_rate)
     }
 }
 unsafe extern "system" fn message(selector: i32, value: i32, data: Ptr, opt: *mut f64) -> i32 {
+    if selector == 3 {
+        reset::request(selector);
+    }
     if let Some(c) = client_callbacks() {
-        if selector == 3 {
-            RESET.store(selector, Ordering::Release)
-        }
         let Some(cb) = c.message else { return 0 };
         let answer = cb(selector, value, data, opt);
         // AsioLink::asioMessage, 0x1800176e0: on a positive time-info
@@ -235,12 +236,7 @@ unsafe extern "system" fn message(selector: i32, value: i32, data: Ptr, opt: *mu
     match selector {
         1 => matches!(value, 2 | 3 | 5 | 6 | 7) as i32,
         2 => 2,
-        5 | 6 => 1,
-        3 => {
-            RESET.store(selector, Ordering::Release);
-            1
-        }
-        7 => 1,
+        3 | 5 | 6 | 7 => 1,
         _ => 0,
     }
 }
@@ -485,6 +481,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        reset::disarm();
         let _ = self.stop();
         GRAPH.lock().unwrap_or_else(|e| e.into_inner()).take();
         unsafe {

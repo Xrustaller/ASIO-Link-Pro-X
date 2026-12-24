@@ -15,7 +15,7 @@ unsafe extern "system" fn standalone_message(
             1
         }
         4 => {
-            RESET.store(4, Ordering::Release);
+            reset::request(selector);
             1
         }
         _ => 0,
