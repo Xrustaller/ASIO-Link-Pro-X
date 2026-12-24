@@ -98,6 +98,26 @@ pub(super) fn timer_delay(remaining: Duration, missed: bool) -> Duration {
     remaining - advance
 }
 
+// Probe only a few callbacks per outstanding request. A stalled DAW
+// must not keep the audio thread polling on every block.
+pub(super) fn slot_released(
+    pipe: &Pipe,
+    seq: u64,
+    budget: Duration,
+    cutoff: Instant,
+    checks: &mut u8,
+) -> bool {
+    if budget > SHORT_WAIT || *checks >= 3 {
+        return false;
+    }
+    let now = Instant::now();
+    if now >= cutoff {
+        return false;
+    }
+    *checks += 1;
+    spin_until(pipe, seq, cutoff.min(now + Duration::from_micros(10)))
+}
+
 fn spin_until(pipe: &Pipe, seq: u64, until: Instant) -> bool {
     while Instant::now() < until && pipe.get(CLAIM) == 1 {
         if pipe.get(FINISHED) == seq {

@@ -524,6 +524,78 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
 }
 
 #[test]
+fn primary_slot_checks_are_bounded_and_reset_on_a_new_request() {
+    let mut peer = Peer::new(2, 32, 48000., None).unwrap();
+    peer.primary = true;
+    let mut daw = Remote::open(peer.key, 2, 32, 48000., &direct_profile(2)).unwrap();
+    let mut output = [0.; 64];
+    let expired = Instant::now() - Duration::from_secs(1);
+    let meta = Callback::default();
+    peer.publish(&[0.75; 64], None, meta, None);
+    assert!(peer.collect(expired, &mut output, None, None));
+    let seq = peer.seq;
+    let input = [0.25; 64];
+    signal(&peer.pipe.done);
+    // Keep the admission window open independently of test scheduling.
+    let start = Instant::now() + Duration::from_secs(1);
+    for pass in 1..=64 {
+        peer.publish(&input, None, meta, None);
+        peer.retry_primary(start, &input, meta);
+        assert_eq!(peer.busy_checks, pass.min(3));
+        assert_eq!(peer.seq, seq);
+        assert!(peer.collect(Instant::now(), &mut output, None, None));
+    }
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
+        WAIT_OBJECT_0
+    );
+    // An exhausted polling allowance must not prevent an immediate retry
+    // if the old request finishes during the following callback.
+    peer.publish(&input, None, meta, None);
+    assert!(daw.process(|_, _, out| out.fill(0.75)).unwrap());
+    peer.retry_primary(start, &input, meta);
+    assert_eq!(peer.seq, seq + 1);
+    assert_eq!(peer.busy_checks, 0);
+    assert!(daw.process(|_, src, out| out.copy_from_slice(src)).unwrap());
+    assert!(!peer.collect(expired, &mut output, None, None));
+    assert_eq!(output, input);
+}
+
+#[test]
+fn slot_checks_respect_the_original_cutoff_and_long_buffers() {
+    let peer = Peer::new(2, 32, 48000., None).unwrap();
+    peer.pipe.put(CLAIM, 1);
+    let mut checks = 0;
+    let short = return_budget(32, 48000.);
+    let long = return_budget(256, 48000.);
+    let past = Instant::now() - Duration::from_secs(1);
+    let future = Instant::now() + Duration::from_secs(1);
+    assert!(!deadline::slot_released(
+        &peer.pipe,
+        1,
+        short,
+        past,
+        &mut checks
+    ));
+    assert!(!deadline::slot_released(
+        &peer.pipe,
+        1,
+        long,
+        future,
+        &mut checks
+    ));
+    assert_eq!(checks, 0);
+    peer.pipe.put(CLAIM, 3);
+    assert!(!deadline::slot_released(
+        &peer.pipe,
+        1,
+        short,
+        future,
+        &mut checks
+    ));
+}
+
+#[test]
 fn primary_catching_up_during_a_block_gets_only_the_current_input() {
     let mut peer = Peer::new(2, 64, 96000., None).unwrap();
     peer.primary = true;

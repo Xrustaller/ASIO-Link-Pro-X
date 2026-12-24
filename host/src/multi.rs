@@ -314,6 +314,7 @@ pub(crate) struct Peer {
     pending: bool,
     skipped: bool,
     missed_last_return: bool,
+    busy_checks: u8,
     input_misses: u8,
     speakers_silent: bool,
     return_wait: ReturnWait,
@@ -339,6 +340,7 @@ impl Peer {
             pending: false,
             skipped: false,
             missed_last_return: false,
+            busy_checks: 0,
             input_misses: 0,
             speakers_silent: false,
             return_wait: match timeout_ms {
@@ -570,21 +572,26 @@ impl Peer {
         self.seq = self.seq.wrapping_add(1);
         p.put(REQUEST, self.seq);
         self.pending = true;
+        self.busy_checks = 0;
         signal(&p.request)
     }
 
-    // The primary may finish its previous request while the host meters or
-    // mixes other returns. Never wait for that request or use its samples.
+    // A previous return can release the slot, but its samples are stale.
     pub(crate) fn retry_primary(&mut self, started: Instant, input: &[f64], meta: Callback) {
-        if !self.skipped || !self.primary || !self.has_return() {
+        if !self.skipped || !self.primary {
             return;
         }
         let ReturnWait::Realtime { budget, .. } = self.return_wait else {
             return;
         };
         // Keep at least 90% of the original budget for a fresh round trip.
-        // A late submission could otherwise occupy the next block's slot.
-        if started.elapsed() <= budget / 10 {
+        let cutoff = started + budget / 10;
+        if self.pipe.get(FINISHED) != self.seq
+            && !deadline::slot_released(&self.pipe, self.seq, budget, cutoff, &mut self.busy_checks)
+        {
+            return;
+        }
+        if self.has_return() && Instant::now() <= cutoff {
             self.publish(input, None, meta, None);
         }
     }
