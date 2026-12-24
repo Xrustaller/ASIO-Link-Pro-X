@@ -33,7 +33,7 @@
 2. **In a DAW**, select **ASIO Link Pro X** in the DAW’s audio settings. On first use, select your interface’s ASIO driver and click **OK**. Setup continues automatically. The DAW controls when ASIO starts and stops, and the app remembers the driver for that DAW.
 3. **In standalone mode**, open **Menu** (**F4**), select the driver and channel counts, and click **Apply**. Then select **Start**.
 4. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **Enable ASIOVADPRO** before confirming the driver selection.
-5. Use the profile menu to create or open a profile. Drag between channels to connect them. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
+5. Use the profile menu to create or open a profile. Drag from a channel to add a connection. Drag the cable itself to move one end. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
 
 ## Main window
 
@@ -49,6 +49,8 @@ With 64 inputs and outputs selected, all channels fit in a single view. Labels r
 ### Hardware outputs
 
 **ASIO HOST OUT** shows DAW returns and any signals routed into the output mix. To hear the DAW in a new profile, connect **ASIO HOST OUT 1/2** to **ASIO DRIVER OUT 1/2**. For direct monitoring, connect **ASIO HOST IN** to **ASIO DRIVER OUT**. If the DAW also returns the same signal, the two paths add together.
+
+If **SPEAKERS IN** and **DRIVER IN** feed the same **HOST IN** channel, dragging **SPEAKERS IN** to **DRIVER OUT** sends that channel’s entire mix to the hardware output. Both inputs stay connected to the DAW. To monitor only one source, give it a separate HOST channel.
 
 **ASIOVADPRO MIX OUT** works independently of the hardware outputs. For example, in the 16 × 2 layout you can route **ASIO HOST IN 15/16** to channels **1/2** of **ASIOVADPRO MIX OUT 03** with the speakers disconnected.
 
