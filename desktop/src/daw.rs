@@ -108,7 +108,8 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
         cfg.auto = a.prefs.auto;
         cfg.login = a.prefs.login;
     }
-    a.channels = cfg.inputs.max(cfg.outputs);
+    let (inputs, outputs) = (cfg.inputs, cfg.outputs);
+    a.channels = inputs.max(outputs);
     a.prefs = cfg;
     a.clear_document();
     if let Some(path) = path {
@@ -116,10 +117,16 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
             a.note = format!("{} · {e}", path.display());
             return false;
         }
-        if a.driver != Some(id) || a.encode(false).as_deref().ok() != Some(profile) {
+        // The routing payload excludes the ALP driver and channel header.
+        if a.driver != Some(id)
+            || a.channels != inputs.max(outputs)
+            || a.encode(false).as_deref().ok() != Some(profile)
+        {
             a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
             return false;
         }
+        // An unchanged ALP may belong to a DAW with asymmetric I/O.
+        (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
     } else {
         a.restore_tool(profile);
     }
@@ -470,6 +477,24 @@ fn restores_profile_by_driver() {
     fs::remove_file(snapshot).unwrap();
     assert!(!restore_selected(&mut a, Some(ids[1])));
     assert_eq!(a.driver, None);
+
+    // ALP stores a single width, while the DAW remembers both directions.
+    let path = dir.join("session.alp");
+    a.driver = Some(ids[0]);
+    a.channels = 32;
+    a.prefs.inputs = 2;
+    a.prefs.outputs = 32;
+    a.save_copy(&path).unwrap();
+    save(&a, true).unwrap();
+    assert!(restore_selected(&mut a, Some(ids[0])));
+    assert_eq!((a.prefs.inputs, a.prefs.outputs), (2, 32));
+    let mut alp = fs::read(&path).unwrap();
+    alp[44..48].copy_from_slice(&64u32.to_le_bytes());
+    fs::write(&path, alp).unwrap();
+    assert!(!restore_selected(&mut a, Some(ids[0])), "changed ALP width");
+    assert_eq!(a.driver, Some(ids[0]));
+    assert_eq!(a.channels, 64);
+    assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
     for item in fs::read_dir(&dir).unwrap() {
         fs::remove_file(item.unwrap().path()).unwrap();
     }
