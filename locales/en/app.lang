@@ -350,6 +350,7 @@ WASAPI_STREAM_NOT_STARTED=WASAPI stream not started
 WDM_DIAGNOSTICS=WDM diagnostics
 WDM_FORMAT_UNAVAILABLE=WDM format unavailable
 WDM_CHANNEL=channel
+WDM_DISABLED=disabled
 WDM_LATENCY=WDM latency
 WDM_LATENCY_RIGHT_CLICK_TO_RESET_DOUBLE=WDM latency · right-click to reset · double-click value to edit
 WDM_RATE_OUT_OF_RANGE=WDM rate out of range

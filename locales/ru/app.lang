@@ -350,6 +350,7 @@ WASAPI_STREAM_NOT_STARTED=Поток WASAPI не запущен
 WDM_DIAGNOSTICS=Диагностика WDM
 WDM_FORMAT_UNAVAILABLE=Нет формата WDM
 WDM_CHANNEL=канал
+WDM_DISABLED=отключено
 WDM_LATENCY=Задержка WDM
 WDM_LATENCY_RIGHT_CLICK_TO_RESET_DOUBLE=Задержка WDM · ПКМ — сброс · двойной щелчок по числу — ввод
 WDM_RATE_OUT_OF_RANGE=Частота WDM вне диапазона

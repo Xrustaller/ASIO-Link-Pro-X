@@ -81,6 +81,16 @@ fn desktop_roundtrip() {
             });
             LPARAM((((y * h / l.h) << 16) | (x * w / l.w)) as isize)
         };
+        proc(win, WM_MOUSEMOVE, WPARAM(0), point(Pin(2, 29)));
+        app(|a| {
+            assert_eq!(a.endpoints.pin, Some(Pin(2, 29)));
+            a.refresh();
+            assert_eq!(a.hover_pin, None);
+        });
+        REDRAW_REQUESTED.set(false);
+        proc(win, WM_TIMER, WPARAM(endpoint_names::TIMER), LPARAM(0));
+        assert!(!REDRAW_REQUESTED.get());
+        app(|a| assert_eq!(a.endpoints.pin, None));
         for (g, key) in [(2, "ASIO_TEST_RENDER_15"), (3, "ASIO_TEST_CAPTURE_15")] {
             let Ok(expected) = std::env::var(key) else {
                 continue;

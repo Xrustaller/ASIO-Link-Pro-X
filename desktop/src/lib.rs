@@ -92,7 +92,14 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     }
     match msg {
         WM_TIMER if wp.0 == endpoint_names::TIMER => {
-            if app(|a| a.endpoints.tick(win, a.wdm_width())) {
+            if app(|a| {
+                // A profile or rack change can clear the hover without WM_MOUSELEAVE.
+                if a.endpoints.pin != a.hover_pin {
+                    a.endpoints.select(win, None);
+                    return false;
+                }
+                a.endpoints.tick(win, a.wdm_width())
+            }) {
                 redraw()
             }
         }

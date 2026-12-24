@@ -35,7 +35,25 @@ unsafe fn string(key: HKEY, path: &HSTRING, id: PCWSTR) -> Option<String> {
     (!value.trim().is_empty()).then_some(value)
 }
 
-type Names = [Option<String>; 16];
+#[derive(Clone, PartialEq, Eq)]
+struct Alias {
+    name: String,
+    disabled: bool,
+}
+
+impl Alias {
+    fn new(name: String, state: u32) -> Self {
+        // MMDevices also stores a user-disabled endpoint as 0x10000001,
+        // retaining the active bit of the underlying device.
+        const DISABLED: u32 = 0x1000_0000 | 2;
+        Self {
+            name,
+            disabled: state & DISABLED != 0,
+        }
+    }
+}
+
+type Names = [Option<Alias>; 16];
 struct Key(HKEY);
 
 impl Drop for Key {
@@ -91,7 +109,6 @@ fn scan(group: u32) -> Scan {
         // Arm before reading so a change during enumeration remains signalled.
         let owner = Key(key);
         let event = Watch::subscribe(key);
-        let mut active = [false; 16];
         for i in 0.. {
             let mut id = [0u16; 256];
             let mut len = id.len() as u32;
@@ -140,10 +157,9 @@ fn scan(group: u32) -> Scan {
             let Some(slot) = string(key, &props, KS_PATH).and_then(|s| wave_index(&s)) else {
                 continue;
             };
-            if !active[slot] {
+            if names[slot].as_ref().is_none_or(|alias| alias.disabled) {
                 if let Some(name) = string(key, &props, DESCRIPTION) {
-                    names[slot] = Some(name);
-                    active[slot] = state == 1;
+                    names[slot] = Some(Alias::new(name, state));
                 }
             }
         }
@@ -162,8 +178,18 @@ impl Hover {
     pub fn label(&self, width: u8) -> Option<String> {
         let Pin(g, i) = self.pin?;
         let channel = WdmChannel::new(i, width);
-        let name = self.names[(g - 2) as usize][usize::from(channel.slot)].as_ref()?;
-        Some(format!("{name}   ·   {}   ({:02})", channel.label(), i + 1))
+        let alias = self.names[(g - 2) as usize][usize::from(channel.slot)].as_ref()?;
+        let (separator, status) = if alias.disabled {
+            ("   ·   ", asio_link_host::tr!(WDM_DISABLED))
+        } else {
+            ("", "")
+        };
+        Some(format!(
+            "{}{separator}{status}   ·   {}   ({:02})",
+            alias.name,
+            channel.label(),
+            i + 1
+        ))
     }
     pub unsafe fn select(&mut self, win: HWND, pin: Option<Pin>) {
         if self.pin == pin {
@@ -314,12 +340,12 @@ fn redraw_only_when_hovered_alias_changes() {
     };
     for (width, slot) in [(2, 14), (8, 3)] {
         let mut names = Names::default();
-        names[slot] = Some("First".into());
+        names[slot] = Some(Alias::new("First".into(), 1));
         assert!(h.update_names(2, names.clone(), width));
         assert!(!h.update_names(2, names.clone(), width));
-        names[0] = Some("Other".into());
+        names[0] = Some(Alias::new("Other".into(), 1));
         assert!(!h.update_names(2, names.clone(), width));
-        names[slot] = Some("Renamed".into());
+        names[slot] = Some(Alias::new("Renamed".into(), 1));
         assert!(!h.update_names(3, names.clone(), width));
         assert!(h.update_names(2, names, width));
         assert!(h.label(width).unwrap().starts_with("Renamed"));
@@ -328,14 +354,44 @@ fn redraw_only_when_hovered_alias_changes() {
     }
 }
 #[test]
+fn disabled_state_changes_only_invalidate_the_hovered_endpoint() {
+    for group in [2, 3] {
+        for width in [2, 8] {
+            let mut h = Hover {
+                pin: Some(Pin(group, 29)),
+                ..Default::default()
+            };
+            let slot = 29 / usize::from(width);
+            let mut names = Names::default();
+            for (state, disabled, redraw) in [
+                (1, false, true),
+                (0x1000_0001, true, true),
+                (2, true, false),
+                (1, false, true),
+            ] {
+                let alias = Alias::new("USB".into(), state);
+                names[0] = Some(alias.clone());
+                assert!(!h.update_names(group, names.clone(), width));
+                names[slot] = Some(alias);
+                assert!(!h.update_names(5 - group, names.clone(), width));
+                assert_eq!(h.update_names(group, names.clone(), width), redraw);
+                let label = h.label(width).unwrap();
+                assert!(label.starts_with("USB") && label.ends_with("(30)"));
+                assert_eq!(label.contains(asio_link_host::tr!(WDM_DISABLED)), disabled);
+            }
+        }
+    }
+}
+
+#[test]
 fn labels_by_interface_not_name() {
     assert_eq!(wave_index(r"root#media\Wave15"), Some(14));
     for path in ["wave0", "wave17", "SOUND++ 15", "wave1x"] {
         assert_eq!(wave_index(path), None);
     }
     let mut h = Hover::default();
-    h.names[0][14] = Some("SOUND++".into());
-    h.names[1][14] = Some("Микрофон".into());
+    h.names[0][14] = Some(Alias::new("SOUND++".into(), 1));
+    h.names[1][14] = Some(Alias::new("Микрофон".into(), 1));
     for i in [28, 29] {
         h.pin = Some(Pin(2, i));
         let suffix = format!(
@@ -348,7 +404,7 @@ fn labels_by_interface_not_name() {
         h.pin = Some(Pin(3, i));
         assert_eq!(h.label(2).unwrap(), format!("Микрофон   ·   {suffix}"));
     }
-    h.names[0][3] = Some("USB".into());
+    h.names[0][3] = Some(Alias::new("USB".into(), 1));
     h.pin = Some(Pin(2, 31));
     assert_eq!(
         h.label(8).unwrap(),
