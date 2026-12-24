@@ -361,6 +361,34 @@ fn only_short_realtime_waits_get_a_bounded_wake_margin() {
 }
 
 #[test]
+fn submillisecond_returns_without_a_timer_use_the_original_deadline() {
+    let peer = Peer::new(2, 64, 96000., None).unwrap();
+    let pipe = &peer.pipe;
+    let budget = return_budget(64, 96000.);
+    let fallback = ReturnWait::Realtime {
+        budget,
+        timer: None,
+    };
+    // The client publishes FINISHED before signalling the auto-reset event.
+    // A sub-ms timeout must still observe that publication without a timer.
+    pipe.put(CLAIM, 1);
+    pipe.put(FINISHED, 1);
+    assert!(fallback.wait(pipe, 1, Instant::now(), false, 0));
+    assert!(fallback.wait(pipe, 1, Instant::now(), true, 0));
+
+    pipe.put(CLAIM, 3);
+    assert!(!fallback.wait(pipe, 1, Instant::now(), false, 0));
+    pipe.put(CLAIM, 1);
+    assert!(!fallback.wait(pipe, 2, Instant::now(), true, 0));
+    signal(&pipe.done);
+    assert!(!fallback.wait(pipe, 2, Instant::now() - budget, true, 0));
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle(&pipe.done), 0) },
+        WAIT_OBJECT_0
+    );
+}
+
+#[test]
 fn short_timer_advance_is_scoped_to_the_late_peer_and_resets_on_return() {
     for (us, expected) in [
         (0, 0),

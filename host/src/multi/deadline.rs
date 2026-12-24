@@ -1,4 +1,6 @@
 use super::*;
+use windows::Win32::Foundation::WAIT_TIMEOUT;
+
 pub(super) fn wait(h: &OwnedHandle, until: Instant) -> bool {
     let remaining = until.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -120,23 +122,22 @@ fn wait_return(
     if ticks == 0 {
         return false;
     }
-    unsafe {
-        if let Some(timer) = timer {
-            let timer = handle(timer);
-            // Negative 100 ns units select a relative one-shot timer. Rearming
-            // also clears a previous timeout when the event won the last wait.
-            if SetWaitableTimer(timer, &-ticks, 0, None, None, false).is_ok() {
-                let handles = [handle(done), timer];
-                let result =
-                    WaitForMultipleObjects(&handles, false, remaining.as_millis() as u32 + 1);
-                if delay < remaining && result.0 == WAIT_OBJECT_0.0 + 1 {
-                    // Only the timer won. A normal event return never spins.
-                    return spin_until(pipe, seq, until);
-                }
-                return result == WAIT_OBJECT_0;
+    let ms = remaining.as_millis() as u32;
+    let result = unsafe {
+        // Negative 100 ns units select a relative one-shot timer. Rearming
+        // also clears a previous timeout when the event won the last wait.
+        match timer.map(handle) {
+            Some(timer) if SetWaitableTimer(timer, &-ticks, 0, None, None, false).is_ok() => {
+                WaitForMultipleObjects(&[handle(done), timer], false, ms + 1)
             }
+            // Without a high-resolution timer, block for whole milliseconds only.
+            _ => WaitForSingleObject(handle(done), ms),
         }
-        // Older Windows without high-resolution timers: never round up.
-        WaitForSingleObject(handle(done), remaining.as_millis() as u32) == WAIT_OBJECT_0
+    };
+    if result == WAIT_OBJECT_0 {
+        return true;
     }
+    // Even the backup millisecond timeout can fire before the monotonic
+    // deadline. Finish only the remaining fraction, never retry a failed wait.
+    (result == WAIT_TIMEOUT || result.0 == WAIT_OBJECT_0.0 + 1) && spin_until(pipe, seq, until)
 }
