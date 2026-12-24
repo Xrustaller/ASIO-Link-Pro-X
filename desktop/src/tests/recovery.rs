@@ -317,10 +317,22 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             (id, has_catalog)
         });
         let win = create_window().unwrap();
+        if mode == "again" {
+            // A saved interface can still be starting when Windows launches the DAW.
+            OPEN_FAILURES.set(2);
+        }
         if mode == "retry" {
             app(|a| a.drivers[0].name = "ASIO offline probe".into());
         }
-        daw::startup(win, mode != "first").unwrap();
+        daw::startup(win, mode != "first", Instant::now()).unwrap();
+        if mode == "again" {
+            assert_eq!(OPEN_FAILURES.get(), 1);
+            assert!(app(|a| a.switching
+                && daw::waiting(a)
+                && a.live.is_none()
+                && !live::can_toggle(a)));
+            assert!(GetPropW(win, w!("AsioLinkProX.NeedsSetup")).0.is_null());
+        }
         if mode == "retry" {
             assert!(app(|a| a.live.is_none()));
             app(|a| a.drivers[0].name = "ASIO resume probe".into());
@@ -342,7 +354,7 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             assert!(Instant::now() < deadline, "first init did not complete");
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                assert_ne!(msg.message, WM_QUIT);
+                assert_ne!(msg.message, WM_QUIT, "DAW setup closed during {mode}");
                 DispatchMessageW(&msg);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -358,6 +370,8 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             tool::close();
         }
         app(|a| {
+            assert_eq!(OPEN_FAILURES.get(), 0);
+            assert!(!a.switching);
             assert_eq!(a.driver, Some(id));
             assert!(live::daw_running(a));
             assert_eq!(daw::saved_driver(a), Some(id));

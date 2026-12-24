@@ -52,12 +52,7 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
     if app(|a| a.live.is_some() || a.switching || a.restoring_audio()) {
         return;
     }
-    let Some((id, name)) = app(|a| {
-        a.drivers
-            .iter()
-            .find(|d| Some(d.id) == a.driver)
-            .map(|d| (d.id, d.name.clone()))
-    }) else {
+    let Some((id, name)) = app(selected_driver) else {
         alert(win, asio_link_host::tr!(SELECT_AN_X64_ASIO_DRIVER));
         return;
     };
@@ -84,6 +79,46 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
     if !automatic && wdm && (settings.format || settings.default_audio) && !confirm(win, &warning) {
         return;
     }
+    let result = try_launch(win, id, &name, wdm, start, settings);
+    finish_launch(win, start, result.map_err(|e| e.message));
+}
+
+pub(crate) fn selected_driver(a: &mut App) -> Option<(DriverId, String)> {
+    a.drivers
+        .iter()
+        .find(|d| Some(d.id) == a.driver)
+        .map(|d| (d.id, d.name.clone()))
+}
+
+pub(crate) struct LaunchError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl LaunchError {
+    fn permanent(message: String) -> Self {
+        Self {
+            message,
+            retryable: false,
+        }
+    }
+
+    fn asio(message: String, error: Error) -> Self {
+        Self {
+            message,
+            retryable: matches!(error, Error::Init | Error::Busy | Error::Driver(_, _)),
+        }
+    }
+}
+
+pub(crate) unsafe fn try_launch(
+    win: HWND,
+    id: DriverId,
+    name: &str,
+    wdm: bool,
+    start: bool,
+    settings: tool::Prefs,
+) -> Result<Live, LaunchError> {
     let preset = app(|a| {
         a.show_pair(4).unwrap();
         a.switching = true;
@@ -95,12 +130,15 @@ pub unsafe fn launch(win: HWND, wdm: bool, start: bool, automatic: bool) {
             profile: a.profile.clone(),
         }
     });
-    let result = open(win, preset, &name, wdm, start, settings).and_then(|mut live| {
-        if start {
-            app(|a| daw::attach(a, &mut live))?;
-        }
-        Ok(live)
-    });
+    let mut live = open_device(win, preset, name, wdm, start, settings)?;
+    if start {
+        // A failed ticket or profile write cannot be fixed by reopening hardware.
+        app(|a| daw::attach(a, &mut live)).map_err(LaunchError::permanent)?;
+    }
+    Ok(live)
+}
+
+pub(crate) unsafe fn finish_launch(win: HWND, start: bool, result: Result<Live, String>) {
     app(|a| a.switching = false);
     match result {
         Ok(live) => {
@@ -134,25 +172,51 @@ pub(super) unsafe fn open(
     start: bool,
     settings: tool::Prefs,
 ) -> Result<Live, String> {
+    open_device(win, preset, name, wdm, start, settings).map_err(|e| e.message)
+}
+
+#[inline(never)]
+unsafe fn open_device(
+    win: HWND,
+    preset: Preset,
+    name: &str,
+    wdm: bool,
+    start: bool,
+    settings: tool::Prefs,
+) -> Result<Live, LaunchError> {
     #[cfg(test)]
     if name == "ASIO offline probe" {
-        return Err("Simulated driver offline".into());
+        return Err(LaunchError::permanent("Simulated driver offline".into()));
     }
     #[cfg(test)]
     if name == "ASIO resume probe" {
+        let failures = crate::tests::OPEN_FAILURES.get();
+        if failures > 0 {
+            crate::tests::OPEN_FAILURES.set(failures - 1);
+            return Err(LaunchError::asio("Device not ready".into(), Error::Init));
+        }
         return Ok(Live::simulated(preset.profile));
     }
     let config = settings.config(preset.channels);
-    let mut bridge = preset
-        .activate()
-        .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_OPEN_0X, name = name, e = e))?;
+    let mut bridge = preset.activate().map_err(|e| LaunchError {
+        message: asio_link_host::local_format!(FMT_COULD_NOT_OPEN_0X, name = name, e = e),
+        retryable: e != E_INVALIDARG.0 && e != E_ACCESSDENIED.0,
+    })?;
     if wdm {
-        bridge.attach_vad().map_err(|e| {
-            asio_link_host::local_format!(FMT_COULD_NOT_CONNECT_TO_ASIOVADPRO, e = e)
+        bridge.attach_vad().map_err(|e| LaunchError {
+            message: asio_link_host::local_format!(FMT_COULD_NOT_CONNECT_TO_ASIOVADPRO, e = e),
+            retryable: matches!(
+                e,
+                asio_link_host::vad::Fault::Busy | asio_link_host::vad::Fault::System(_)
+            ),
         })?;
     }
-    let mut stream = Standalone::prepare(bridge, win.0, config)
-        .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_INITIALIZE, name = name, e = e))?;
+    let mut stream = Standalone::prepare(bridge, win.0, config).map_err(|e| {
+        LaunchError::asio(
+            asio_link_host::local_format!(FMT_COULD_NOT_INITIALIZE, name = name, e = e),
+            e,
+        )
+    })?;
     stream.watch_resets(win);
     let mut policy_warnings = Vec::new();
     let mut policy = if wdm {
@@ -171,13 +235,18 @@ pub(super) unsafe fn open(
         None
     };
     if start {
-        stream
-            .begin()
-            .map_err(|e| asio_link_host::local_format!(FMT_COULD_NOT_START, name = name, e = e))?;
+        stream.begin().map_err(|e| {
+            LaunchError::asio(
+                asio_link_host::local_format!(FMT_COULD_NOT_START, name = name, e = e),
+                e,
+            )
+        })?;
     }
 
     if SetTimer(Some(win), TIMER, 80, None) == 0 {
-        return Err(asio_link_host::tr!(ASIO_MONITORING_FAILED).into());
+        return Err(LaunchError::permanent(
+            asio_link_host::tr!(ASIO_MONITORING_FAILED).into(),
+        ));
     }
     if start {
         if let Some(p) = policy.as_mut() {

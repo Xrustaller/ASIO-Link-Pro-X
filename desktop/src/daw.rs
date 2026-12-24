@@ -9,6 +9,8 @@ use std::{
 };
 use windows::{core::GUID, Win32::System::Threading::*};
 pub const TIMER: usize = 74;
+mod startup;
+pub(super) use startup::{poll_startup, waiting};
 pub struct Session {
     pub pid: u32,
     owner: OwnedHandle,
@@ -16,6 +18,7 @@ pub struct Session {
     dir: PathBuf,
     released: Option<Instant>,
     resume: bool,
+    pending: Option<startup::Pending>,
 }
 impl Session {
     fn path(&self, id: GUID) -> PathBuf {
@@ -53,6 +56,7 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         dir,
         released: None,
         resume: false,
+        pending: None,
     });
     tool::load(a, false);
     profiles::startup(a, None, false);
@@ -207,7 +211,7 @@ pub fn title() -> HSTRING {
     });
     HSTRING::from(caption)
 }
-pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
+pub unsafe fn startup(win: HWND, auto: bool, since: Instant) -> windows::core::Result<()> {
     if SetTimer(Some(win), TIMER, 250, None) == 0 {
         return Err(windows::core::Error::from_thread());
     }
@@ -231,7 +235,7 @@ pub unsafe fn startup(win: HWND, auto: bool) -> windows::core::Result<()> {
     });
     let _ = ShowWindow(win, mode);
     if auto {
-        launch_primary(win);
+        startup::start_saved(win, since);
     } else {
         needs_setup(win);
     }
@@ -278,6 +282,9 @@ pub fn driver_half(high: bool) -> LRESULT {
 
 unsafe fn launch_primary(win: HWND) {
     live::launch(win, app(|a| a.prefs.wdm), true, true);
+    rearm_picker(win);
+}
+unsafe fn rearm_picker(win: HWND) {
     // launch signals failure before showing the error. Rearm only after dismissal.
     if app(|a| a.daw.is_some() && a.live.is_none()) {
         let _ = request_driver(win);
@@ -304,6 +311,15 @@ pub unsafe fn first_choice(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
     }
     let id = GUID::from_u128((wp.0 as u128) << 64 | lp.0 as u64 as u128);
     let wdm = msg == invite::START_DAW_WDM;
+    // The picker enumerates independently. A device may have appeared since
+    // the mixer took its initial snapshot during Windows startup.
+    if !app(|a| a.drivers.iter().any(|d| d.id == id)) {
+        if let Ok(drivers) = asio_link_host::catalog::drivers() {
+            if drivers.iter().any(|d| d.id == id) {
+                app(|a| a.drivers = drivers);
+            }
+        }
+    }
     if !app(|a| a.drivers.iter().any(|d| d.id == id)) {
         let _ = request_driver(win);
         tool::show(win);
@@ -403,6 +419,7 @@ fn restores_profile_by_driver() {
         dir: dir.clone(),
         released: None,
         resume: false,
+        pending: None,
     });
     let ids = [GUID::new().unwrap(), GUID::new().unwrap()];
     for (i, id) in ids.into_iter().enumerate() {

@@ -68,7 +68,7 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
                 break
             time.sleep(.02)
         init.join(4)
-        assert result==[1],result
+        assert result==[1],(sys.argv[1],result)
         rate=c.c_double()
         assert call(device,13,P)(c.byref(rate))==0 and rate.value==48000
         sizes=[I() for _ in range(4)]

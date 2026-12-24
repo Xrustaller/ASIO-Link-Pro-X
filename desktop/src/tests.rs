@@ -10,6 +10,9 @@ mod recovery;
 use recovery::*;
 
 use super::*;
+thread_local! {
+    pub(super) static OPEN_FAILURES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 #[test]
 fn desktop_roundtrip() {
     unsafe {

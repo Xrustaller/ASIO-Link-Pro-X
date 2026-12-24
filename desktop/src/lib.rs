@@ -63,6 +63,9 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         devices::poll_finalizers(win);
         return LRESULT(0);
     }
+    if msg == WM_TIMER && wp.0 == daw::TIMER && daw::poll_startup(win) {
+        return LRESULT(0);
+    }
     if tool::sync(win, msg, wp) || tray::handle(win, msg, wp, lp) {
         return LRESULT(0);
     }
@@ -394,6 +397,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     LRESULT(0)
 }
 unsafe fn run(embedded: bool) -> windows::core::Result<()> {
+    let since = std::time::Instant::now();
     if embedded {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     } else {
@@ -422,7 +426,7 @@ unsafe fn run(embedded: bool) -> windows::core::Result<()> {
     let win = create_window()?;
     tray::install(win);
     if from_daw {
-        daw::startup(win, auto)?
+        daw::startup(win, auto, since)?
     } else {
         tool::startup(win, auto);
     }

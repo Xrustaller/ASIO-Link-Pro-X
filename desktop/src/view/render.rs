@@ -1,6 +1,9 @@
 use super::*;
 pub(crate) fn asio_status(a: &App) -> (&'static str, u32) {
     let Some(l) = &a.live else {
+        if crate::daw::waiting(a) {
+            return (asio_link_host::tr!(WAITING_FOR_ASIO), 0xffc460);
+        }
         if a.restoring_audio() {
             return (asio_link_host::tr!(WASAPI_STOPPING), DIM);
         }

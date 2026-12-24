@@ -152,7 +152,14 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     }
     let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
     let mut child = if let Ok(win) = FindWindowW(&class, PCWSTR::null()) {
-        restore(win);
+        // A saved session may still be opening hardware. Activating its window
+        // during init can block the owner thread and steal focus from the DAW.
+        if !GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup"))
+            .0
+            .is_null()
+        {
+            restore(win);
+        }
         // Keep the control panel side-effect free. Only IASIO::init asks
         // a retained window to publish another primary invitation.
         let _ = PostMessageW(

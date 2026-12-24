@@ -13,6 +13,7 @@ use startup::open;
 #[cfg(test)]
 pub use startup::start_ready;
 pub use startup::{can_toggle, daw_running, launch, toggle};
+pub(crate) use startup::{finish_launch, selected_driver, try_launch};
 mod recovery;
 use recovery::reopen;
 
