@@ -479,6 +479,93 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
 }
 
 #[test]
+fn primary_catching_up_during_a_block_gets_only_the_current_input() {
+    let mut peer = Peer::new(2, 64, 96000., None).unwrap();
+    peer.primary = true;
+    let mut daw = Remote::open(peer.key, 2, 64, 96000., &direct_profile(2)).unwrap();
+    let expired = Instant::now() - Duration::from_secs(2);
+    let mut out = [0.125; 128];
+    peer.publish(&[0.75; 128], None, Callback::default(), None);
+    assert!(peer.collect(expired, &mut out, None, None));
+
+    let meta = Callback {
+        half: 1,
+        direct: 1,
+        stamp: 812,
+        position: 64,
+    };
+    let input = [0.25; 128];
+    peer.publish(&input, None, meta, None);
+    peer.retry_primary(Instant::now(), &input, meta);
+    assert_eq!(peer.seq, 1);
+    assert!(daw.process(|_, src, dst| dst.copy_from_slice(src)).unwrap());
+
+    // Use a generous test budget so scheduling cannot decide eligibility.
+    peer.return_wait = ReturnWait::Realtime {
+        budget: Duration::from_secs(1),
+        timer: None,
+    };
+    peer.retry_primary(Instant::now() - Duration::from_millis(101), &input, meta);
+    assert_eq!(peer.seq, 1);
+    peer.retry_primary(Instant::now(), &input, meta);
+    assert_eq!(peer.seq, 2);
+    assert!(daw
+        .process(|b, src, dst| {
+            assert_eq!((b.half, b.direct, b.timestamp, b.position), (1, 1, 812, 64));
+            assert_eq!(src, input);
+            dst.copy_from_slice(src);
+        })
+        .unwrap());
+    peer.retry_primary(Instant::now(), &input, meta);
+    assert_eq!(peer.seq, 2);
+    assert!(!peer.collect(expired, &mut out, None, None));
+    assert_eq!(out, [0.375; 128]);
+}
+
+#[test]
+fn primary_retry_respects_cancellation_and_the_shared_deadline() {
+    let mut peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
+    let mut daw = Remote::open(peer.key, 2, 64, 48000., &direct_profile(2)).unwrap();
+    let meta = Callback::default();
+    let mut out = [0.125; 128];
+    let input = [0.5; 128];
+    let expired = Instant::now() - Duration::from_secs(2);
+    for cancelled in [true, false] {
+        peer.return_wait = ReturnWait::Fixed(Duration::ZERO);
+        peer.primary = true;
+        peer.publish(&input, None, meta, None);
+        assert!(peer.collect(expired, &mut out, None, None));
+        peer.publish(&input, None, meta, None);
+        let seq = peer.seq;
+        if cancelled {
+            daw.pause();
+            daw.enable().unwrap();
+        } else {
+            assert!(daw.process(|_, _, dst| dst.fill(0.75)).unwrap());
+        }
+        peer.retry_primary(Instant::now(), &input, meta);
+        assert_eq!(peer.seq, seq);
+        peer.return_wait = ReturnWait::Realtime {
+            budget: Duration::from_secs(1),
+            timer: None,
+        };
+        peer.primary = false;
+        peer.retry_primary(Instant::now(), &input, meta);
+        assert_eq!(peer.seq, seq);
+        peer.primary = true;
+        peer.retry_primary(Instant::now(), &input, meta);
+        assert_eq!(peer.seq, seq + u64::from(!cancelled));
+        signal(&peer.pipe.done);
+        assert!(peer.collect(expired, &mut out, None, None));
+        assert_eq!(out, [0.125; 128]);
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
+            WAIT_OBJECT_0
+        );
+    }
+}
+
+#[test]
 fn stalled_primary_does_not_count_pause_or_disconnect_as_another_miss() {
     let profile = direct_profile(2);
     for disconnect in [false, true] {

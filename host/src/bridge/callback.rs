@@ -268,6 +268,7 @@ impl Client {
             let missed = if peer.is_local() {
                 peer.render_local(cycle.meta, &self.mix, output)
             } else {
+                peer.retry_primary(cycle.started, &self.mix, cycle.meta);
                 peer.collect(
                     cycle.started,
                     output,

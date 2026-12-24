@@ -572,6 +572,23 @@ impl Peer {
         self.pending = true;
         signal(&p.request)
     }
+
+    // The primary may finish its previous request while the host meters or
+    // mixes other returns. Never wait for that request or use its samples.
+    pub(crate) fn retry_primary(&mut self, started: Instant, input: &[f64], meta: Callback) {
+        if !self.skipped || !self.primary || !self.has_return() {
+            return;
+        }
+        let ReturnWait::Realtime { budget, .. } = self.return_wait else {
+            return;
+        };
+        // Keep at least 90% of the original budget for a fresh round trip.
+        // A late submission could otherwise occupy the next block's slot.
+        if started.elapsed() <= budget / 10 {
+            self.publish(input, None, meta, None);
+        }
+    }
+
     // Only serial dependencies compete with the primary for the same deadline.
     // A single scheduling hiccup must not shorten a healthy client's next wait.
     pub fn collect_input(
