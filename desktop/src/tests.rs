@@ -12,6 +12,8 @@ use recovery::*;
 use super::*;
 thread_local! {
     pub(super) static OPEN_FAILURES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(super) static SETUP_DRIVERS: std::cell::Cell<Vec<asio_link_host::catalog::Entry>> =
+        const { std::cell::Cell::new(Vec::new()) };
 }
 #[test]
 fn desktop_roundtrip() {

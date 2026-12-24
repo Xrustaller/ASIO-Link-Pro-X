@@ -18,7 +18,7 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first','again','retry'):
+if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first','again','late','retry'):
     import time
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
@@ -41,7 +41,7 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
     while marker.exists() and time.monotonic()<until:
         time.sleep(.005)
     assert not marker.exists()
-    if sys.argv[1] in ('first','again','retry'):
+    if sys.argv[1] in ('first','again','late','retry'):
         import threading
         u=c.WinDLL("user32")
         u.FindWindowW.restype=P
@@ -50,29 +50,52 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
         main=P(u.FindWindowW("AsioLinkProX-"+str(os.getpid()),None))
         assert main
         result=[]
-        init=threading.Thread(target=lambda:result.append(call(device,3,P)(None)),daemon=True)
-        init.start()
-        deadline=time.monotonic()+6
-        while init.is_alive() and time.monotonic()<deadline:
-            dlg=P(u.FindWindowExW(None,None,"#32770","ASIO Link Pro X"))
-            if dlg and u.IsWindowVisible(dlg) and u.GetDlgItem(dlg,10) and not u.GetDlgItem(dlg,27):
-                assert sys.argv[1]!='again', "saved driver prompted again"
-                assert not u.IsWindowEnabled(main)
-                if sys.argv[1]=='retry':
-                    assert u.SendDlgItemMessageW(dlg,10,0x147,0,0)==1
+        def initialize():
+            init=threading.Thread(target=lambda:result.append(call(device,3,P)(None)),daemon=True)
+            init.start()
+            deadline=time.monotonic()+6
+            submitted=None
+            while init.is_alive() and time.monotonic()<deadline:
+                dlg=P()
+                while True:
+                    dlg=P(u.FindWindowExW(None,dlg,"#32770","ASIO Link Pro X"))
+                    if not dlg:break
+                    if u.IsWindowVisible(dlg) and u.GetDlgItem(dlg,10) and not u.GetDlgItem(dlg,27):
+                        break
+                if dlg:
+                    assert sys.argv[1] not in ('again','late'), "saved driver prompted again"
+                    assert not u.IsWindowEnabled(main)
+                    if sys.argv[1]=='retry':
+                        assert u.SendDlgItemMessageW(dlg,10,0x147,0,0)==1
+                        assert u.IsWindowEnabled(P(u.GetDlgItem(dlg,1)))
+                    assert u.SendDlgItemMessageW(dlg,10,0x14e,1,0)==1
+                    u.SendMessageW(dlg,0x111,10|(1<<16),0)
                     assert u.IsWindowEnabled(P(u.GetDlgItem(dlg,1)))
-                assert u.SendDlgItemMessageW(dlg,10,0x14e,1,0)==1
-                u.SendMessageW(dlg,0x111,10|(1<<16),0)
-                assert u.IsWindowEnabled(P(u.GetDlgItem(dlg,1)))
-                assert u.PostMessageW(dlg,0x111,1,0)
-                break
-            time.sleep(.02)
-        init.join(4)
+                    submitted=time.monotonic()
+                    assert u.PostMessageW(dlg,0x111,1,0)
+                    break
+                time.sleep(.02)
+            init.join(4)
+            assert not init.is_alive()
+            return submitted
+        submitted=initialize()
+        if sys.argv[1]=='first' and submitted is not None:
+            # The probe rejects the first selection because its device vanished.
+            elapsed=time.monotonic()-submitted
+            assert result==[0] and elapsed<1.5, ("stale selection",result,elapsed)
+            result.clear()
+            assert initialize() is not None
         assert result==[1],(sys.argv[1],result)
         rate=c.c_double()
         assert call(device,13,P)(c.byref(rate))==0 and rate.value==48000
         sizes=[I() for _ in range(4)]
         assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0 and sizes[2].value==256
+        # Keep the DAW alive until the host finishes dispatching timer messages.
+        marker.touch()
+        deadline=time.monotonic()+4
+        while marker.exists() and time.monotonic()<deadline:
+            time.sleep(.005)
+        assert not marker.exists()
         assert call(device,2)()==0 and call(factory,2)()==0
         sys.exit(0)
     assert call(device,3,P)(None)==1

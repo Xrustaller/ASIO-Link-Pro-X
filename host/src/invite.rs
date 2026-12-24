@@ -11,6 +11,9 @@ pub const BEGIN_DAW_SETUP: u32 = 0x8013;
 pub const DAW_DRIVER_HALF: u32 = 0x8014;
 pub const CHOOSE_ASIO: usize = 2;
 pub const CHOOSE_ASIO_WDM: usize = 3;
+// Opt in via BEGIN_DAW_SETUP's LPARAM. Older mixers keep CHOOSE_ASIO[_WDM]
+// set until they receive START and older DLLs do not recognize this state.
+pub const PICKING_ASIO: usize = 4;
 use asio_link_core::oas::{Document, MAX_DOCUMENT_SIZE};
 use std::{
     fs::{File, OpenOptions},

@@ -77,21 +77,15 @@ fn defer(id: GUID, schedule: Schedule, stage: Stage) {
 }
 
 unsafe fn discover(win: HWND, id: GUID, schedule: Schedule) {
-    if let Ok(drivers) = asio_link_host::catalog::drivers() {
-        let found = drivers.iter().any(|d| d.id == id);
-        app(|a| a.drivers = drivers);
-        if found {
-            // Re-read the profile before launching. The file may have changed
-            // while Windows was registering the saved driver.
-            let auto = app(|a| {
-                a.switching = false;
-                restore_selected(a, Some(id))
-            });
-            let _ = launch_restored(win, auto, schedule);
-            return;
-        }
-    }
-    if schedule.can_retry() {
+    if refresh_catalog(id) {
+        // Re-read the profile before launching. The file may have changed
+        // while Windows was registering the saved driver.
+        let auto = app(|a| {
+            a.switching = false;
+            restore_selected(a, Some(id))
+        });
+        let _ = launch_restored(win, auto, schedule);
+    } else if schedule.can_retry() {
         defer(id, schedule, Stage::Registration);
     } else {
         select_driver(win);

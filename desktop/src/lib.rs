@@ -380,7 +380,9 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_CLOSE => {
             close_window(win);
         }
-        asio_link_host::invite::BEGIN_DAW_SETUP => return daw::begin_setup(win, wp.0),
+        asio_link_host::invite::BEGIN_DAW_SETUP => {
+            return daw::begin_setup(win, wp.0, lp.0 as usize)
+        }
         asio_link_host::invite::DAW_DRIVER_HALF => return daw::driver_half(lp.0 != 0),
         asio_link_host::invite::RESUME_DAW => daw::resume(win, wp.0),
         asio_link_host::invite::START_DAW

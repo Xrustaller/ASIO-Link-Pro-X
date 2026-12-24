@@ -256,8 +256,9 @@ unsafe fn request_driver(win: HWND) -> windows::core::Result<()> {
     let state = picker_state();
     SetPropW(win, w!("AsioLinkProX.NeedsSetup"), Some(HANDLE(state as _)))
 }
-pub unsafe fn begin_setup(win: HWND, pid: usize) -> LRESULT {
-    let state = GetPropW(win, w!("AsioLinkProX.NeedsSetup")).0 as usize;
+pub unsafe fn begin_setup(win: HWND, pid: usize, requested: usize) -> LRESULT {
+    let prop = w!("AsioLinkProX.NeedsSetup");
+    let state = GetPropW(win, prop).0 as usize;
     if !matches!(state, invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM)
         || !IsWindowEnabled(win).as_bool()
         || !app(|a| {
@@ -269,10 +270,15 @@ pub unsafe fn begin_setup(win: HWND, pid: usize) -> LRESULT {
         return LRESULT(0);
     }
     let menu = tool::window();
+    if !menu.0.is_null() && !IsWindowEnabled(menu).as_bool() {
+        return LRESULT(0);
+    }
+    if requested == invite::PICKING_ASIO
+        && SetPropW(win, prop, Some(HANDLE(invite::PICKING_ASIO as _))).is_err()
+    {
+        return LRESULT(0);
+    }
     if !menu.0.is_null() {
-        if !IsWindowEnabled(menu).as_bool() {
-            return LRESULT(0);
-        }
         let _ = EnableWindow(menu, false);
     }
     let _ = EnableWindow(win, false);
@@ -298,11 +304,15 @@ pub unsafe fn first_choice(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
     let prop = w!("AsioLinkProX.NeedsSetup");
     if !matches!(
         GetPropW(win, prop).0 as usize,
-        invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM
-    ) || !app(|a| a.daw.is_some() && a.live.is_none() && !a.switching)
+        invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM | invite::PICKING_ASIO
+    ) || IsWindowEnabled(win).as_bool()
+        || !app(|a| a.daw.is_some() && a.live.is_none() && !a.switching)
     {
         return;
     }
+    // Consume this choice before enabling windows that can pump messages.
+    // A new BEGIN must not see the picker rearmed until its menu is ready.
+    let _ = RemovePropW(win, prop);
     let _ = EnableWindow(win, true);
     let menu = tool::window();
     if !menu.0.is_null() {
@@ -311,25 +321,18 @@ pub unsafe fn first_choice(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
     let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
     if msg == invite::CANCEL_DAW_SETUP {
         tool::show(win);
+        let _ = request_driver(win);
         return;
     }
     let id = GUID::from_u128((wp.0 as u128) << 64 | lp.0 as u64 as u128);
     let wdm = msg == invite::START_DAW_WDM;
-    // The picker enumerates independently. A device may have appeared since
-    // the mixer took its initial snapshot during Windows startup.
-    if !app(|a| a.drivers.iter().any(|d| d.id == id)) {
-        if let Ok(drivers) = asio_link_host::catalog::drivers() {
-            if drivers.iter().any(|d| d.id == id) {
-                app(|a| a.drivers = drivers);
-            }
-        }
-    }
-    if !app(|a| a.drivers.iter().any(|d| d.id == id)) {
-        let _ = request_driver(win);
+    // Both the mixer and the modal picker can hold stale device lists.
+    if !refresh_catalog(id) {
+        tool::driver_finished();
         tool::show(win);
+        let _ = request_driver(win);
         return;
     }
-    let _ = RemovePropW(win, prop);
     app(|a| {
         if !a.dirty() {
             restore(a, id);
@@ -339,6 +342,15 @@ pub unsafe fn first_choice(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
     });
     launch_primary(win);
     tool::setup_finished();
+}
+fn refresh_catalog(id: GUID) -> bool {
+    #[cfg(not(test))]
+    let drivers = asio_link_host::catalog::drivers().unwrap_or_default();
+    #[cfg(test)]
+    let drivers = crate::tests::SETUP_DRIVERS.take();
+    let found = drivers.iter().any(|d| d.id == id);
+    app(|a| a.drivers = drivers);
+    found
 }
 pub unsafe fn resume(win: HWND, pid: usize) {
     let restart = app(|a| {

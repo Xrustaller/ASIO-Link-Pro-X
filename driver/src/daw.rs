@@ -107,9 +107,19 @@ unsafe fn dialog_owner(owner: Ptr) -> Option<HWND> {
     .then_some(parent)
 }
 
+enum Setup {
+    Initial,
+    Submitted,
+    Legacy,
+}
+
+unsafe fn setup_state(win: HWND) -> usize {
+    GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup")).0 as usize
+}
+
 // Once BEGIN succeeds, the mixer and its settings are disabled until START or CANCEL.
-unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<()> {
-    let wdm = match setup_query(win, invite::BEGIN_DAW_SETUP, 0) {
+unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<Setup> {
+    let wdm = match setup_query(win, invite::BEGIN_DAW_SETUP, invite::PICKING_ASIO as _) {
         Some(invite::CHOOSE_ASIO) => false,
         Some(invite::CHOOSE_ASIO_WDM) => true,
         Some(_) => return None,
@@ -118,6 +128,13 @@ unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<()> {
             let _ = PostMessageW(Some(win), invite::CANCEL_DAW_SETUP, WPARAM(0), LPARAM(0));
             return None;
         }
+    };
+    // Sample the acknowledgement before posting START. A legacy mixer leaves
+    // the picker request set even while START is still waiting in its queue.
+    let setup = if setup_state(win) == invite::PICKING_ASIO {
+        Setup::Submitted
+    } else {
+        Setup::Legacy
     };
     let selected = setup_query(win, invite::DAW_DRIVER_HALF, 1)
         .zip(setup_query(win, invite::DAW_DRIVER_HALF, 0))
@@ -137,7 +154,7 @@ unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<()> {
         )
         .is_ok()
         {
-            return Some(());
+            return Some(setup);
         }
     }
     if setup_query(win, invite::CANCEL_DAW_SETUP, 0).is_none() {
@@ -154,10 +171,7 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     let mut child = if let Ok(win) = FindWindowW(&class, PCWSTR::null()) {
         // A saved session may still be opening hardware. Activating its window
         // during init can block the owner thread and steal focus from the DAW.
-        if !GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup"))
-            .0
-            .is_null()
-        {
+        if setup_state(win) != 0 {
             restore(win);
         }
         // Keep the control panel side-effect free. Only IASIO::init asks
@@ -186,21 +200,23 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     const HARDWARE_TIMEOUT: Duration = Duration::from_secs(3);
     // Bound the hardware wait separately from the interactive first-run dialog.
     let mut until = Instant::now() + HARDWARE_TIMEOUT;
-    let mut submitted = false;
+    let mut setup = Setup::Initial;
     while Instant::now() < until {
         if let Ok(inv) = Invite::daw() {
             return Some(inv);
         }
         let window = FindWindowW(&class, PCWSTR::null()).ok();
         if let Some(win) = window {
-            let state = GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup")).0 as usize;
-            match state {
-                invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM if !submitted => {
-                    submit_driver(win, owner)?;
-                    submitted = true;
+            match (setup_state(win), &setup) {
+                (invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM, Setup::Initial) => {
+                    setup = submit_driver(win, owner)?;
                     until = Instant::now() + HARDWARE_TIMEOUT;
                 }
-                0 | invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM => (),
+                (0, _)
+                | (invite::PICKING_ASIO, Setup::Submitted)
+                | (invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM, Setup::Legacy) => (),
+                // A fresh picker request after acknowledgement means the
+                // selection was rejected. Do not reopen it in the same init.
                 _ => return Invite::daw().ok(),
             }
         }
@@ -213,7 +229,7 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    None
+    Invite::daw().ok()
 }
 pub(super) unsafe fn init(p: This, owner: Ptr) -> i32 {
     if (*p).peer.is_some() {
