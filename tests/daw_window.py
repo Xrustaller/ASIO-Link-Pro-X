@@ -33,11 +33,18 @@ def shared_settings(daw_pid):
         return u.SendDlgItemMessageW(win,item,0xf0,0,0)==1
     def click(win,item):
         u.SendDlgItemMessageW(win,item,0xf5,0,0)
+    def wait_modal(title,items):
+        # FindWindowW can see the dialog before Windows creates its children.
+        def ready():
+            win=P(u.FindWindowW("#32770",title))
+            if win and u.IsWindowVisible(win) and all(u.GetDlgItem(win,item) for item in items):
+                return win
+        return wait_for(ready)
     def about(settings,language):
         before=checked(settings,33)
         assert u.PostMessageW(P(u.GetDlgItem(settings,58)),0xf5,0,0)
         title=('Режимы движка','Engine modes')[language]
-        info=P(wait_for(lambda:u.FindWindowW("#32770",title)))
+        info=wait_modal(title,(100,1))
         body=c.create_unicode_buffer(512)
         u.GetDlgItemTextW(info,100,body,len(body))
         assert ('Отдельный процесс','Separate process')[language] in body.value
@@ -47,8 +54,7 @@ def shared_settings(daw_pid):
         assert checked(settings,33)==before
         assert u.PostMessageW(P(u.GetDlgItem(settings,56)),0xf5,0,0)
         title=('О программе','About')[language]
-        win=P(wait_for(lambda:u.FindWindowW("#32770",title)))
-        assert all(u.GetDlgItem(win,item) for item in (301,302,303,304,1))
+        win=wait_modal(title,(301,302,303,304,1))
         label=c.create_unicode_buffer(32)
         u.GetDlgItemTextW(win,304,label,len(label))
         assert label.value==('Поддержать','Donate')[language]
