@@ -361,6 +361,51 @@ fn only_short_realtime_waits_get_a_bounded_wake_margin() {
 }
 
 #[test]
+fn published_return_does_not_need_the_following_event() {
+    // Use a full timer wait with no early wake-up. The client was
+    // preempted between FINISHED and SetEvent while we armed the timer.
+    let peer = Peer::new(2, 1024, 48000., None).unwrap();
+    let pipe = &peer.pipe;
+    pipe.put(CLAIM, 1);
+    pipe.put(FINISHED, 1);
+    let waiting = &peer.return_wait;
+    assert!(waiting.wait(pipe, 1, Instant::now(), false, 0));
+    assert!(waiting.wait(pipe, 1, Instant::now(), true, 0));
+    let expired = Instant::now() - Duration::from_secs(1);
+    assert!(!waiting.wait(pipe, 1, expired, false, 0));
+}
+
+#[test]
+fn delayed_done_event_cannot_acknowledge_the_next_block() {
+    let mut peer = Peer::new(2, 32, 48000., None).unwrap();
+    let mut client = Remote::open(peer.key, 2, 32, 48000., &direct_profile(2)).unwrap();
+    let mut output = [0.; 64];
+    let publish = |peer: &mut Peer, value| {
+        peer.publish(&[value; 64], None, Callback::default(), None);
+    };
+    let respond = |client: &mut Remote| {
+        assert!(client
+            .process(|_, input, out| out.copy_from_slice(input))
+            .unwrap());
+    };
+
+    publish(&mut peer, 0.75);
+    respond(&mut client);
+    // FINISHED can be consumed without draining the corresponding event.
+    assert!(!peer.collect(Instant::now(), &mut output, None, None));
+    assert_eq!(output, [0.75; 64]);
+    output.fill(0.);
+    publish(&mut peer, 0.5);
+    assert!(peer.collect(Instant::now(), &mut output, None, None));
+    assert_eq!(output, [0.; 64]);
+    respond(&mut client);
+    publish(&mut peer, 0.25);
+    respond(&mut client);
+    assert!(!peer.collect(Instant::now(), &mut output, None, None));
+    assert_eq!(output, [0.25; 64]);
+}
+
+#[test]
 fn submillisecond_returns_without_a_timer_use_the_original_deadline() {
     let peer = Peer::new(2, 64, 96000., None).unwrap();
     let pipe = &peer.pipe;

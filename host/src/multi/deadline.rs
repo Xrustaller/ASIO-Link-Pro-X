@@ -126,10 +126,16 @@ fn wait_return(
     let result = unsafe {
         // Negative 100 ns units select a relative one-shot timer. Rearming
         // also clears a previous timeout when the event won the last wait.
-        match timer.map(handle) {
-            Some(timer) if SetWaitableTimer(timer, &-ticks, 0, None, None, false).is_ok() => {
-                WaitForMultipleObjects(&[handle(done), timer], false, ms + 1)
-            }
+        let armed = timer
+            .map(handle)
+            .filter(|&t| SetWaitableTimer(t, &-ticks, 0, None, None, false).is_ok());
+        // The DAW publishes FINISHED before signalling done. It can finish
+        // while we arm the timer and be preempted before SetEvent.
+        if pipe.get(FINISHED) == seq {
+            return pipe.get(CLAIM) == 1;
+        }
+        match armed {
+            Some(timer) => WaitForMultipleObjects(&[handle(done), timer], false, ms + 1),
             // Without a high-resolution timer, block for whole milliseconds only.
             _ => WaitForSingleObject(handle(done), ms),
         }
