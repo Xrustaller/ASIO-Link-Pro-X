@@ -14,6 +14,7 @@ pub enum RecordingIo {
     Sync,
 }
 const F: usize = 256;
+const MIN_FRAMES: usize = 32;
 const N: usize = 32;
 #[repr(C)]
 struct Device {
@@ -73,7 +74,7 @@ unsafe extern "system" fn sizes(
 ) -> i32 {
     #[cfg(test)]
     SIZE_QUERIES.set(SIZE_QUERIES.get() + 1);
-    *min = 64;
+    *min = MIN_FRAMES as i32;
     *max = 1024;
     *preferred = (*p.cast::<Device>()).frames as i32;
     *step = -1;
@@ -133,7 +134,7 @@ impl vad::Port for MemoryPort {
                 b[0x188..0x18c].copy_from_slice(&5u32.to_le_bytes());
             }
             if let Some(data) = INPUT.take() {
-                for (i, sample) in data.into_iter().enumerate() {
+                for (i, sample) in data.into_iter().take(self.1).enumerate() {
                     let at = HEADER + i * 4;
                     b[at..at + 2].copy_from_slice(&sample.to_le_bytes());
                 }
@@ -151,6 +152,20 @@ impl vad::Port for MemoryPort {
         Ok(if b[16] == 0 { b.len() } else { HEADER })
     }
 }
+
+#[test]
+fn short_wdm_block_stays_in_first_stereo_pair() {
+    for frames in [32, 64, 128, 256, 512] {
+        let mut port = MemoryPort(48000, frames);
+        let mut packet = vec![0; HEADER + N * frames * 4];
+        INPUT.set(Some([1234; F]));
+        vad::Port::invoke(&mut port, vad::TRANSFER, &mut packet, false).unwrap();
+        let (signal, silence) = packet[HEADER..].split_at(frames.min(F) * 4);
+        assert!(signal.chunks_exact(4).all(|s| s == [0xd2, 0x04, 0, 0]));
+        assert!(silence.iter().all(|&b| b == 0), "{frames} frames");
+    }
+}
+
 /// Bridge drops first, while device and vtable are still valid.
 pub struct Probe {
     stream: Standalone,
@@ -232,7 +247,7 @@ impl Probe {
         self.request_buffer_size(512)
     }
     pub fn request_buffer_size(&mut self, frames: usize) -> bool {
-        if !(64..=1024).contains(&frames) || !frames.is_power_of_two() {
+        if !(MIN_FRAMES..=1024).contains(&frames) || !frames.is_power_of_two() {
             return false;
         }
         self.next.1 = frames;
@@ -353,7 +368,7 @@ fn check_daw_queries(stream: &Standalone) {
     let remote = multi::Remote::reserve(key, N, F, 48000., &Profile::empty()).unwrap();
     let caps = remote.capabilities();
     assert!(caps.supports(44100.) && !caps.supports(96000.));
-    assert!(caps.accepts(512) && !caps.accepts(257));
+    assert!(caps.accepts(32) && caps.accepts(512) && !caps.accepts(257));
     drop(remote);
     stream.remove_peer(key).unwrap();
     let key = stream.add_realtime_daw(false, false).unwrap();
@@ -364,6 +379,15 @@ fn check_daw_queries(stream: &Standalone) {
 #[cfg(test)]
 pub(crate) fn check_tool() {
     mixer_tests::compare_paths();
+    {
+        let mut probe = Probe::new(Profile::empty()).unwrap();
+        assert!(!probe.request_buffer_size(16));
+        assert!(probe.request_buffer_size(32));
+        let mut reopened = probe.reopen(Profile::empty()).unwrap();
+        assert_eq!(reopened.stream().frames(), 32);
+        reopened.silence().unwrap();
+        assert_eq!(reopened.stream().poll().unwrap().blocks, 1);
+    }
     let bytes = crate::tests::profile_fixture(0);
     for (inputs, outputs, hz) in [(0, 2, 44100), (2, 0, 44100), (3, 7, 44100), (7, 3, 96000)] {
         let (_table, d) = simulated_device(48000, 256);
