@@ -213,7 +213,7 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again
         faulthandler.dump_traceback_later(6,exit=True)
         sizes=[I() for _ in range(4)]
         assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
-        assert [x.value for x in sizes]==[64,1024,256,-1]
+        assert [x.value for x in sizes]==[32,1024,256,-1]
         assert call(device,12,c.c_double)(96000)==-995
         assert call(device,12,c.c_double)(44100)==0
         assert call(device,14,c.c_double)(44100)==0
@@ -222,6 +222,11 @@ if sys.argv[1] in ('daw','negotiate','hardware','switch','resume','first','again
         assert call(device,19,P,I,I,P)(lanes,2,123,callbacks)!=0
         assert call(device,19,P,I,I,P)(lanes,2,512,callbacks)==0
         assert call(device,14,c.c_double)(48000)!=0
+        assert call(device,20)()==0
+        assert call(device,19,P,I,I,P)(lanes,2,16,callbacks)!=0
+        assert call(device,19,P,I,I,P)(lanes,2,32,callbacks)==0
+        assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
+        assert sizes[2].value==32
         assert call(device,20)()==0
         assert call(device,2)()==0
         assert call(factory,2)()==0

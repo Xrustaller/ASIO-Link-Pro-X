@@ -376,7 +376,12 @@ pub(super) fn negotiation(exe: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let mut probe = Probe::new(daw::direct(32).main).unwrap();
-    for expected in [Some((44100, 256)), Some((44100, 512)), None] {
+    for expected in [
+        Some((44100, 256)),
+        Some((44100, 512)),
+        Some((44100, 32)),
+        None,
+    ] {
         let s = probe.stream();
         let key = s.add_daw_configured(500, true, true).unwrap();
         let mut profile = daw::direct(32);
@@ -415,10 +420,10 @@ pub(super) fn negotiation(exe: &std::path::Path) {
                 std::thread::sleep(Duration::from_millis(3));
             }
             drop(ticket);
-            if want.1 == 512 {
-                assert!(probe.request_buffer_change())
-            } else {
+            if want.0 as f64 != s.rate() {
                 probe.request_rate(want.0)
+            } else {
+                assert!(probe.request_buffer_size(want.1 as usize))
             }
             probe = probe.reopen(daw::direct(32).main).unwrap();
         } else {
