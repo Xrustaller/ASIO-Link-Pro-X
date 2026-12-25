@@ -163,8 +163,12 @@ impl Matrix {
         if meters.as_ref().is_some_and(|m| m.len() != inputs) {
             return Err("Meter count mismatch");
         }
+        // On Windows a single large copy can cost more than the channel
+        // loop. Keep it for small blocks (up to 32 channels x 256 frames).
+        const DIRECT_COPY_SAMPLES: usize = 32 * 256;
         if self.identity
             && meters.is_none()
+            && output.len() <= DIRECT_COPY_SAMPLES
             && outputs <= self.connections.len()
             && outputs <= inputs
         {
