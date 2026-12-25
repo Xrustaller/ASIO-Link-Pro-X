@@ -3,6 +3,7 @@
 use super::*;
 use std::io::{Read, Write};
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
+use std::sync::Mutex;
 const MAGIC: u32 = 0xcdef0abc;
 pub(super) fn bad() -> io::Error {
     io::Error::new(
@@ -180,10 +181,34 @@ struct InputFormat<'a> {
     clock: &'a AtomicU64,
     sync: bool,
 }
+
+// The TCP worker owns the slot. Until another packet arrives, only the newest
+// reset matters, even when the listener is still waiting for its first client.
+pub(super) struct Rebuffer {
+    next: Mutex<Option<(Sender, usize)>>,
+    lost: Arc<AtomicU64>,
+}
+impl Rebuffer {
+    fn new(tx: &Sender) -> Arc<Self> {
+        Arc::new(Self {
+            next: Mutex::new(None),
+            lost: tx.lost.clone(),
+        })
+    }
+    fn replace(&self, mut tx: Sender, advance: usize) {
+        tx.lost = self.lost.clone();
+        let retired = self.next.lock().unwrap().replace((tx, advance));
+        drop(retired);
+    }
+    fn take(&self) -> Option<(Sender, usize)> {
+        self.next.lock().unwrap().take()
+    }
+}
+
 fn accept(
     listener: TcpListener,
     mut tx: Sender,
-    replacements: Receiver<(Sender, usize)>,
+    replacements: Arc<Rebuffer>,
     mut advance: usize,
     stop: &Stop,
     state: &AtomicU8,
@@ -234,7 +259,7 @@ fn accept(
     while !stop.requested() {
         let raw = reader.read(&mut stream, c, n)?;
         // Change queues at a packet boundary. Never reuse samples from a partial block.
-        if let Ok((next, skip)) = replacements.try_recv() {
+        if let Some((next, skip)) = replacements.take() {
             advance = skip;
             tx = next;
             cursor = 0;
@@ -300,19 +325,25 @@ impl Standalone {
         let f = self.frames() as usize;
         let (delay, advance) = offset(self.rate(), f, ms)?;
         // Allocate on the control thread, before taking the graph lock.
-        let (mut tx, rx) = pool(f * 16, 8 + delay);
-        let old = self.port(|p| {
+        let (tx, rx) = pool(f * 16, 8 + delay);
+        let mut input = Some(rx);
+        let (change, first) = self.port(|p| {
             let p = p.network_mut(second)?;
-            let Rebuffer { change, lost } = p.rebuffer.as_ref().ok_or_else(bad)?;
-            tx.lost = lost.clone();
-            change
-                .try_send((tx, advance))
-                .map_err(|_| io::Error::other(crate::tr!(RECEIVER_BUSY)))?;
+            let change = p
+                .rebuffer
+                .as_ref()
+                .ok_or_else(bad)?
+                .upgrade()
+                .ok_or_else(|| io::Error::other(crate::tr!(RECEIVER_BUSY)))?;
             p.delay = delay;
             p.wait = 0;
-            Ok::<_, io::Error>((p.input.replace(rx), p.first.take()))
+            std::mem::swap(&mut p.input, &mut input);
+            Ok::<_, io::Error>((change, p.first.take()))
         })?;
-        drop(old);
+        // The control thread serializes resets. Publish and retire queues
+        // outside GRAPH so the audio callback never waits on the worker.
+        change.replace(tx, advance);
+        drop((input, first));
         Ok(())
     }
 
@@ -323,9 +354,10 @@ impl Standalone {
         let f = self.frames() as usize;
         let rate = self.rate() as u32;
         let (delay, advance) = offset(self.rate(), f, ms)?;
-        let (change, replacements) = sync_channel(1);
         let listener = TcpListener::bind(addr)?;
         let (tx, rx) = pool(f * 16, 8 + delay);
+        let replacements = Rebuffer::new(&tx);
+        let change = Arc::downgrade(&replacements);
         let clock = Arc::<AtomicU64>::default();
         let ticks = clock.clone();
         let job = tcp_job(tx.lost.clone(), move |stop, state| {
@@ -346,10 +378,7 @@ impl Standalone {
         })?;
         self.port(|p| {
             let p = p.network_mut(second)?;
-            p.rebuffer = Some(Rebuffer {
-                change,
-                lost: job.lost.clone(),
-            });
+            p.rebuffer = Some(change);
             p.clock = clock;
             p.delay = delay;
             p.first = None;

@@ -185,7 +185,7 @@ fn variable_packets_over_tcp() {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = pool(16 * 64, 8);
         let lost = tx.lost.clone();
-        let (_change, replacements) = sync_channel(1);
+        let replacements = Rebuffer::new(&tx);
         let worker = thread::spawn(move || {
             accept(
                 listener,
@@ -290,11 +290,57 @@ fn stop_before_registration_and_during_silent_read() {
     assert!(!job.disconnected_since(before));
 }
 #[test]
+fn latest_reset_before_first_packet() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, _initial) = pool(16 * 64, 8);
+    let replacements = Rebuffer::new(&tx);
+    let change = Arc::downgrade(&replacements);
+    let mut job = tcp_job(tx.lost.clone(), move |stop, state| {
+        accept(
+            listener,
+            tx,
+            replacements,
+            0,
+            stop,
+            state,
+            InputFormat {
+                rate: 48000,
+                frames: 64,
+                clock: &AtomicU64::default(),
+                sync: false,
+            },
+        )
+    })
+    .unwrap();
+    // Two resets and a delay change while the sender is still offline.
+    for _ in 0..2 {
+        let (next, _rx) = pool(16 * 64, 8);
+        change.upgrade().unwrap().replace(next, 0);
+    }
+    let (next, rx) = pool(16 * 64, 8);
+    change.upgrade().unwrap().replace(next, 64);
+
+    let mut client = TcpStream::connect(addr).unwrap();
+    client.write_all(&format(48000, 128, 24, 0, 0)).unwrap();
+    let mut data = vec![0.; 16 * 128];
+    data[127] = 0.5;
+    let mut p = Vec::new();
+    packet(&mut p, &data, codec(24).unwrap(), 128, 0, 1).unwrap();
+    client.write_all(&p).unwrap();
+    let first = rx.ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!((first[63] - 0.5).abs() < 0.00004);
+    job.finish().unwrap();
+    assert!(change.upgrade().is_none());
+}
+
+#[test]
 fn local_tcp() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let (tx, rx) = pool(16 * 64, 8);
-    let (change, replacements) = sync_channel(1);
+    let replacements = Rebuffer::new(&tx);
+    let change = Arc::downgrade(&replacements);
     let w = thread::spawn(move || {
         accept(
             l,
@@ -327,7 +373,7 @@ fn local_tcp() {
         .all(|v| *v == 0.));
     assert!(rx.ready.recv_timeout(Duration::from_secs(2)).unwrap()[63] > 0.99);
     let (tx2, rx2) = pool(16 * 64, 8);
-    change.send((tx2, 64)).unwrap();
+    change.upgrade().unwrap().replace(tx2, 64);
     packet(&mut p, &b, codec(24).unwrap(), 128, 0, 2).unwrap();
     socket.write_all(&p).unwrap();
     drop(socket);

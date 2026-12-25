@@ -4,7 +4,7 @@ use asio_link_core::oas::Profile;
 use std::sync::{
     atomic::{AtomicU64, AtomicU8},
     mpsc::{sync_channel, Receiver, SyncSender},
-    Arc, OnceLock,
+    Arc, OnceLock, Weak,
 };
 use std::{
     io, thread,
@@ -180,10 +180,6 @@ impl Plan {
         Ok(Self([m(4, 0)?, m(4, 1)?, m(5, 0)?, m(5, 1)?]))
     }
 }
-struct Rebuffer {
-    change: SyncSender<(Sender, usize)>,
-    lost: Arc<AtomicU64>,
-}
 pub(crate) struct Ports {
     pub plan: Plan,
     pub(crate) aux_peaks: [bridge::Meter; 4],
@@ -195,7 +191,7 @@ pub(crate) struct Ports {
     record: Option<Sender>,
     clock: Arc<AtomicU64>,
     input: Option<Reader>,
-    rebuffer: Option<Rebuffer>,
+    rebuffer: Option<Weak<net::Rebuffer>>,
     output: Option<Sender>,
     scratch: Vec<f64>,
     out: Vec<f64>,

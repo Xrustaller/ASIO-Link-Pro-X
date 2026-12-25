@@ -454,6 +454,25 @@ fn check_fixed_buffer_without_preference() {
 }
 
 #[cfg(test)]
+fn check_network_resets(stream: &Standalone) {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    stream.secondary(Some(&Profile::empty())).unwrap();
+    let mut primary = stream.listen(false, addr, 0., false).unwrap();
+    let mut secondary = stream.listen(true, addr, 0., false).unwrap();
+    for delay in [25., 25., -10.] {
+        stream.reset_network_input(false, delay).unwrap();
+        stream.reset_network_input(true, -delay).unwrap();
+    }
+    primary.finish().unwrap();
+    assert!(stream.reset_network_input(false, 0.).is_err());
+    stream.reset_network_input(true, 0.).unwrap();
+    secondary.finish().unwrap();
+    assert!(stream.reset_network_input(true, 0.).is_err());
+    stream.stop_net(true);
+    stream.secondary(None).unwrap();
+}
+
+#[cfg(test)]
 pub(crate) fn check_tool() {
     mixer_tests::compare_paths();
     check_fixed_buffer_without_preference();
@@ -553,6 +572,7 @@ pub(crate) fn check_tool() {
     check_callback_clock(&profile);
     let mut probe = Probe::new(profile.clone()).unwrap();
     check_daw_queries(probe.stream());
+    check_network_resets(probe.stream());
     probe.stream().check_borrowed_delays(&profile);
     let key = probe.stream().add_realtime_peer().unwrap();
     let remote = super::multi::Remote::open(key, N, F, 48000., &profile).unwrap();
