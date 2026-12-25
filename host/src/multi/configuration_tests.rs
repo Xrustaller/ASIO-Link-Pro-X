@@ -1126,6 +1126,42 @@ fn legacy_clients_remain_exclusive_and_interrupted_handoffs_can_resume() {
 }
 
 #[test]
+fn replacing_a_looper_client_during_publish_never_replays_its_feedback() {
+    let profile = return_profile();
+    for next_profile in [direct_profile(32), return_profile()] {
+        let mut peer = Peer::new(32, 64, 48000., Some(0)).unwrap();
+        let mut old = Remote::reserve(peer.key, 32, 64, 48000., &profile).unwrap();
+        old.set_looper(&profile).unwrap();
+        old.enable().unwrap();
+        let input = vec![0.; 32 * 64];
+        let mut out = input.clone();
+        let mut feedback = vec![0.; LOOP_CHANNELS * 64];
+        peer.publish(&input, None, Callback::default(), Some(&feedback));
+        assert!(old.process(|_, _, dst| dst.fill(0.75)).unwrap());
+        assert!(!peer.collect(Instant::now(), &mut out, None, Some(&mut feedback)));
+        assert_eq!(feedback[0], 0.75);
+
+        peer.publish(&input, None, Callback::default(), Some(&feedback));
+        // Model the switch between the host sampling HAS_LOOPER and publishing
+        // REQUEST. The replacement sees the previous sequence during enable.
+        let request = peer.pipe.get(REQUEST);
+        peer.pipe.put(REQUEST, peer.pipe.get(FINISHED));
+        drop(old);
+        let mut new = Remote::open(peer.key, 32, 64, 48000., &next_profile).unwrap();
+        peer.pipe.put(REQUEST, request);
+        assert_eq!(peer.pipe.get(LOOP_ACTIVE), 1);
+        assert!(new.process(|_, _, dst| dst.fill(0.25)).unwrap());
+
+        out.fill(0.);
+        feedback.fill(0.125); // An independent client's contribution.
+        assert!(!peer.collect(Instant::now(), &mut out, None, Some(&mut feedback)));
+        assert!(out.iter().all(|&x| x == 0.25));
+        assert_eq!(feedback[0], 0.125);
+        assert!(feedback.iter().all(|&x| x == 0.125));
+    }
+}
+
+#[test]
 fn pause_discards_only_unprocessed_returns() {
     let profile = return_profile();
     for frames in [64, 128, 256] {

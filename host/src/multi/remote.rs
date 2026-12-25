@@ -356,11 +356,19 @@ impl Remote {
             for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
                 *x += *y
             }
-            if let Some(l) = self.looper.as_mut().filter(|_| looping) {
+            p.send(p.output(), &self.output);
+        }
+        if looping {
+            if let Some(l) = self.looper.as_mut() {
                 l.render(p.frames, &self.mix, &self.output);
                 p.send(p.loop_out(), &l.last);
+            } else {
+                // The host may have sampled the previous owner's HAS_LOOPER
+                // before this client enabled. It still expects a fresh return.
+                for sample in p.bank(p.loop_out(), LOOP_CHANNELS * p.frames) {
+                    sample.store(0, Relaxed);
+                }
             }
-            p.send(p.output(), &self.output);
         }
         // This bank belongs to the current client. Replace any previous
         // client's return once, then leave silence in place for direct routes.
