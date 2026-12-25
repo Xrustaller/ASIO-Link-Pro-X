@@ -10,7 +10,10 @@ unsafe fn negotiate(
         }
         let l = a.live.as_ref()?;
         let key = l.primary.as_ref()?.key;
+        // A pending device selection belongs to this Live. Accepting a
+        // concurrent format change would drop it before the DAW was notified.
         let allowed = l.started
+            && l.requested_driver().is_none()
             && !l.looping
             && l.jobs.iter().all(Option::is_none)
             && !l.tone
@@ -256,16 +259,20 @@ fn format_change_tracks_the_settings_used_to_open_the_driver() {
     a.prefs.allow32 = true;
     STATE.with(|state| *state.borrow_mut() = Some(a));
     let win = unsafe { create_window().unwrap() };
-    let invite = Invite::daw().unwrap();
-    let mut remote = Remote::reserve(
-        invite.key,
-        invite.channels as usize,
-        invite.frames as usize,
-        invite.rate,
-        &invite.profile.main,
-    )
-    .unwrap();
-    remote.pause();
+    let paused_daw = || {
+        let invite = Invite::daw().unwrap();
+        let mut remote = Remote::reserve(
+            invite.key,
+            invite.channels as usize,
+            invite.frames as usize,
+            invite.rate,
+            &invite.profile.main,
+        )
+        .unwrap();
+        remote.pause();
+        remote
+    };
+    let remote = paused_daw();
     let request = thread::spawn(move || remote.request_change(44100, 256));
     let start = Instant::now();
     let mut attempted = vec![];
@@ -291,6 +298,25 @@ fn format_change_tracks_the_settings_used_to_open_the_driver() {
         assert!(l.started && l.awaiting_return);
         assert_eq!(l.initial_flags, a.prefs.flags());
     });
+    // The DAW can ask for a different format between selecting another
+    // device in the menu and the next service timer that sends the choice.
+    let remote = paused_daw();
+    let target = DriverId::new().unwrap();
+    app(|a| a.live.as_mut().unwrap().select_driver(target).unwrap());
+    let request = thread::spawn(move || (remote.request_change(44100, 256), remote));
+    while !request.is_finished() {
+        assert!(!unsafe { negotiate(win, |_, _, _| panic!("pending driver choice lost")) });
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (accepted, remote) = request.join().unwrap();
+    assert!(!accepted);
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_eq!(l.requested_driver(), Some(target));
+        assert!(l.poll_driver().is_none());
+    });
+    assert_eq!(remote.take_notices(), asio_link_host::multi::DRIVER_NOTICE);
+    drop(remote);
     unsafe {
         stop(win);
         DestroyWindow(win).unwrap();
