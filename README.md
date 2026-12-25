@@ -20,6 +20,7 @@
 | --- | --- |
 | ASIO routing | Set up to 64 inputs and 64 outputs independently. Connect one source to several destinations or mix several sources into one channel. The audio interface determines the physical channel count. |
 | Windows audio | ASIOVADPRO exposes 16 stereo devices or 4 eight-channel devices per direction. Hover over a channel to see its current Windows name. |
+| Windows microphones and speakers (WASAPI branch) | Use up to four capture devices and four playback devices at once, with or without ASIOVADPRO. Each device provides a mono channel or its first stereo pair. |
 | Monitoring | Fixed-scale meters show signal level. A dark green line holds the peak for 0.7 seconds and falls over 0.9 seconds. Hover for the last peak in dBFS. A red border indicates overload. On Windows audio channels, a cross indicates an unavailable stream or a sample rate mismatch. |
 | Recording | Record up to eight channels from **ASIO HOST OUT**, starting at channel 1, as 24-bit FLAC at the session sample rate. Physical output routing does not affect the recording. |
 | Multiple ASIO clients | Connect additional ASIO applications to the primary session and assign their routes. They disconnect when that session ends. |
@@ -56,6 +57,18 @@ Each **HOST IN** channel carries the sum of its sources. Give a source its own H
 ![Speakers 08 feeds HOST IN 15 and 16 and Mix 03. DRIVER OUT is disconnected.](docs/mix03.png)
 
 </details>
+
+### Windows devices on the WASAPI branch
+
+In the main mixer, open **Tools → Windows audio devices…**. Choose an empty Microphone or Playback slot, then select a device. It appears in **WINDOWS IN** or **WINDOWS OUT** with no connections. Your default Windows device stays the same.
+
+| Goal | Connect these channels |
+| --- | --- |
+| Record a USB microphone in the DAW | **WINDOWS IN 01 (1) → HOST IN 1** |
+| Hear the DAW return through Windows headphones | **HOST OUT 1/2 → WINDOWS OUT 01 (1/2)** |
+| Monitor that microphone directly in both ears | Connect **HOST IN 1** to channels **1** and **2** of **WINDOWS OUT 01**. Turn off monitoring for that track in the DAW to avoid hearing it twice. |
+
+Save your profile. Windows device assignments and their routes are stored locally for your Windows account, separately from OAS and ALP files. Use **Save As** to copy them to another profile. If a device disconnects, the mixer waits for it to return. Replacing it through the menu prompts you to remove only that device’s connections.
 
 ## Controls and diagnostics
 
