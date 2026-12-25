@@ -15,6 +15,7 @@ use windows::{
             Com::{StructuredStorage::*, *},
             Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
         },
+        UI::Shell::PropertiesSystem::IPropertyStore,
     },
 };
 #[derive(Clone)]
@@ -22,6 +23,13 @@ pub struct Endpoint {
     pub name: String,
     id: String,
     slot: Option<usize>,
+}
+impl Endpoint {
+    // The label may change while the confirmation dialog is open. If a
+    // wave slot was known at selection, require it again before activation.
+    fn matches_output(&self, id: &str, adapter: &str, slot: Option<usize>) -> bool {
+        self.id == id && is_vad_adapter(adapter) && self.slot.is_none_or(|n| slot == Some(n))
+    }
 }
 const KS_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x233164c8_1b2c_4c7d_bc68_b671687a2567),
@@ -37,10 +45,7 @@ pub fn wave_index(path: &str) -> Option<usize> {
     let n = leaf.strip_prefix("wave")?.parse::<usize>().ok()?;
     (1..=16).contains(&n).then(|| n - 1)
 }
-unsafe fn property(
-    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
-    key: &PROPERTYKEY,
-) -> windows::core::Result<String> {
+unsafe fn property(store: &IPropertyStore, key: &PROPERTYKEY) -> windows::core::Result<String> {
     let mut v = store.GetValue(key)?;
     let p = PropVariantToStringAlloc(&v);
     let _ = PropVariantClear(&mut v);
@@ -48,6 +53,20 @@ unsafe fn property(
     let name = p.to_string();
     CoTaskMemFree(Some(p.0.cast()));
     Ok(name?)
+}
+fn is_vad_adapter(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ASIOVADPRO Driver")
+}
+unsafe fn device_id(d: &IMMDevice) -> windows::core::Result<String> {
+    let p = d.GetId()?;
+    let id = p.to_string();
+    CoTaskMemFree(Some(p.0.cast()));
+    Ok(id?)
+}
+unsafe fn device_slot(store: &IPropertyStore) -> Option<usize> {
+    property(store, &KS_PATH)
+        .ok()
+        .and_then(|path| wave_index(&path))
 }
 /// # Safety
 /// Caller has initialized COM on this thread.
@@ -63,18 +82,13 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
         let Ok(store) = d.OpenPropertyStore(STGM_READ) else {
             continue;
         };
-        if !property(&store, &ADAPTER).is_ok_and(|s| s.eq_ignore_ascii_case("ASIOVADPRO Driver")) {
+        if !property(&store, &ADAPTER).is_ok_and(|s| is_vad_adapter(&s)) {
             continue;
         }
-        let slot = property(&store, &KS_PATH)
-            .ok()
-            .and_then(|path| wave_index(&path));
+        let slot = device_slot(&store);
         let name =
             property(&store, &PKEY_Device_FriendlyName).unwrap_or_else(|_| "ASIOVADPRO".into());
-        let Ok(p) = d.GetId() else { continue };
-        let id = p.to_string();
-        CoTaskMemFree(Some(p.0.cast()));
-        let Ok(id) = id else { continue };
+        let Ok(id) = device_id(&d) else { continue };
         choices.push(Endpoint { name, id, slot });
     }
     Ok(choices)
@@ -271,11 +285,17 @@ impl Drop for KeepOpen {
 unsafe fn pump(endpoint: &Endpoint, state: &State, ready: &dyn Fn()) -> windows::core::Result<()> {
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let d = en.GetDevice(&HSTRING::from(&endpoint.id))?;
-    if property(&d.OpenPropertyStore(STGM_READ)?, &PKEY_Device_FriendlyName)? != endpoint.name {
+    let store = d.OpenPropertyStore(STGM_READ)?;
+    if !endpoint.matches_output(
+        &device_id(&d)?,
+        &property(&store, &ADAPTER)?,
+        device_slot(&store),
+    ) {
         return Err(windows::core::Error::from(
             windows::Win32::Foundation::E_INVALIDARG,
         ));
     }
+    drop(store);
     // Keep the event alive until the sink and client have been released.
     let audio = event(false).ok();
     if state.stop.load(Ordering::Acquire) {
@@ -508,6 +528,27 @@ mod tests {
             id: id.into(),
             slot: None,
         }
+    }
+    #[test]
+    fn renamed_output_keeps_its_identity_but_replacements_are_rejected() {
+        let mut selected = endpoint("render-15");
+        selected.slot = wave_index(r"root\Wave15");
+        let mut renamed = selected.clone();
+        renamed.name = "SOUND++ 15".into();
+        let adapter = "asiovadpro driver";
+        assert!(selected.matches_output(&renamed.id, adapter, renamed.slot));
+        assert!(!selected.matches_output("other", adapter, renamed.slot));
+        assert!(!selected.matches_output(&renamed.id, "Other Driver", renamed.slot));
+        assert!(!selected.matches_output(&renamed.id, adapter, Some(0)));
+        assert!(!selected.matches_output(&renamed.id, adapter, None));
+    }
+
+    #[test]
+    fn missing_wave_path_still_requires_the_selected_id_and_adapter() {
+        let selected = endpoint("render");
+        assert!(selected.matches_output("render", "ASIOVADPRO Driver", None));
+        assert!(!selected.matches_output("render", "", None));
+        assert!(!selected.matches_output("other", "ASIOVADPRO Driver", None));
     }
     #[test]
     #[ignore = "read-only check of the local Windows endpoint properties"]
