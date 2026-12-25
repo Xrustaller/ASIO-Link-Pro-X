@@ -1,4 +1,6 @@
 use super::*;
+#[path = "secondary.rs"]
+mod secondary;
 
 #[inline(never)]
 fn live_network_delay_undo() {
@@ -301,6 +303,7 @@ fn idle_driver_reinit() {
     use asio_link_host::{invite::Invite, probe::Probe, DawReset};
     use std::time::{Duration, Instant};
     let exe = PathBuf::from(std::env::var_os("ASIO_TEST_CLIENT_EXE").unwrap());
+    secondary::first_init(&exe);
     let (mut child, marker, deadline) = start_test_daw(&exe, "idle");
     let wait_marker = |child: &mut std::process::Child| {
         while !marker.exists() {

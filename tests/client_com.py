@@ -18,10 +18,11 @@ factory=P()
 assert dll.DllGetClassObject(cls,fac,c.byref(factory))==0
 device=P()
 rc=call(factory,3,P,P,P)(None,cls,c.byref(device))
-if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first','again','late','retry'):
+if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first','again','late','retry',
+                    'secondary','secondary_gap','secondary_busy'):
     import time
     assert rc==0 and device
-    # The parent publishes a process-specific invitation only after the factory returns.
+    # Let the parent publish or replace the invitation after the factory returns.
     marker=Path(sys.argv[2])
     def signal_ready():
         # Publish only after closing the handle. On Windows the host may
@@ -104,6 +105,15 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
         assert not marker.exists()
         assert call(device,2)()==0 and call(factory,2)()==0
         sys.exit(0)
+    if sys.argv[1] in ('secondary_gap','secondary_busy'):
+        assert call(device,3,P)(None)==0, "init accepted a retired secondary pipe"
+        assert call(device,13,P)(c.byref(c.c_double()))!=0
+        assert call(device,9,P,P)(c.byref(I()),c.byref(I()))!=0
+        signal_ready()
+        until=time.monotonic()+6
+        while marker.exists() and time.monotonic()<until:
+            time.sleep(.005)
+        assert not marker.exists()
     assert call(device,3,P)(None)==1
     class Buffer(c.Structure):
         _fields_=[('input',I),('index',I),('halves',P*2)]
@@ -142,6 +152,22 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
             return int(value==512)  # Reject 128 to exercise the reset fallback.
         return 1
     callbacks=(P*4)(c.cast(process,P),c.cast(rate_changed,P),c.cast(message,P),None)
+    if sys.argv[1] in ('secondary','secondary_gap','secondary_busy'):
+        sizes=[I() for _ in range(4)]
+        rate=c.c_double()
+        assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0
+        assert call(device,13,P)(c.byref(rate))==0
+        actual=rate.value,sizes[2].value
+        assert actual==(44100,512),actual
+        assert call(device,19,P,I,I,P)(lanes,2,512,callbacks)==0
+        assert call(device,7)()==0
+        until=time.monotonic()+4
+        while not received and time.monotonic()<until:
+            time.sleep(.002)
+        assert call(device,8)()==0 and call(device,20)()==0
+        assert received==[1.] and not messages and not rates,(received,messages,rates)
+        assert call(device,2)()==0 and call(factory,2)()==0
+        sys.exit(0)
     if sys.argv[1]=='resume':
         u=c.WinDLL("user32")
         u.FindWindowExW.restype=P

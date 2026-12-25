@@ -221,21 +221,24 @@ unsafe fn device<'a>(p: This) -> &'a Device {
 }
 pub(super) unsafe extern "system" fn init(p: This, _: Ptr) -> i32 {
     let d = device(p);
-    // A card can change format after disposeBuffers, while the DAW retains
-    // this object and no worker is listening for reset notifications.
+    // Secondary clients reserve a pipe in CreateInstance. Even the first
+    // init may follow a format change while no worker is watching for resets.
+    let secondary = (*p).desktop && !(*p).primary;
     // halt holds the thread lock while joining. A callback re-entering init
     // during stop must not wait on its own thread's completion.
-    let idle_reinit = (*p).desktop
-        && d.initialized.load(SeqCst)
+    let idle_init = (*p).desktop
+        && (secondary || d.initialized.load(SeqCst))
         && d.thread.try_lock().is_ok_and(|worker| worker.is_none())
         && d.work.lock().unwrap().buffers.is_none();
-    if idle_reinit || d.awaiting_driver.load(SeqCst) {
-        let _ = refresh(p);
+    if idle_init || d.awaiting_driver.load(SeqCst) {
+        let current = refresh(p).is_some();
         let d = device(p);
-        // There may be a gap between retiring the old stream and publishing
-        // its replacement. Keep format queries disabled until init succeeds.
-        if d.work.lock().unwrap().remote.is_closed() {
+        // The host can keep the previous pipe open during the handoff.
+        // Only a matching or successfully claimed invitation is usable.
+        if (secondary && !current) || d.work.lock().unwrap().remote.is_closed() {
             d.awaiting_driver.store(true, SeqCst);
+        } else if secondary {
+            d.awaiting_driver.store(false, SeqCst);
         }
         if d.awaiting_driver.load(SeqCst) {
             return 0;
@@ -291,9 +294,14 @@ unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
         -995
     }
 }
-// Only after the ASIO thread has stopped and the DAW has released its buffers.
-// Some hosts keep their IASIO object across a hardware reset.
-unsafe fn refresh(p: This) -> Option<(f64, i32)> {
+enum Refresh {
+    Current,
+    Replaced(f64, i32),
+}
+
+// Only while idle, without a worker or outstanding DAW buffers.
+// None means the invitation was unavailable or could not be claimed.
+unsafe fn refresh(p: This) -> Option<Refresh> {
     let inv = if (*p).primary {
         asio_link_host::invite::Invite::daw()
     } else {
@@ -301,7 +309,7 @@ unsafe fn refresh(p: This) -> Option<(f64, i32)> {
     }
     .ok()?;
     if inv.key == device(p).key {
-        return None;
+        return Some(Refresh::Current);
     }
     let mut next = Remote::reserve(
         inv.key,
@@ -324,7 +332,7 @@ unsafe fn refresh(p: This) -> Option<(f64, i32)> {
     *dev.clock.now.lock().unwrap() = (0, 0);
     dev.work.lock().unwrap().remote = next;
     dev.awaiting_driver.store(false, SeqCst);
-    Some((dev.rate, dev.frames))
+    Some(Refresh::Replaced(dev.rate, dev.frames))
 }
 // Only the primary, idle DAW can replace the negotiated stream. Never
 // change mappings underneath buffers held by the client or its audio thread.
@@ -342,7 +350,7 @@ unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let Some((rate, frames)) = refresh(p) else {
+        let Some(Refresh::Replaced(rate, frames)) = refresh(p) else {
             continue;
         };
         return if rate == hz && frames == n { 0 } else { -995 };
