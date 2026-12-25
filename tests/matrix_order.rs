@@ -40,11 +40,12 @@ fn unity_shortcut_excludes_gaps_duplicates_gain_and_metered_rendering() {
     }
     let matrix = Matrix::new(vec![(0, 0, 1.)]).unwrap();
     let mut peaks = [0; 2];
-    let mut out = [9.; 2];
+    // Every output is routed 1:1, but both the routed and idle input need meters.
+    let mut out = [9.; 1];
     matrix
         .render_metered(1, &[0.5, 0.25], &mut out, &mut peaks)
         .unwrap();
-    assert_eq!(out, [0.5, 0.]);
+    assert_eq!(out, [0.5]);
     assert!(peaks[0] > peaks[1] && peaks[1] > 0);
 }
 

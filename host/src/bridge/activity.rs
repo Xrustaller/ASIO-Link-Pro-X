@@ -16,6 +16,15 @@ impl Meter {
 
     pub(crate) fn record(&mut self, samples: &[f64], frames: usize) {
         for (peak, channel) in self.0.iter_mut().zip(samples.chunks_exact(frames)) {
+            // Test for digital silence without treating subnormals as zero.
+            // Gate the full scan on the first sample, so active channels keep
+            // the single-pass peak loop below.
+            if channel[0].to_bits() << 1 == 0
+                && channel.iter().fold(0_u64, |bits, x| bits | x.to_bits()) << 1 == 0
+            {
+                *peak = peak.max(0.);
+                continue;
+            }
             // Independent maxima avoid a sample-by-sample dependency chain.
             // An unordered comparison leaves the previous maximum intact.
             let (groups, tail) = channel.as_chunks::<4>();
@@ -119,6 +128,23 @@ mod tests {
         meter.record(&[0.; 64 * 3], 3);
         assert_eq!(meter.active_channels(), 1 | (1 << 63));
         assert_eq!(Meter::default().active_channels(), 0);
+    }
+
+    #[test]
+    fn signed_silence_holds_the_peak_and_a_late_transient_replaces_it() {
+        for frames in [1, 3, 64, 255, 512, 1024] {
+            let mut meter = Meter::default();
+            let mut samples = vec![-0.; 2 * frames];
+            samples[0] = 0.25;
+            meter.record(&samples, frames);
+            samples[0] = 0.;
+            meter.record(&samples, frames);
+            assert_eq!(&meter.0[..2], &[0.25, 0.]);
+            samples[frames - 1] = -1.25;
+            samples[2 * frames - 1] = f64::from(f32::MIN_POSITIVE);
+            meter.record(&samples, frames);
+            assert_eq!(&meter.0[..2], &[1.25, f32::MIN_POSITIVE]);
+        }
     }
 
     #[test]
