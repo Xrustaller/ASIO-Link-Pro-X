@@ -123,6 +123,30 @@ impl Prefs {
         self.clone_from(shared);
         (self.hz, self.frames, self.inputs, self.outputs, self.wdm) = local;
     }
+    // The menu still shows the previous device until Apply. Only untouched
+    // session fields inherit the selected driver's saved values.
+    pub(super) fn merge_driver_settings(&mut self, previous: &Self, saved: &Self) {
+        if self.hz == previous.hz {
+            self.hz = saved.hz;
+        }
+        if self.frames == previous.frames {
+            self.frames = saved.frames;
+        }
+        if self.wdm == previous.wdm {
+            self.wdm = saved.wdm;
+        }
+        let menu = (self.inputs, self.outputs);
+        if self.inputs == previous.inputs {
+            self.inputs = saved.inputs;
+        }
+        if self.outputs == previous.outputs {
+            self.outputs = saved.outputs;
+        }
+        // Combining two valid one-way configurations can disable both ends.
+        if self.inputs == 0 && self.outputs == 0 {
+            (self.inputs, self.outputs) = menu;
+        }
+    }
     // Keep edits from this window, adopting concurrent changes only for
     // untouched shared settings. WDM enablement stays session-local.
     pub(super) fn merge_unchanged(&mut self, baseline: &Self, latest: &Self) {

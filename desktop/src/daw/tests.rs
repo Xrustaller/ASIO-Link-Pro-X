@@ -131,6 +131,122 @@ fn remove_test_session(dir: PathBuf) {
     fs::remove_dir(dir).unwrap();
 }
 
+fn settings_driver_session(ext: &str, inputs: usize, outputs: usize) -> (App, PathBuf, GUID) {
+    let (mut a, dir) = test_session();
+    let id = GUID::new().unwrap();
+    let previous = GUID::new().unwrap();
+    for driver in [previous, id] {
+        a.drivers.push(asio_link_host::catalog::Entry {
+            id: driver,
+            name: format!("{driver:?}"),
+        });
+    }
+    a.driver = Some(id);
+    a.prefs.hz = 44100;
+    a.prefs.frames = 128;
+    (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
+    a.channels = inputs.max(outputs);
+    a.map(2, 0, false);
+    a.save_copy(&dir.join(format!("target.{ext}"))).unwrap();
+    save(&a, false).unwrap();
+
+    a.clear_document();
+    a.driver = Some(previous);
+    a.prefs.hz = 48000;
+    a.prefs.frames = 256;
+    (a.prefs.inputs, a.prefs.outputs) = (outputs, inputs);
+    a.prefs.wdm = true;
+    (a, dir, id)
+}
+
+#[test]
+fn settings_driver_choice_restores_target_format_and_preserves_shared_edits() {
+    for (inputs, outputs) in [(2, 32), (32, 2)] {
+        let (mut a, dir, id) = settings_driver_session("oas", inputs, outputs);
+        let mut menu = a.prefs.clone();
+        menu.focus = true;
+        menu.network = false;
+        tool::apply_stopped(&mut a, Some(id), menu).unwrap();
+        assert_eq!(a.driver, Some(id));
+        assert_eq!(a.path, Some(dir.join("target.oas")));
+        assert!(!a.routes.is_empty());
+        assert_eq!((a.prefs.inputs, a.prefs.outputs), (inputs, outputs));
+        assert_eq!((a.prefs.hz, a.prefs.frames), (44100, 128));
+        assert!(!a.prefs.wdm);
+        assert!(a.prefs.focus && !a.prefs.network);
+        remove_test_session(dir);
+    }
+}
+
+#[test]
+fn settings_driver_choice_keeps_explicit_format_changes_and_unsaved_routes() {
+    let (mut a, dir, id) = settings_driver_session("alp", 2, 32);
+    let mut menu = a.prefs.clone();
+    menu.frames = 512;
+    menu.inputs = 8;
+    menu.outputs = 64;
+    tool::apply_stopped(&mut a, Some(id), menu).unwrap();
+    assert_eq!((a.prefs.hz, a.prefs.frames), (44100, 512));
+    assert_eq!((a.prefs.inputs, a.prefs.outputs), (8, 64));
+    assert_eq!(a.channels, 64);
+    assert!(a.dirty());
+
+    a.clear_document();
+    a.driver = Some(GUID::new().unwrap());
+    a.map(2, 0, false);
+    let edits = a.encode(false).unwrap();
+    let menu = a.prefs.clone();
+    tool::apply_stopped(&mut a, Some(id), menu.clone()).unwrap();
+    assert!(a.dirty() && a.path.is_none());
+    assert_eq!(a.encode(false).unwrap(), edits);
+    assert_eq!(a.prefs, menu);
+    remove_test_session(dir);
+}
+
+#[test]
+fn settings_driver_choice_keeps_a_valid_one_way_layout() {
+    let (mut a, dir, id) = settings_driver_session("oas", 0, 32);
+    a.prefs.outputs = 32;
+    a.prefs.wdm = false;
+    let mut menu = a.prefs.clone();
+    menu.outputs = 0;
+    menu.wdm = true;
+    tool::apply_stopped(&mut a, Some(id), menu).unwrap();
+    assert_eq!((a.prefs.inputs, a.prefs.outputs), (32, 0));
+    assert_eq!(a.channels, 32);
+    assert!(a.prefs.wdm);
+    remove_test_session(dir);
+}
+
+#[test]
+fn settings_driver_choice_requires_review_before_starting_with_a_missing_or_foreign_alp() {
+    for missing in [true, false] {
+        let (mut a, dir, id) = settings_driver_session("alp", 32, 2);
+        let path = dir.join("target.alp");
+        let original = fs::read(&path).unwrap();
+        if missing {
+            fs::remove_file(&path).unwrap();
+        } else {
+            let mut foreign = original.clone();
+            foreign[8..44].copy_from_slice(format!("{:?}", a.driver.unwrap()).as_bytes());
+            fs::write(&path, foreign).unwrap();
+        }
+        let disk = fs::read(&path).ok();
+        let menu = a.prefs.clone();
+        assert!(tool::apply_stopped(&mut a, Some(id), menu).is_err());
+        assert!(!a.note.is_empty());
+        assert_eq!(a.driver, Some(id));
+        assert_eq!(fs::read(&path).ok(), disk);
+        fs::write(&path, original).unwrap();
+        a.load(&path).unwrap();
+        let reviewed = a.prefs.clone();
+        tool::apply_stopped(&mut a, Some(id), reviewed).unwrap();
+        assert_eq!(a.path, Some(path));
+        assert!(!a.dirty());
+        remove_test_session(dir);
+    }
+}
+
 #[test]
 fn corrupt_profile_link_needs_review_but_an_embedded_session_does_not() {
     let (mut a, dir) = test_session();

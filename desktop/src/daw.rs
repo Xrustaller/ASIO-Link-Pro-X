@@ -15,9 +15,7 @@ mod startup;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(super) use profile::Restoration;
-pub(super) use profile::{restore, saved, saved_driver};
+pub(super) use profile::{restore, saved, saved_driver, Restoration};
 use profile::{restore_selected, save, saved_snapshot};
 use setup::launch_primary;
 pub(super) use setup::{begin_setup, driver_half, first_choice, needs_setup};

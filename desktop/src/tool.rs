@@ -372,12 +372,12 @@ thread_local! { static WARNING: Cell<bool> = const {Cell::new(false)}; }
 unsafe fn apply(w: HWND) -> Result<(), String> {
     let mut p = read(w)?;
     let choice = selected(w, 10);
-    let (id, old) = app(|a| {
+    let (id, old, driver_changed) = app(|a| {
         let id = choice
             .checked_sub(1)
             .and_then(|i| a.drivers.get(i))
             .map(|d| d.id);
-        (id, a.prefs.clone())
+        (id, a.prefs.clone(), id != a.driver)
     });
     let (active, hosted) = app(|a| (a.live.is_some(), a.daw.is_some()));
     let path = file().map_err(|e| e.to_string())?;
@@ -472,21 +472,39 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
                 .select_driver(target)
         })?;
     }
-    app(|a| {
-        if active {
-            a.prefs.use_shared(&p);
-            a.sync_tabs();
-            return;
+    let result = app(|a| {
+        if !active {
+            return apply_stopped(a, id, p);
         }
-        if let Some(selected) = id.filter(|_| a.daw.is_some() && a.driver != id && !a.dirty()) {
-            daw::restore(a, selected);
-        }
-        a.driver = id;
-        a.channels = p.inputs.max(p.outputs);
-        a.prefs = p;
+        a.prefs.use_shared(&p);
         a.sync_tabs();
+        Ok(())
     });
-    Ok(())
+    if !active && hosted && driver_changed {
+        // A review can leave this dialog open. The next Apply must read the
+        // restored format, not the controls of the previous driver.
+        fill(w, app(|a| a.prefs.clone()));
+    }
+    result
+}
+pub(super) fn apply_stopped(a: &mut App, id: Option<GUID>, mut p: Prefs) -> Result<(), String> {
+    let mut result = Ok(());
+    if let Some(selected) = id.filter(|_| a.daw.is_some() && a.driver != id && !a.dirty()) {
+        let previous = a.prefs.clone();
+        let restored = daw::restore(a, selected);
+        if restored != daw::Restoration::Missing {
+            p.merge_driver_settings(&previous, &a.prefs);
+        }
+        if restored == daw::Restoration::Review {
+            result = Err(a.note.clone());
+        }
+    }
+    // The device chosen in this menu takes precedence over any external ALP.
+    a.driver = id;
+    a.channels = p.inputs.max(p.outputs);
+    a.prefs = p;
+    a.sync_tabs();
+    result
 }
 unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
     if app(|a| a.switching) {
