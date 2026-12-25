@@ -231,14 +231,19 @@ fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<
         return auto;
     };
     let path = a.profiles.paths[i].clone();
-    let snapshot = auto.then(|| (a.encode(false).unwrap(), a.driver, a.channels));
+    let snapshot = auto.then(|| a.encode(false).unwrap());
+    let device = (a.driver, a.channels);
     let layout = (a.prefs.inputs, a.prefs.outputs);
     match a.load(&path) {
         Ok(()) => {
-            if let Some((bytes, id, n)) = snapshot {
-                if a.driver == id && a.channels == n && a.encode(false).unwrap() == bytes {
-                    // ALP stores one width. Only a matching snapshot supplies both counts.
-                    (a.prefs.inputs, a.prefs.outputs) = layout;
+            // ALP stores a single width. The device settings supply both
+            // counts even on manual startup or after edits to the routes.
+            let same_device = (a.driver, a.channels) == device;
+            if same_device {
+                (a.prefs.inputs, a.prefs.outputs) = layout;
+            }
+            if let Some(bytes) = snapshot {
+                if same_device && a.encode(false).unwrap() == bytes {
                     return true;
                 }
                 a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
@@ -446,6 +451,39 @@ fn standalone_auto_start_distinguishes_an_unreadable_index_from_a_missing_one() 
         assert!(!restore(&mut a, None, true, Err(kind.into())));
         assert!(!a.note.is_empty());
     }
+}
+
+#[test]
+fn recent_alp_preserves_device_layout_without_automatic_start() {
+    let path = std::env::temp_dir().join(format!("{:?}.alp", GUID::new().unwrap()));
+    let mut saved = App::new();
+    saved.driver = Some(GUID::new().unwrap());
+    saved.channels = 32;
+    saved.map(2, 0, false);
+    saved.save_copy(&path).unwrap();
+    let open = |driver, layout: (usize, usize), auto| {
+        let mut a = App::new();
+        a.driver = driver;
+        (a.prefs.inputs, a.prefs.outputs) = layout;
+        a.channels = layout.0.max(layout.1);
+        let library = Library {
+            paths: vec![path.clone()],
+            last: Some(0),
+        };
+        // The current routes differ. No case should start ASIO here.
+        assert!(!restore(&mut a, None, auto, Ok(library)));
+        assert_eq!(a.driver, saved.driver);
+        assert_eq!(a.routes, saved.routes);
+        assert!(!a.dirty());
+        (a.prefs.inputs, a.prefs.outputs)
+    };
+    for pair in [(2, 32), (32, 2)] {
+        assert_eq!(open(saved.driver, pair, false), pair);
+        assert_eq!(open(saved.driver, pair, true), pair);
+    }
+    assert_eq!(open(Some(GUID::new().unwrap()), (2, 32), false), (32, 32));
+    assert_eq!(open(saved.driver, (2, 64), false), (32, 32));
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
