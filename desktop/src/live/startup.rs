@@ -5,6 +5,30 @@ pub fn daw_running(a: &App) -> bool {
 pub fn can_toggle(a: &App) -> bool {
     !a.switching && !a.restoring_audio() && !daw_running(a)
 }
+impl Live {
+    fn begin_device(&mut self) -> Result<(), Error> {
+        match &mut self.owner {
+            Owner::Device(device) => device.begin()?,
+            #[cfg(test)]
+            Owner::Mock(_) => (),
+        }
+        self.last_hardware = Instant::now();
+        self.last_progress = self.last_hardware;
+        Ok(())
+    }
+
+    // A successful driver start alone does not mean the session is usable.
+    // Until the host accepts the format and the invitation is published,
+    // dropping the policy must still restore the original Windows formats.
+    pub(crate) fn confirm_start(&mut self, a: &App, persist: bool) -> Result<(), String> {
+        daw::publish(a, self, persist)?;
+        if let Some(policy) = &mut self.policy {
+            policy.commit();
+        }
+        self.started = true;
+        Ok(())
+    }
+}
 pub unsafe fn toggle(win: HWND) {
     if !app(|a| can_toggle(a)) {
         return;
@@ -23,22 +47,8 @@ pub unsafe fn toggle(win: HWND) {
 }
 pub unsafe fn start_ready(win: HWND) {
     let result = devices::control(|l| {
-        match &mut l.owner {
-            Owner::Device(s) => s.begin().map_err(|e| format!("{e:?}"))?,
-            #[cfg(test)]
-            Owner::Mock(_) => (),
-        }
-        l.started = true;
-        l.last_hardware = Instant::now();
-        l.last_progress = l.last_hardware;
-        if let Err(e) = app(|a| daw::attach(a, l)) {
-            l.started = false;
-            return Err(e);
-        }
-        if let Some(p) = l.policy.as_mut() {
-            p.commit()
-        }
-        Ok(())
+        l.begin_device().map_err(|e| format!("{e:?}"))?;
+        app(|a| l.confirm_start(a, true))
     });
     if let Err(e) = result {
         stop(win);
@@ -133,7 +143,7 @@ pub(crate) unsafe fn try_launch(
     let mut live = open_device(win, preset, name, wdm, start, settings)?;
     if start {
         // A failed ticket or profile write cannot be fixed by reopening hardware.
-        app(|a| daw::attach(a, &mut live)).map_err(LaunchError::permanent)?;
+        app(|a| live.confirm_start(a, true)).map_err(LaunchError::permanent)?;
     }
     Ok(live)
 }
@@ -195,7 +205,7 @@ unsafe fn open_device(
             crate::tests::OPEN_FAILURES.set(failures - 1);
             return Err(LaunchError::asio("Device not ready".into(), Error::Init));
         }
-        return Ok(Live::simulated(preset.profile));
+        return Ok(Live::prepared_probe(preset.profile));
     }
     let config = settings.config(preset.channels);
     let mut bridge = preset.activate().map_err(|e| LaunchError {
@@ -211,7 +221,7 @@ unsafe fn open_device(
             ),
         })?;
     }
-    let mut stream = Standalone::prepare(bridge, win.0, config).map_err(|e| {
+    let stream = Standalone::prepare(bridge, win.0, config).map_err(|e| {
         LaunchError::asio(
             asio_link_host::local_format!(FMT_COULD_NOT_INITIALIZE, name = name, e = e),
             e,
@@ -219,7 +229,7 @@ unsafe fn open_device(
     })?;
     stream.watch_resets(win);
     let mut policy_warnings = Vec::new();
-    let mut policy = if wdm {
+    let policy = if wdm {
         asio_link_host::warm::PolicySession::apply(
             stream.rate() as u32,
             stream.pcm_bits,
@@ -234,8 +244,14 @@ unsafe fn open_device(
     } else {
         None
     };
+    // Live drops the device before restoring any provisional Windows format,
+    // including on failure of begin_device or the monitoring timer.
+    let mut l = Live::new(Owner::Device(Box::new(stream)), wdm);
+    l.initial_flags = settings.flags();
+    l.warnings.policy = policy_warnings;
+    l.policy = policy;
     if start {
-        stream.begin().map_err(|e| {
+        l.begin_device().map_err(|e| {
             LaunchError::asio(
                 asio_link_host::local_format!(FMT_COULD_NOT_START, name = name, e = e),
                 e,
@@ -248,15 +264,5 @@ unsafe fn open_device(
             asio_link_host::tr!(ASIO_MONITORING_FAILED).into(),
         ));
     }
-    if start {
-        if let Some(p) = policy.as_mut() {
-            p.commit()
-        }
-    }
-    let mut l = Live::new(Owner::Device(Box::new(stream)), wdm);
-    l.started = start;
-    l.initial_flags = settings.flags();
-    l.warnings.policy = policy_warnings;
-    l.policy = policy;
     Ok(l)
 }

@@ -132,7 +132,7 @@ impl Live {
             meters: Box::default(),
             jobs: [None, None, None, None, None],
             looping: false,
-            started: true,
+            started: false,
             tone: false,
             through: false,
             wave: None,
@@ -240,11 +240,17 @@ impl Live {
         }
     }
     #[cfg(test)]
-    pub fn simulated(p: Profile) -> Self {
+    pub(crate) fn prepared_probe(p: Profile) -> Self {
         Self::new(
             Owner::Mock(Box::new(asio_link_host::probe::Probe::new(p).unwrap())),
             true,
         )
+    }
+    #[cfg(test)]
+    pub fn simulated(p: Profile) -> Self {
+        let mut live = Self::prepared_probe(p);
+        live.started = true;
+        live
     }
     #[cfg(test)]
     pub fn pulse(&mut self, source: usize) -> [f32; 96] {

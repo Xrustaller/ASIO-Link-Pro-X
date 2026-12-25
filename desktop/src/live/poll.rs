@@ -61,7 +61,7 @@ unsafe fn negotiate(win: HWND) -> bool {
         }
         l.initial_flags = initial;
         l.awaiting_return = awaiting_return;
-        app(|a| daw::attach(a, &mut l))?;
+        app(|a| l.confirm_start(a, true))?;
         Ok(Box::new(l))
     };
     let next = build(wanted).or_else(|_| build(prior));

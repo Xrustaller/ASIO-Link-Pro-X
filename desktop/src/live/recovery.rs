@@ -133,9 +133,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             next.tone = tone;
             next.through = through;
         }
-        if daw_restart {
-            app(|a| daw::publish(a, &mut next, false))?;
-        }
+        app(|a| next.confirm_start(a, false))?;
         Ok(next)
     };
     let mut switched = false;

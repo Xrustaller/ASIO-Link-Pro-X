@@ -82,9 +82,6 @@ pub fn direct(width: usize) -> Document {
         extra: Vec::new(),
     }
 }
-pub fn attach(a: &App, l: &mut live::Live) -> Result<(), String> {
-    publish(a, l, true)
-}
 pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String> {
     let Some(d) = &a.daw else { return Ok(()) };
     let s = l.stream();

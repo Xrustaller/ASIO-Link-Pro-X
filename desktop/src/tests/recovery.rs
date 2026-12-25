@@ -711,9 +711,27 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
         let _ = daw::load(a, std::process::id()).unwrap();
         a.driver = Some(windows::core::GUID::new().unwrap());
         a.profile = daw::direct(32).main;
-        let mut l = live::Live::simulated(daw::direct(32).main);
-        daw::publish(a, &mut l, false).unwrap();
         let input = std::env::current_exe().unwrap();
+        {
+            // Hardware opened, but another invitation still occupies the
+            // DAW path. The provisional session must not be committed.
+            let _occupied = Invite {
+                key: [1; 16],
+                rate: 48000.,
+                frames: 256,
+                channels: 32,
+                profile: daw::direct(32),
+            }
+            .publish_daw(&input, std::process::id())
+            .unwrap();
+            let mut probe = live::Live::prepared_probe(a.profile.clone());
+            assert!(probe.confirm_start(a, false).is_err());
+            assert!(!probe.started && probe.primary.is_none());
+            assert_eq!(Invite::daw().unwrap().key, [1; 16]);
+        }
+        let mut l = live::Live::prepared_probe(a.profile.clone());
+        l.confirm_start(a, false).unwrap();
+        assert!(l.started && l.primary.is_some());
         let output = PathBuf::from(std::env::var_os("ASIO_TEST_CLIENT_EXE").unwrap());
         l.invite_client(&input, daw::direct(32), true).unwrap();
         l.invite_client(&output, daw::direct(32), false).unwrap();
