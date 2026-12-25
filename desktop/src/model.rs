@@ -136,6 +136,12 @@ impl App {
     pub fn example() -> Self {
         Self::with_profile(demo(), Some(32))
     }
+    #[cfg(test)]
+    pub fn stereo_example(profile: Profile) -> Self {
+        let mut app = Self::with_profile(profile, None);
+        app.wdm_width = 2;
+        app
+    }
     fn with_profile(profile: Profile, source: Option<usize>) -> Self {
         let mut a = Self {
             daw: None,

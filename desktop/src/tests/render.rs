@@ -86,6 +86,48 @@ pub(super) unsafe fn localized_preview(win: HWND, path: PathBuf) {
     asio_link_host::i18n::set_language(previous);
 }
 
+// README example: SPEAKERS 08 -> HOST IN 15/16 -> MIX 03, with silent hardware.
+pub(super) unsafe fn mix_preview(win: HWND, path: PathBuf) {
+    use asio_link_core::oas::{Profile, Route};
+    let mut profile = Profile::disconnected();
+    for channel in 0..2 {
+        for (group, row) in [(2, 14 + channel), (3, 4 + channel)] {
+            profile
+                .set(Route {
+                    group,
+                    bank: 0,
+                    row,
+                    column: 14 + channel,
+                    level: 256,
+                })
+                .unwrap();
+        }
+    }
+    let mut mix = App::stereo_example(profile);
+    mix.prefs.network = false;
+    mix.prefs.net2 = false;
+    mix.prefs.looper = false;
+    mix.path = Some("MIX 03.OAS".into());
+    for channel in 0..2 {
+        mix.source = Some(32 + 14 + channel);
+        mix.measure();
+        let levels = mix.levels.unwrap();
+        assert_eq!(levels[14 + channel], 1.);
+        assert_eq!(levels[64 + 4 + channel], 1.);
+        assert_eq!(levels[64 + 5 - channel], 0.);
+        assert!(levels[32..64].iter().all(|&x| x == 0.));
+    }
+    mix.selected = mix
+        .routes
+        .iter()
+        .copied()
+        .find(|r| r.group == 3 && r.row == 5);
+    assert!(mix.selected.is_some() && !mix.dirty());
+    let previous = app(|a| std::mem::replace(a, mix));
+    localized_preview(win, path);
+    app(|a| *a = previous);
+}
+
 pub(super) unsafe fn daw_previews(win: HWND, path: PathBuf) {
     let saved = app(|a| {
         let old = (

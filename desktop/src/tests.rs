@@ -43,7 +43,9 @@ fn desktop_roundtrip() {
         check_surface(win);
         theme::test_menu(win);
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
-            preview(win, PathBuf::from(path).with_file_name("empty.bmp"));
+            let path = PathBuf::from(path);
+            preview(win, path.with_file_name("empty.bmp"));
+            mix_preview(win, path.with_file_name("mix03.bmp"));
         }
         app(|a| *a = App::example());
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
