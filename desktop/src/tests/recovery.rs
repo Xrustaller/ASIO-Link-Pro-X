@@ -184,8 +184,9 @@ fn resume_after_cancel() {
     }
     STATE.with(|s| *s.borrow_mut() = Some(App::new()));
     unsafe {
-        hardware_reset(HWND::default(), std::path::Path::new(&exe), "resume");
-        for mode in ["first", "again", "late", "retry"] {
+        // These scenarios share one isolated host directory. Resume saves its
+        // own GUID, which would turn a clean first run into a discovery retry.
+        for mode in ["first", "again", "late", "retry", "resume"] {
             let mut quit = MSG::default();
             let _ = PeekMessageW(&mut quit, None, WM_QUIT, WM_QUIT, PM_REMOVE);
             hardware_reset(HWND::default(), std::path::Path::new(&exe), mode);
@@ -308,6 +309,9 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
         let auto = matches!(mode, "again" | "retry");
         let (id, has_catalog) = app(|a| {
             *a = App::new();
+            if std::env::var_os("ASIO_TEST_EMPTY_CATALOG").is_some() {
+                a.drivers.clear();
+            }
             let has_catalog = !a.drivers.is_empty();
             let id = a.drivers.first().map(|d| d.id).unwrap_or_else(|| {
                 windows::core::GUID::from_u128(0x87654321_1234_5678_aabb_0123456789ab)
@@ -320,6 +324,7 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             assert_eq!(daw::load(a, child.id()).unwrap(), auto);
             if mode == "first" {
                 assert!(a.driver.is_none());
+                assert_eq!(daw::saved_driver(a), None);
                 a.prefs.wdm = true;
             }
             (id, has_catalog)
@@ -344,7 +349,8 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
                 && daw::waiting(a)
                 && a.live.is_none()
                 && !live::can_toggle(a)));
-            assert!(GetPropW(win, w!("AsioLinkProX.NeedsSetup")).0.is_null());
+            use asio_link_host::invite::SetupState;
+            assert_eq!(SetupState::read(win), SetupState::Opening);
         }
         if mode == "retry" {
             assert!(app(|a| a.live.is_none()));
@@ -354,14 +360,32 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
         }
         if !has_catalog && matches!(mode, "first" | "retry") {
             // CI images without ASIO devices exercise the same handoff directly.
+            use asio_link_host::invite::{SetupState, PICKING_ASIO, START_DAW_WDM};
             let guid = id.to_u128();
+            let submit = || {
+                daw::first_choice(
+                    win,
+                    START_DAW_WDM,
+                    WPARAM((guid >> 64) as usize),
+                    LPARAM(guid as isize),
+                )
+            };
+            if mode == "first" {
+                assert_ne!(
+                    daw::begin_setup(win, child.id() as usize, PICKING_ASIO).0,
+                    0
+                );
+                assert_eq!(SetupState::read(win), SetupState::Picking);
+                SETUP_DRIVERS.set(Vec::new());
+                submit();
+                assert!(matches!(SetupState::read(win), SetupState::Choose { .. }));
+                assert!(IsWindowEnabled(win).as_bool() && app(|a| a.live.is_none()));
+                SETUP_DRIVERS.set(catalog(id));
+                tool::close();
+            }
             assert_ne!(daw::begin_setup(win, child.id() as usize, 0).0, 0);
-            daw::first_choice(
-                win,
-                asio_link_host::invite::START_DAW_WDM,
-                WPARAM((guid >> 64) as usize),
-                LPARAM(guid as isize),
-            );
+            assert!(matches!(SetupState::read(win), SetupState::Choose { .. }));
+            submit();
         }
         let mut vanished = mode == "first" && has_catalog;
         std::fs::remove_file(&marker).unwrap();

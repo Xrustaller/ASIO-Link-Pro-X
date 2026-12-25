@@ -1,6 +1,18 @@
 //! Per-application session ticket. Windows deletes it on last close.
 //! No application is launched, and no existing profile is modified.
 use crate::multi::Key;
+use asio_link_core::oas::{Document, MAX_DOCUMENT_SIZE};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetPropW},
+};
+
 /// WM_APP + 1. Only a previously released primary can re-open its own window.
 pub const RESUME_DAW: u32 = 0x8001;
 // x64: the two message parameters carry the selected CLSID, never a pointer.
@@ -14,13 +26,64 @@ pub const CHOOSE_ASIO_WDM: usize = 3;
 // Opt in via BEGIN_DAW_SETUP's LPARAM. Older mixers keep CHOOSE_ASIO[_WDM]
 // set until they receive START and older DLLs do not recognize this state.
 pub const PICKING_ASIO: usize = 4;
-use asio_link_core::oas::{Document, MAX_DOCUMENT_SIZE};
-use std::{
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
-    os::windows::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-};
+pub const SETUP_PROPERTY: PCWSTR = w!("AsioLinkProX.NeedsSetup");
+
+/// Wire values are shared by the ASIO DLL and mixer, including older builds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetupState {
+    Opening,
+    Failed,
+    Choose { wdm: bool },
+    Picking,
+}
+
+impl SetupState {
+    pub fn code(self) -> usize {
+        match self {
+            Self::Opening => 0,
+            Self::Failed => 1,
+            Self::Choose { wdm: false } => CHOOSE_ASIO,
+            Self::Choose { wdm: true } => CHOOSE_ASIO_WDM,
+            Self::Picking => PICKING_ASIO,
+        }
+    }
+
+    /// # Safety
+    /// The window must belong to the DAW session being queried.
+    pub unsafe fn read(win: HWND) -> Self {
+        Self::from(GetPropW(win, SETUP_PROPERTY).0 as usize)
+    }
+}
+
+impl From<usize> for SetupState {
+    fn from(code: usize) -> Self {
+        match code {
+            0 => Self::Opening,
+            CHOOSE_ASIO | CHOOSE_ASIO_WDM => Self::Choose {
+                wdm: code == CHOOSE_ASIO_WDM,
+            },
+            PICKING_ASIO => Self::Picking,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[test]
+fn setup_protocol_preserves_legacy_codes_and_rejects_unknown_states() {
+    use SetupState::*;
+    for (code, state) in [
+        (0, Opening),
+        (1, Failed),
+        (2, Choose { wdm: false }),
+        (3, Choose { wdm: true }),
+        (4, Picking),
+    ] {
+        assert_eq!(state.code(), code);
+        assert_eq!(SetupState::from(code), state);
+    }
+    assert_eq!(SetupState::from(usize::MAX), Failed);
+}
+
 fn invalid() -> io::Error {
     io::Error::other(crate::tr!(INVALID_ASIO_SESSION))
 }

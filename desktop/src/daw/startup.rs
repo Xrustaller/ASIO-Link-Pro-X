@@ -1,5 +1,6 @@
 //! Retry only a restored DAW session, before reporting failure to IASIO::init.
 use super::*;
+use setup::{rearm_picker, refresh_catalog, request_driver};
 
 // Leave headroom in the driver's three-second initialisation window for
 // process startup, the final device call and publishing the DAW invitation.

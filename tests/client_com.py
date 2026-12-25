@@ -23,7 +23,13 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
     assert rc==0 and device
     # The parent publishes a process-specific invitation only after the factory returns.
     marker=Path(sys.argv[2])
-    marker.touch()
+    def signal_ready():
+        # Publish only after closing the handle. On Windows the host may
+        # acknowledge immediately by deleting the marker.
+        pending=marker.with_name(marker.name+".pending")
+        pending.touch(exist_ok=False)
+        pending.rename(marker)
+    signal_ready()
     if sys.argv[1]=='retry':
         # The saved device failed to open. init must not wait on the notice.
         ui=c.WinDLL("user32")
@@ -91,7 +97,7 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
         sizes=[I() for _ in range(4)]
         assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])==0 and sizes[2].value==256
         # Keep the DAW alive until the host finishes dispatching timer messages.
-        marker.touch()
+        signal_ready()
         deadline=time.monotonic()+4
         while marker.exists() and time.monotonic()<deadline:
             time.sleep(.005)
@@ -111,7 +117,7 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
         received.append(src.value)
         if sys.argv[1]=='daw' and len(received)==3:
             # The host deletes the marker after queuing a reset and closing the pipe.
-            marker.touch()
+            signal_ready()
             deadline=time.monotonic()+4
             while marker.exists() and time.monotonic()<deadline:
                 time.sleep(.002)
@@ -182,7 +188,7 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
         # The DAW keeps its COM object, but the card changes format after
         # disposeBuffers, when no callback thread can deliver reset notices.
         def next_stage():
-            marker.touch()
+            signal_ready()
             wait_for(lambda:not marker.exists())
         for i,(hz,frames) in enumerate([(48000,256),(48000,512),(44100,512)]):
             if i==2:

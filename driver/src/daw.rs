@@ -1,6 +1,6 @@
 //! Start the primary engine outside DllMain and audio callbacks.
 use super::*;
-use asio_link_host::invite::{self, Invite};
+use asio_link_host::invite::{self, Invite, SetupState};
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
@@ -107,21 +107,17 @@ unsafe fn dialog_owner(owner: Ptr) -> Option<HWND> {
     .then_some(parent)
 }
 
-enum Setup {
+enum Submission {
     Initial,
     Submitted,
     Legacy,
 }
 
-unsafe fn setup_state(win: HWND) -> usize {
-    GetPropW(win, windows::core::w!("AsioLinkProX.NeedsSetup")).0 as usize
-}
-
 // Once BEGIN succeeds, the mixer and its settings are disabled until START or CANCEL.
-unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<Setup> {
-    let wdm = match setup_query(win, invite::BEGIN_DAW_SETUP, invite::PICKING_ASIO as _) {
-        Some(invite::CHOOSE_ASIO) => false,
-        Some(invite::CHOOSE_ASIO_WDM) => true,
+unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<Submission> {
+    let response = setup_query(win, invite::BEGIN_DAW_SETUP, invite::PICKING_ASIO as _);
+    let wdm = match response.map(SetupState::from) {
+        Some(SetupState::Choose { wdm }) => wdm,
         Some(_) => return None,
         None => {
             // A timed-out BEGIN may still reach the UI thread.
@@ -131,10 +127,10 @@ unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<Setup> {
     };
     // Sample the acknowledgement before posting START. A legacy mixer leaves
     // the picker request set even while START is still waiting in its queue.
-    let setup = if setup_state(win) == invite::PICKING_ASIO {
-        Setup::Submitted
+    let setup = if SetupState::read(win) == SetupState::Picking {
+        Submission::Submitted
     } else {
-        Setup::Legacy
+        Submission::Legacy
     };
     let selected = setup_query(win, invite::DAW_DRIVER_HALF, 1)
         .zip(setup_query(win, invite::DAW_DRIVER_HALF, 0))
@@ -171,7 +167,7 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     let mut child = if let Ok(win) = FindWindowW(&class, PCWSTR::null()) {
         // A saved session may still be opening hardware. Activating its window
         // during init can block the owner thread and steal focus from the DAW.
-        if setup_state(win) != 0 {
+        if SetupState::read(win) != SetupState::Opening {
             restore(win);
         }
         // Keep the control panel side-effect free. Only IASIO::init asks
@@ -200,21 +196,21 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     const HARDWARE_TIMEOUT: Duration = Duration::from_secs(3);
     // Bound the hardware wait separately from the interactive first-run dialog.
     let mut until = Instant::now() + HARDWARE_TIMEOUT;
-    let mut setup = Setup::Initial;
+    let mut setup = Submission::Initial;
     while Instant::now() < until {
         if let Ok(inv) = Invite::daw() {
             return Some(inv);
         }
         let window = FindWindowW(&class, PCWSTR::null()).ok();
         if let Some(win) = window {
-            match (setup_state(win), &setup) {
-                (invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM, Setup::Initial) => {
+            match (SetupState::read(win), &setup) {
+                (SetupState::Choose { .. }, Submission::Initial) => {
                     setup = submit_driver(win, owner)?;
                     until = Instant::now() + HARDWARE_TIMEOUT;
                 }
-                (0, _)
-                | (invite::PICKING_ASIO, Setup::Submitted)
-                | (invite::CHOOSE_ASIO | invite::CHOOSE_ASIO_WDM, Setup::Legacy) => (),
+                (SetupState::Opening, _)
+                | (SetupState::Picking, Submission::Submitted)
+                | (SetupState::Choose { .. }, Submission::Legacy) => (),
                 // A fresh picker request after acknowledgement means the
                 // selection was rejected. Do not reopen it in the same init.
                 _ => return Invite::daw().ok(),
