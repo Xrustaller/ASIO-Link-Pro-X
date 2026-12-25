@@ -35,6 +35,7 @@ pub(super) trait Stream {
     fn opened(&mut self, rate: u32, channels: usize, latency_ms: u32) -> Result<(), String>;
     fn discontinuity(&mut self) -> Result<(), String>;
     fn capture(&mut self, data: &[f32]) -> Result<(), String>;
+    /// On success every sample must be written, including silence on underrun.
     fn render(&mut self, data: &mut [f32]) -> Result<(), String>;
 }
 
@@ -149,6 +150,22 @@ struct Layout {
     valid: u16,
 }
 
+// Extensible PCM places valid bits at the high end of each word.
+fn decode_pcm<const N: usize>(word: [u8; N]) -> f32 {
+    let mut bytes = [0; 4];
+    bytes[4 - N..].copy_from_slice(&word);
+    i32::from_le_bytes(bytes) as f32 / 2147483648.
+}
+
+fn encode_pcm<const N: usize>(x: f32, valid: u16) -> [u8; N] {
+    let scale = 1i64 << (valid - 1);
+    let value = (f64::from(x) * scale as f64).round() as i64;
+    let value = (value.clamp(-scale, scale - 1) as i32) << (32 - valid);
+    let mut word = [0; N];
+    word.copy_from_slice(&value.to_le_bytes()[4 - N..]);
+    word
+}
+
 impl Layout {
     // The allocation returned by GetMixFormat includes cbSize extension bytes.
     unsafe fn parse(raw: *const WAVEFORMATEX) -> Option<Self> {
@@ -193,51 +210,75 @@ impl Layout {
     }
 
     fn decode(self, src: &[u8], dst: &mut [f32]) {
-        let width = self.format.width();
-        let frames = src
-            .chunks_exact(self.stride)
-            .zip(dst.chunks_exact_mut(self.channels));
-        for (frame, samples) in frames {
-            for (word, sample) in frame.chunks_exact(width).zip(samples) {
-                let x = match self.format {
-                    Format::F32 => f32::from_le_bytes(word.try_into().unwrap()),
-                    Format::F64 => f64::from_le_bytes(word.try_into().unwrap()) as f32,
-                    _ => {
-                        // Extensible PCM places valid bits at the high end of each word.
-                        let mut bytes = [0; 4];
-                        bytes[4 - width..].copy_from_slice(word);
-                        i32::from_le_bytes(bytes) as f32 / 2147483648.
-                    }
-                };
+        match self.format {
+            Format::F32 => self.decode_words(src, dst, f32::from_le_bytes),
+            Format::F64 => self.decode_words(src, dst, |w| f64::from_le_bytes(w) as f32),
+            Format::I16 => self.decode_words(src, dst, decode_pcm::<2>),
+            Format::I24 => self.decode_words(src, dst, decode_pcm::<3>),
+            Format::I32 => self.decode_words(src, dst, decode_pcm::<4>),
+        }
+    }
+
+    // Choose the codec once per packet. Mono and stereo are contiguous,
+    // so only wider endpoints need a separate step for each frame.
+    fn decode_words<const N: usize>(
+        self,
+        src: &[u8],
+        dst: &mut [f32],
+        read: impl Fn([u8; N]) -> f32,
+    ) {
+        let decode = |bytes: &[u8], samples: &mut [f32]| {
+            for (&word, sample) in bytes.as_chunks::<N>().0.iter().zip(samples) {
+                let x = read(word);
                 *sample = if x.is_finite() { x } else { 0. };
             }
+        };
+        if self.stride == self.channels * N {
+            return decode(src, dst);
+        }
+        for (frame, samples) in src
+            .chunks_exact(self.stride)
+            .zip(dst.chunks_exact_mut(self.channels))
+        {
+            decode(frame, samples);
         }
     }
 
     fn encode(self, src: &[f32], dst: &mut [u8]) {
-        let width = self.format.width();
-        let frames = dst
-            .chunks_exact_mut(self.stride)
-            .zip(src.chunks_exact(self.channels));
-        for (frame, samples) in frames {
-            frame[width * self.channels..].fill(0);
-            for (word, &sample) in frame.chunks_exact_mut(width).zip(samples) {
+        match self.format {
+            Format::F32 => self.encode_words(src, dst, f32::to_le_bytes),
+            Format::F64 => self.encode_words(src, dst, |x| f64::from(x).to_le_bytes()),
+            Format::I16 => self.encode_words(src, dst, |x| encode_pcm::<2>(x, self.valid)),
+            Format::I24 => self.encode_words(src, dst, |x| encode_pcm::<3>(x, self.valid)),
+            Format::I32 => self.encode_words(src, dst, |x| encode_pcm::<4>(x, self.valid)),
+        }
+    }
+
+    fn encode_words<const N: usize>(
+        self,
+        src: &[f32],
+        dst: &mut [u8],
+        write: impl Fn(f32) -> [u8; N],
+    ) {
+        let encode = |samples: &[f32], bytes: &mut [u8]| {
+            for (word, &sample) in bytes.as_chunks_mut::<N>().0.iter_mut().zip(samples) {
                 let x = if sample.is_finite() {
                     sample.clamp(-1., 1.)
                 } else {
                     0.
                 };
-                match self.format {
-                    Format::F32 => word.copy_from_slice(&x.to_le_bytes()),
-                    Format::F64 => word.copy_from_slice(&f64::from(x).to_le_bytes()),
-                    _ => {
-                        let scale = 1i64 << (self.valid - 1);
-                        let value = (f64::from(x) * scale as f64).round() as i64;
-                        let value = (value.clamp(-scale, scale - 1) as i32) << (32 - self.valid);
-                        word.copy_from_slice(&value.to_le_bytes()[4 - width..]);
-                    }
-                }
+                *word = write(x);
             }
+        };
+        if self.stride == self.channels * N {
+            return encode(src, dst);
+        }
+        for (frame, samples) in dst
+            .chunks_exact_mut(self.stride)
+            .zip(src.chunks_exact(self.channels))
+        {
+            frame[N * self.channels..].fill(0);
+            encode(samples, frame);
         }
     }
 }
@@ -323,7 +364,6 @@ impl Packets {
             return Ok(false);
         }
         let data = &mut self.samples[..n as usize * self.layout.channels];
-        data.fill(0.);
         stream.render(data).map_err(stream_error)?;
         if stop.load(Ordering::Acquire) {
             return Ok(false);
@@ -463,6 +503,76 @@ mod tests {
             nBlockAlign: stride,
             wBitsPerSample: bits,
             cbSize: 0,
+        }
+    }
+
+    #[test]
+    fn packed_mono_and_stereo_match_strided_words_bit_for_bit() {
+        let samples = [
+            -1.5,
+            1.5,
+            -1.,
+            1.,
+            -0.,
+            0.,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(1),
+            0.125,
+            -0.75,
+            0.5 / 32768.,
+            -0.5 / 32768.,
+            0.33,
+            -0.22,
+            0.1,
+            -0.1,
+        ];
+        for (format, valid) in [
+            (Format::F32, 32),
+            (Format::F64, 64),
+            (Format::I16, 16),
+            (Format::I24, 20),
+            (Format::I24, 24),
+            (Format::I32, 24),
+            (Format::I32, 32),
+        ] {
+            let width = format.width();
+            let wide = Layout {
+                format,
+                valid,
+                channels: 2,
+                stride: 8 * width,
+                rate: 48000,
+            };
+            let mut reference = vec![0xff; samples.len() / 2 * wide.stride];
+            wide.encode(&samples, &mut reference);
+            let mut expected = [0.; 18];
+            wide.decode(&reference, &mut expected);
+
+            for channels in [1, 2] {
+                let packed = Layout {
+                    channels,
+                    stride: channels * width,
+                    ..wide
+                };
+                // Offset the packet by one byte and leave a guard at both ends.
+                let mut packet = vec![0xab; samples.len() * width + 2];
+                let data = &mut packet[1..1 + samples.len() * width];
+                packed.encode(&samples, data);
+                for (pair, frame) in data
+                    .chunks_exact(2 * width)
+                    .zip(reference.chunks_exact(wide.stride))
+                {
+                    assert_eq!(pair, &frame[..2 * width]);
+                    assert!(frame[2 * width..].iter().all(|&b| b == 0));
+                }
+                let mut decoded = [f32::NAN; 18];
+                packed.decode(data, &mut decoded);
+                assert_eq!(decoded.map(f32::to_bits), expected.map(f32::to_bits));
+                assert_eq!(packet[0], 0xab);
+                assert_eq!(packet.last(), Some(&0xab));
+            }
         }
     }
 
