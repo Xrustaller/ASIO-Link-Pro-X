@@ -30,6 +30,17 @@ impl DawReset {
     pub fn release_primary(&mut self) {
         self.0.retain(|p| !p.primary);
     }
+    /// A second hardware reset can retire an invitation before the DAW
+    /// claims it. Keep the actual listener for the new format and retry.
+    /// Secondary clients still belong to the most recent session.
+    pub fn retain_active_primary(&mut self, previous: &mut Self) {
+        let Some(pending) = self.0.iter_mut().find(|p| p.primary && p.state() == 0) else {
+            return;
+        };
+        if let Some(active) = previous.0.iter_mut().find(|p| p.primary && p.state() == 1) {
+            std::mem::swap(pending, active);
+        }
+    }
     pub fn replacement(&mut self, hz: u32, frames: u32) {
         self.1 = Some((hz, frames));
         for p in &self.0 {

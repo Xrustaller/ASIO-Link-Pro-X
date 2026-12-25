@@ -68,6 +68,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         mock_open,
         awaiting_return,
         mut deferred,
+        mut previous,
         ..
     } = old;
     let daw_restart = primary.is_some();
@@ -222,6 +223,8 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             if let Some(old) = deferred.as_mut() {
                 if target.is_some() {
                     old.release_primary();
+                } else if let Some(prior) = previous.as_mut() {
+                    old.retain_active_primary(prior);
                 }
                 old.replacement(next.stream().rate() as u32, next.stream().frames() as u32);
             }

@@ -878,8 +878,20 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
         assert!(a.live.as_mut().unwrap().mock().request_buffer_change());
     });
     live::tick(win, 71);
-    assert_eq!(old.take_events(), (8, 0, 512));
     assert_eq!(Invite::current().unwrap().frames, 512);
+    // The device changes again before the DAW reads the first notification.
+    // Only the latest format is valid, including the new secondary invitations.
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        check_clients(l);
+        l.mock().request_rate(44100);
+        assert!(l.mock().request_buffer_size(128));
+    });
+    live::tick(win, 71);
+    assert_eq!(old.take_events(), (8, 44100, 128));
+    assert!(!old.is_closed());
+    let updated = Invite::current().unwrap();
+    assert_eq!((updated.rate, updated.frames), (44100., 128));
     let next = client();
     app(|a| {
         let l = a.live.as_mut().unwrap();
@@ -888,6 +900,8 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
     });
     live::tick(win, 71);
     assert_eq!(next.take_notices(), 8);
+    assert!(old.is_closed());
+    assert_eq!(old.take_notices(), 0);
     let starved = client();
     live::tick(win, 71);
     app(|a| {

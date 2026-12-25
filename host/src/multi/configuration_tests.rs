@@ -524,6 +524,20 @@ fn late_input_never_replays_or_starves_a_ready_primary() {
 }
 
 #[test]
+fn repeated_format_changes_replace_payload_and_preserve_pending_notices() {
+    let peer = Peer::new(2, 32, 48000., None).unwrap();
+    let daw = Remote::open(peer.key, 2, 32, 48000., &direct_profile(2)).unwrap();
+    peer.notify(1 << 6);
+    peer.replaced(44100, 512);
+    peer.replaced(96000, 128);
+    assert_eq!(daw.take_events(), (1 << 6 | 1 << 3, 96000, 128));
+    peer.replaced(44100, 512);
+    peer.replaced(48000, 32);
+    assert_eq!(daw.take_events(), (1 << 3, 0, 0));
+    assert_eq!(daw.take_events(), (0, 0, 0));
+}
+
+#[test]
 fn closing_during_render_preserves_the_last_driver_notice_without_returning_audio() {
     for replacement in [
         None,

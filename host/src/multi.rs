@@ -462,8 +462,8 @@ impl Peer {
             .then(|| self.pipe.get(CLIENT_FLAGS))
             .filter(|flags| flags & CANCELLED == 0)
     }
-    // A replacement is published only once per pipe. Retain the reset bit for
-    // older clients and pack the new format into unused high bits atomically.
+    // Keep pending control flags, but replace both format fields together.
+    // Multiple resets can arrive before the client consumes the first one.
     pub fn replaced(&self, rate: u32, frames: u32) {
         let hz = if rate as f64 != f64::from_bits(self.pipe.get(RATE)) {
             rate
@@ -482,7 +482,7 @@ impl Peer {
         };
         self.pipe
             .word(NOTICES)
-            .fetch_or(payload | (1 << 3), Release);
+            .update(Release, Relaxed, |old| (old & 0xffff) | payload | (1 << 3));
         signal(&self.pipe.request);
     }
     pub fn notify(&self, bits: u32) {
