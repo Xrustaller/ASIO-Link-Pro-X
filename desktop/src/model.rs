@@ -217,7 +217,9 @@ impl App {
             .find(|&id| self.has_pair(id))
             .unwrap_or(4);
         self.drag = None;
-        self.knob = None;
+        // A shared settings change can hide the rack before mouse-up.
+        // Cancel the preview while its original controls are still active.
+        self.finish_turn(true);
         self.selected = None;
         self.hover_pin = None;
         if self.tab() != next {

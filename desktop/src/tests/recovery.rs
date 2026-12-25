@@ -23,6 +23,31 @@ fn live_network_delay_undo() {
     a.live = Some(l);
     let input = |a: &App| a.live.as_ref().unwrap().network_settings()[0];
 
+    // Hide the current tab from another instance while dragging. Neither
+    // a pending NETWORK delay nor a live WDM preview may leak into the file.
+    for group in [4, 2] {
+        a.knob = Some(Knob {
+            group,
+            pair: Some(0),
+            initial: a.delay(group, 0),
+            y: 0,
+        });
+        assert!(a.turn(24));
+        if group == 4 {
+            assert_eq!(a.delay(4, 0), 18.);
+            a.prefs.network = false;
+        } else {
+            a.prefs.net2 = false;
+        }
+        a.sync_tabs();
+        assert!(a.knob.is_none());
+        a.finish_turn(false);
+        assert_eq!(a.tab(), if group == 4 { 8 } else { 4 });
+        assert_eq!(input(&a), Some(Input(addr, 10., false)));
+        assert!(a.undo.is_empty() && a.encode(false).unwrap() == original);
+    }
+    a.prefs.network = true;
+    a.prefs.net2 = true;
     a.parameter(3, Some(0), 12.);
     let before_turn = a.encode(false).unwrap();
     a.knob = Some(Knob {
