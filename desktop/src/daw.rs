@@ -100,11 +100,13 @@ pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String>
         channels: s.width() as u32,
         profile: direct(s.width()),
     };
-    if persist && !l.awaiting_return {
-        save(a, l.wdm).map_err(|e| e.to_string())?;
-    }
     let ticket = invite
-        .publish_daw(&d.exe, d.pid)
+        .publish_daw_with(&d.exe, d.pid, || {
+            if persist && !l.awaiting_return {
+                save(a, l.wdm)?;
+            }
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
     l.primary = Some(ticket);
     Ok(())

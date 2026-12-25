@@ -131,12 +131,27 @@ impl Ticket {
 }
 impl Invite {
     pub fn publish(&self, exe: &Path) -> io::Result<Ticket> {
-        self.write(exe, None)
+        self.write(exe, None, || Ok(()))
     }
     pub fn publish_daw(&self, exe: &Path, pid: u32) -> io::Result<Ticket> {
-        self.write(exe, Some(pid))
+        self.publish_daw_with(exe, pid, || Ok(()))
     }
-    fn write(&self, exe: &Path, pid: Option<u32>) -> io::Result<Ticket> {
+    /// Reserve and write the ticket before committing the host's settings.
+    /// A DAW polling for the invitation must not attach if the commit fails.
+    pub fn publish_daw_with(
+        &self,
+        exe: &Path,
+        pid: u32,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Ticket> {
+        self.write(exe, Some(pid), commit)
+    }
+    fn write(
+        &self,
+        exe: &Path,
+        pid: Option<u32>,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Ticket> {
         let (mut path, name) = target(exe)?;
         if let Some(pid) = pid {
             path.set_extension(format!("{pid}.daw"));
@@ -148,6 +163,11 @@ impl Invite {
             .share_mode(1 | 4)
             .custom_flags(0x04000000)
             .open(path)?;
+        // Windows enforces this lock on reads through other handles. The
+        // primary driver retries while its mixer prepares the invitation.
+        if pid.is_some() {
+            f.try_lock()?;
+        }
         f.write_all(b"ALPEER01")?;
         f.write_all(&self.key)?;
         f.write_all(&self.channels.to_le_bytes())?;
@@ -157,6 +177,14 @@ impl Invite {
         f.write_all(&data)?;
         f.write_all(name.as_bytes())?;
         f.flush()?;
+        if let Err(e) = commit() {
+            // A reader may already hold a handle to the delete-on-close file.
+            let _ = f.set_len(0);
+            return Err(e);
+        }
+        if pid.is_some() {
+            f.unlock()?;
+        }
         Ok(Ticket {
             key: self.key,
             client: pid.is_none().then(|| (exe.to_owned(), data)),
@@ -208,4 +236,38 @@ impl Invite {
             profile: Document::parse(b[40..end].to_vec()).map_err(|_| invalid())?,
         })
     }
+}
+
+#[test]
+fn primary_invitation_is_not_readable_until_settings_are_ready() {
+    let exe = std::env::current_exe().unwrap();
+    let pid = std::process::id();
+    let invite = Invite {
+        key: [17; 16],
+        channels: 32,
+        frames: 256,
+        rate: 48000.,
+        profile: Document {
+            main: asio_link_core::oas::Profile::empty(),
+            extra: vec![],
+        },
+    };
+    let failed = invite.publish_daw_with(&exe, pid, || {
+        assert!(Invite::daw().is_err());
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    assert_eq!(
+        failed.err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(Invite::daw().is_err());
+    let ticket = invite
+        .publish_daw_with(&exe, pid, || {
+            assert!(Invite::daw().is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(Invite::daw().unwrap().key, invite.key);
+    drop(ticket);
+    assert!(Invite::daw().is_err());
 }

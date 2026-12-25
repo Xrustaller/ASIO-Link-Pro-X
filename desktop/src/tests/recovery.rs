@@ -724,10 +724,17 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
             }
             .publish_daw(&input, std::process::id())
             .unwrap();
+            let previous = daw::saved_driver(a);
+            assert_ne!(previous, a.driver);
             let mut probe = live::Live::prepared_probe(a.profile.clone());
-            assert!(probe.confirm_start(a, false).is_err());
+            assert!(probe.confirm_start(a, true).is_err());
             assert!(!probe.started && probe.primary.is_none());
             assert_eq!(Invite::daw().unwrap().key, [1; 16]);
+            assert_eq!(
+                daw::saved_driver(a),
+                previous,
+                "failed launch replaced the saved driver"
+            );
         }
         let mut l = live::Live::prepared_probe(a.profile.clone());
         l.confirm_start(a, false).unwrap();
