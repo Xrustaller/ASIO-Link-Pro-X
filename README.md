@@ -1,27 +1,29 @@
-# ASIO Link Pro X v0.8.1
+# ASIO Link Pro X v0.9.0
 
-[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.8.1) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
+[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.9.0/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.9.0) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
 
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**ASIO Link Pro X** is a native audio patchbay for Windows 10 and 11 x64. Route sound between Windows apps, your ASIO interface and a DAW. You can process a microphone in REAPER, send the result to a voice chat app and choose a different mix for your headphones.
+**ASIO Link Pro X** is a native audio patchbay for Windows 10 and 11 x64. Connect your ASIO interface, DAW, Windows apps and audio devices. For example, process a USB microphone in REAPER, send it to voice chat and listen to a separate mix on headphones.
+
+**New in v0.9.0.** [Connect Windows devices over WASAPI](#wasapi) alongside your ASIO interface. Use up to four microphones or line inputs and four playback devices at the same time. These routes work without ASIOVADPRO.
 
 > [!NOTE]
 > **Beta.** Bugs are possible. New profiles start with no connections.
 
-![Selected connection from ASIO HOST OUT 08 to the second channel of ASIOVADPRO MIX OUT 03](docs/routing.png)
+![Four Windows inputs and four playback devices on the WASAPI tab](docs/wasapi.png)
 
-*The white cable is selected. The status bar identifies both ends of the connection.*
+*In this example, the USB microphone feeds HOST IN 1. HOST OUT 1/2 sends a stereo mix to the headphones.*
 
 ## What you can do
 
 | Feature | How it works |
 | --- | --- |
 | ASIO routing | Set up to 64 inputs and 64 outputs independently. Connect one source to several destinations or mix several sources into one channel. The audio interface determines the physical channel count. |
-| Windows audio | ASIOVADPRO exposes 16 stereo devices or 4 eight-channel devices per direction. Hover over a channel to see its current Windows name. |
-| Windows microphones and speakers (WASAPI branch) | Use up to four capture devices and four playback devices at once, with or without ASIOVADPRO. Each device provides a mono channel or its first stereo pair. |
-| Monitoring | Fixed-scale meters show signal level. A dark green line holds the peak for 0.7 seconds and falls over 0.9 seconds. Hover for the last peak in dBFS. A red border indicates overload. On Windows audio channels, a cross indicates an unavailable stream or a sample rate mismatch. |
+| Virtual devices (ASIOVADPRO) | ASIOVADPRO exposes 16 stereo devices or 4 eight-channel devices per direction. Hover over a channel to see its current Windows name. |
+| Windows devices (WASAPI) | Use up to four capture devices and four playback devices at once, with or without ASIOVADPRO. Each device provides a mono channel or its first stereo pair. |
+| Monitoring | Fixed-scale meters show signal level. A dark green line holds the peak for 0.7 seconds and falls over 0.9 seconds. Hover for the last peak in dBFS. A red border indicates overload. A cross marks an unavailable stream. On ASIOVADPRO channels it can also indicate a sample rate mismatch. |
 | Recording | Record up to eight channels from **ASIO HOST OUT**, starting at channel 1, as 24-bit FLAC at the session sample rate. Physical output routing does not affect the recording. |
 | Multiple ASIO clients | Connect additional ASIO applications to the primary session and assign their routes. They disconnect when that session ends. |
 | LOOPER | Return **LOOPER OUT** to **LOOPER IN** one ASIO block later. Check the return path to avoid feedback. |
@@ -31,6 +33,7 @@
 
 | | Original | ASIO Link Pro X |
 | --- | --- | --- |
+| Windows devices | Windows applications exchange audio through virtual ASIOVADPRO channels. | **WINDOWS IN** and **WINDOWS OUT** add direct WASAPI connections for microphones, headphones and speakers alongside the virtual channels. |
 | Physical outputs | **ASIO DRIVER OUT MIX** combines the DAW return and hardware output mix. | Separate **ASIO HOST OUT** and **ASIO DRIVER OUT** rows. Send the DAW return or a direct input mix to any physical output, independently of Windows MIX. |
 | DAW engine | The ASIO driver runs inside the host process. | The engine runs inside the DAW by default. A separate process is also available. |
 | Floating-point overload | In a test with a virtual ASIO device the signal was clipped at ±1 before it reached the DAW. | Floating-point peaks above 0 dBFS reach the DAW. The final physical ASIO output is clipped at ±1. The meters show the peak before clipping. |
@@ -58,17 +61,18 @@ Each **HOST IN** channel carries the sum of its sources. Give a source its own H
 
 </details>
 
-### Windows devices on the WASAPI branch
+## WASAPI
 
-Open **Menu (F4) → Routing tabs → Windows audio devices…**. Select microphones and playback devices, then click **OK**. The **WASAPI** tab opens at the bottom of the mixer with **WINDOWS IN** and **WINDOWS OUT**. New devices start with no connections. Your default Windows device stays the same.
+### Connect Windows microphones, headphones or speakers
 
-Switching to NETWORK or LOOPER keeps the audio running. Colored marks beneath HOST channels indicate connections on other tabs. To hide WASAPI, clear all devices in the selection dialog.
+1. Select the ASIO driver for your interface. In **Menu (F4) → Routing tabs**, click **Windows audio devices…**.
+2. Choose capture and playback devices and click **OK**. The **WASAPI** tab appears at the bottom of the mixer. Your default Windows device stays the same.
+3. Drag a cable from **WINDOWS IN** to **HOST IN** or from **HOST OUT** to **WINDOWS OUT**. New devices start with no connections.
 
 <details>
-<summary>Device selection and WASAPI routing with sample devices</summary>
+<summary>Choose devices in the menu</summary>
 
-![Four capture and four playback slots in settings](docs/windows-devices.png)
-![WINDOWS IN and WINDOWS OUT on the WASAPI tab](docs/wasapi.png)
+![Four microphone slots and four playback slots](docs/windows-devices.png)
 
 </details>
 
@@ -78,7 +82,9 @@ Switching to NETWORK or LOOPER keeps the audio running. Colored marks beneath HO
 | Hear the DAW return through Windows headphones | **HOST OUT 1/2 → WINDOWS OUT 01 (1/2)** |
 | Monitor that microphone directly in both ears | Connect **HOST IN 1** to channels **1** and **2** of **WINDOWS OUT 01**. Turn off monitoring for that track in the DAW to avoid hearing it twice. |
 
-Each Windows device follows the ASIO clock independently. If packets arrive late, the mixer can temporarily increase the buffer for that device. The ASIO sample rate and buffer size stay the same.
+**Formats and synchronization.** Devices can run at different sample rates. The mixer supports 16-, 24- and 32-bit PCM and floating-point audio. Each stream follows the ASIO clock independently. If a device runs short of data, the mixer can temporarily increase its buffer. The ASIO sample rate and buffer size stay the same.
+
+**Device status.** Each device shows its sample rate and estimated latency. A **↓** counter indicates dropped blocks. Hover over the channel for details. Switching to NETWORK or LOOPER keeps the audio running. To hide WASAPI, clear all devices in the selection dialog.
 
 If a device disconnects, its input goes silent or its output stops accepting audio. ASIO and the other devices keep running. The mixer reconnects automatically and discards audio left over from the previous session.
 
@@ -100,12 +106,16 @@ Save your profile. Windows device assignments and their routes are stored locall
 
 If the saved ASIO device is still starting up when the DAW opens, X retries for a limited time. It also responds to driver resets and changes in buffer size or sample rate.
 
-The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. **ASIOVADPRO** provides the virtual SPEAKERS IN and MIX OUT channels. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
+The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.9.0/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. **ASIOVADPRO** provides the virtual SPEAKERS IN and MIX OUT channels. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
 
 ## Screenshots
 
 <details>
-<summary>64 channels, LOOPER and the expanded mixer</summary>
+<summary>Routing, 64 channels, LOOPER and the expanded mixer</summary>
+
+![Selected connection from ASIO HOST OUT 08 to the second channel of ASIOVADPRO MIX OUT 03](docs/routing.png)
+
+*The white cable is selected. The status bar identifies both ends of the connection.*
 
 ![64 ASIO inputs and outputs in a single view](docs/channels64.png)
 ![LOOPER routing with NETWORK and NETWORK 2 visible](docs/looper.png)
@@ -117,7 +127,7 @@ The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/
 <summary>Settings and About</summary>
 
 ![ASIO driver, engine mode, startup settings and monitoring](docs/settings.png)
-![About ASIO Link Pro X v0.8.1](docs/about.png)
+![About ASIO Link Pro X v0.9.0](docs/about.png)
 
 </details>
 

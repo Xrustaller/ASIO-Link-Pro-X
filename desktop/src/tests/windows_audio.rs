@@ -254,6 +254,13 @@ fn windows_preview() {
         return;
     };
     let mut a = App::new();
+    // Keep the simulated session independent of the local driver catalog.
+    let id = windows::core::GUID::from_u128(1);
+    a.drivers = vec![asio_link_host::catalog::Entry {
+        id,
+        name: "USB ASIO Interface".into(),
+    }];
+    a.driver = Some(id);
     for (i, (mic, output)) in [
         ("USB Microphone", "Headphones"),
         ("Wireless Headset", "HDMI Monitor"),
@@ -263,10 +270,12 @@ fn windows_preview() {
     .into_iter()
     .enumerate()
     {
-        a.assign_windows(WINDOWS_IN, i, Some(device(mic, if i == 2 { 2 } else { 1 })))
-            .unwrap();
-        a.assign_windows(WINDOWS_OUT, i, Some(device(output, 2)))
-            .unwrap();
+        let mut input = device(mic, if i == 2 { 2 } else { 1 });
+        input.name = mic.into();
+        let mut sink = device(output, 2);
+        sink.name = output.into();
+        a.assign_windows(WINDOWS_IN, i, Some(input)).unwrap();
+        a.assign_windows(WINDOWS_OUT, i, Some(sink)).unwrap();
         connect(&mut a, Pin(WINDOWS_IN, i as u8 * 2), Pin(6, i as u8 * 8));
         connect(&mut a, Pin(7, i as u8 * 8), Pin(WINDOWS_OUT, i as u8 * 2));
         connect(
