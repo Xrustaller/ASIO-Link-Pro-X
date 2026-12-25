@@ -588,7 +588,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
         a.note.clone()
     } else if let Some(act) = a.hover.filter(|_| a.knob.is_none()) {
         hint(act, a)
-    } else if let Some(warning) = a.live.as_ref().and_then(|l| l.policy_warnings.first()) {
+    } else if let Some(warning) = a.live.as_ref().and_then(|l| l.warnings.iter().next()) {
         status_ink = 0xffc460;
         warning.clone()
     } else if let Some(r) = a.selected {

@@ -420,11 +420,12 @@ pub(super) unsafe fn channel_indicators(win: HWND) {
             a.live
                 .as_mut()
                 .unwrap()
-                .policy_warnings
+                .warnings
+                .policy
                 .push("SOUND++ 15 · WDM · 0x80070005".into());
             draw(dc, layout, a);
             assert!(yellow(), "missing Windows Audio warning");
-            a.live.as_mut().unwrap().policy_warnings.clear();
+            a.live.as_mut().unwrap().warnings.policy.clear();
             draw(dc, layout, a);
             assert!(!yellow(), "stale Windows Audio warning");
             a.note = note;

@@ -256,7 +256,7 @@ unsafe fn open_device(
     let mut l = Live::new(Owner::Device(Box::new(stream)), wdm);
     l.started = start;
     l.initial_flags = settings.flags();
-    l.policy_warnings = policy_warnings;
+    l.warnings.policy = policy_warnings;
     l.policy = policy;
     Ok(l)
 }

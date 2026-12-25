@@ -8,6 +8,30 @@ use asio_link_host::{
 
 pub const FINISH_TIMER: usize = 78;
 #[derive(Default)]
+pub(crate) struct WdmWarnings {
+    pub policy: Vec<String>,
+    // Friendly names can change or be shared by multiple Windows outputs.
+    outputs: std::collections::BTreeMap<String, String>,
+}
+
+impl WdmWarnings {
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        self.outputs.values().chain(&self.policy)
+    }
+
+    fn observe(&mut self, id: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.outputs.remove(id);
+            }
+            Err(message) => {
+                self.outputs.insert(id.to_owned(), message);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Finalizing {
     job: Option<Job>,
     warm: Vec<KeepOpen>,
@@ -88,12 +112,18 @@ pub unsafe fn stop_outputs(win: HWND, mut outputs: Vec<KeepOpen>, rollback: Opti
     }
 }
 
-fn poll_outputs(outputs: &mut Vec<KeepOpen>, errors: &mut Vec<String>) {
+fn poll_outputs(outputs: &mut Vec<KeepOpen>, mut report: impl FnMut(&str, Result<(), String>)) {
     outputs.retain_mut(|w| match w.poll() {
-        None => true,
+        None => {
+            // A retry is only successful once WASAPI has actually started.
+            if !w.starting() && !w.stopping() {
+                report(w.id(), Ok(()));
+            }
+            true
+        }
         Some(result) => {
             if let Err(e) = result {
-                errors.push(format!("WASAPI · {} · {e}", w.name));
+                report(w.id(), Err(format!("WASAPI · {} · {e}", w.name)));
             }
             false
         }
@@ -102,16 +132,7 @@ fn poll_outputs(outputs: &mut Vec<KeepOpen>, errors: &mut Vec<String>) {
 
 pub fn poll_warm(a: &mut App) {
     if let Some(l) = &mut a.live {
-        let mut errors = Vec::new();
-        poll_outputs(&mut l.warm, &mut errors);
-        if !errors.is_empty() {
-            a.note = errors.join("\n");
-            for error in errors {
-                if !l.policy_warnings.contains(&error) {
-                    l.policy_warnings.push(error);
-                }
-            }
-        }
+        poll_outputs(&mut l.warm, |id, result| l.warnings.observe(id, result));
     }
 }
 
@@ -141,7 +162,7 @@ impl Finalizing {
         }
 
         let mut errors = Vec::new();
-        poll_outputs(&mut self.warm, &mut errors);
+        poll_outputs(&mut self.warm, |_, result| errors.extend(result.err()));
         let job = self.job.take_if(|job| job.is_finished());
         let rollback = if self.warm.is_empty() {
             self.rollback.take()
@@ -236,6 +257,24 @@ fn complete(job: &mut Job) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn retry_clears_only_the_recovered_wasapi_output() {
+    let mut warnings = WdmWarnings::default();
+    warnings.policy.push("format".into());
+    for id in ["render-01", "render-02"] {
+        warnings.observe(id, Err("WASAPI · Output · unavailable".into()));
+    }
+    warnings.observe("render-01", Err("WASAPI · Renamed · busy".into()));
+    assert_eq!(warnings.iter().count(), 3);
+    warnings.observe("render-01", Ok(()));
+    assert_eq!(
+        warnings.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["WASAPI · Output · unavailable", "format"]
+    );
+    warnings.observe("render-02", Ok(()));
+    assert_eq!(warnings.iter().next().unwrap(), "format");
 }
 
 #[test]

@@ -15,7 +15,8 @@ use live::{Live, Network};
 use theme::popup as menu;
 mod finalize;
 pub(crate) use finalize::{
-    finish, poll_finalizers, poll_warm, stop_outputs, stop_record, Finalizing, FINISH_TIMER,
+    finish, poll_finalizers, poll_warm, stop_outputs, stop_record, Finalizing, WdmWarnings,
+    FINISH_TIMER,
 };
 
 unsafe fn choose(win: HWND, title: &str, filter: &str, save: bool) -> Option<PathBuf> {
@@ -233,7 +234,8 @@ fn wdm_diagnostics(a: &App) -> String {
     let Some(l) = a.live.as_ref().filter(|l| l.wdm) else {
         return previous.unwrap_or_default();
     };
-    let current = wdm_report(&l.policy_warnings, current_wdm(l));
+    let warnings: Vec<_> = l.warnings.iter().cloned().collect();
+    let current = wdm_report(&warnings, current_wdm(l));
     match previous {
         Some(old) => format!("{old}\n\n{}\n{current}", tr!(WDM_CURRENT_SESSION)),
         None => current,

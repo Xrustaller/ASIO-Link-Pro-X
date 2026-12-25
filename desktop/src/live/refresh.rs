@@ -46,7 +46,12 @@ impl Frame {
         });
         Some(Self {
             peak_hint: PeakHint::read(a, now),
-            status: l.status(),
+            status: l
+                .warnings
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| l.status()),
             note: a.note.clone(),
             waiting: l.waiting(),
             reset: l.requested_driver().is_none()
