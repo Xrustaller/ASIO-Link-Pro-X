@@ -246,8 +246,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             devices::stop_outputs(win, warm, None);
             app(|a| {
                 a.switching = false;
-                a.failed_stream = Some(wdm);
-                a.measure();
+                poll::failed_reopen(a, wdm);
                 a.note = format!("{}. {e}", stopped_message(why, recording));
                 if recording && !warnings.is_empty() {
                     a.note.push_str(" · ");

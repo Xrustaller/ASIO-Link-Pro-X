@@ -73,16 +73,26 @@ unsafe fn negotiate(win: HWND) -> bool {
                 l.warm = std::mem::take(&mut warm);
                 a.live = Some(*l);
             }
-            Err(e) => a.note = e,
+            Err(e) => {
+                failed_reopen(a, wdm);
+                a.note = e;
+            }
         }
     });
     if !running {
         devices::stop_outputs(win, warm, None);
         let _ = KillTimer(Some(win), TIMER);
         daw::needs_setup(win);
-        tray::set_running(win, false);
     }
     true
+}
+pub(super) fn failed_reopen(a: &mut App, wdm: bool) {
+    // Auxiliary racks are read-only previews only while audio is live.
+    // A failed rollback must leave the same editable state as Stop.
+    a.preview = None;
+    a.sync_tabs();
+    a.failed_stream = Some(wdm);
+    a.measure();
 }
 pub(super) fn stopped_message(why: &str, recording: bool) -> String {
     if recording {
@@ -140,10 +150,11 @@ pub unsafe fn tick(win: HWND, id: usize) {
             }),
         }
         tool::driver_finished();
-        let _ = InvalidateRect(Some(win), None, false);
+        refresh_state(win);
         return;
     }
     if negotiate(win) {
+        refresh_state(win);
         return;
     }
     let event = app(|a| {
@@ -204,6 +215,12 @@ pub unsafe fn tick(win: HWND, id: usize) {
             });
         }
     }
+    refresh_state(win);
+}
+
+unsafe fn refresh_state(win: HWND) {
+    // Rollback can fail and cancel the service timer. No later tick is
+    // guaranteed to update the tray icon or clear the previous meters.
     tray::set_running(
         win,
         app(|a| {

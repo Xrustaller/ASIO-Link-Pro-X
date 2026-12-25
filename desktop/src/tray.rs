@@ -17,6 +17,10 @@ thread_local! {
 pub fn available(win: HWND) -> bool {
     OWNER.get() == win && !win.0.is_null()
 }
+#[cfg(test)]
+pub(super) fn running() -> bool {
+    RUNNING.get()
+}
 fn data(win: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,

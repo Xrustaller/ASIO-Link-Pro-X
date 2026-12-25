@@ -544,6 +544,11 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
                 level: 256,
             })
             .unwrap();
+        if mode == "switch" {
+            a.prefs.net2 = true;
+            a.show_pair(8).unwrap();
+            a.show_pair(4).unwrap();
+        }
         let mut l = live::Live::simulated(a.profile.clone());
         daw::publish(a, &mut l, false).unwrap();
         a.live = Some(l);
@@ -991,6 +996,10 @@ pub(super) unsafe fn check_driver_switch(
                 l.mock_open = Some(|_| false);
             }
         });
+        if i == 3 {
+            app(|a| a.show_pair(8).unwrap());
+            tray::set_running(win, true);
+        }
         tool::choose_test_driver(win, pick);
         while app(|a| a.live.as_ref().and_then(|l| l.requested_driver()).is_some()) {
             live::tick(win, 71);
@@ -1000,6 +1009,8 @@ pub(super) unsafe fn check_driver_switch(
             app(|a| {
                 assert!(a.live.is_none() && !a.switching && a.failed_stream.is_some());
                 assert_eq!(daw::saved_driver(a), Some(replacement));
+                assert_eq!((tray::running(), a.preview), (false, None));
+                assert!(a.has_pair(8));
             });
             break;
         }
