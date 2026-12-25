@@ -174,12 +174,13 @@ unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
         }
     }
 }
-fn meter_row(a: &App, g: u32) -> usize {
-    match (a.preview, g) {
+fn meter_row(a: &App, g: u32) -> Option<usize> {
+    Some(match (a.preview, g) {
+        (_, WINDOWS_IN | WINDOWS_OUT) => return None,
         (_, DRIVER_OUT) => 0,
         (Some(rack @ (6 | 8)), 4 | 5) => 8 + (rack - 6) as usize + (g - 4) as usize,
         _ => g as usize,
-    }
+    })
 }
 fn lost_endpoint(a: &App, Pin(g, i): Pin) -> bool {
     matches!(g, 2 | 3)
@@ -199,7 +200,8 @@ fn lost_endpoint(a: &App, Pin(g, i): Pin) -> bool {
 }
 pub(crate) fn meter_cells(a: &App, l: Layout, dirty: [u64; 12], mut mark: impl FnMut(Area)) {
     for g in Layout::rows(a) {
-        let mut bits = dirty[meter_row(a, g)];
+        let Some(row) = meter_row(a, g) else { continue };
+        let mut bits = dirty[row];
         if bits == 0 {
             continue;
         }
@@ -222,16 +224,28 @@ unsafe fn draw_channels(
     meters_only: bool,
 ) {
     let (dc, w) = (d.dc, l.w);
+    let has_windows = a.count(WINDOWS_IN) != 0 || a.count(WINDOWS_OUT) != 0;
     let mut labels = Vec::with_capacity(Layout::rows(a).map(|g| usize::from(a.count(g))).sum());
     for g in Layout::rows(a) {
         let (y, z) = l.row(g, a);
+        let compact = Layout::compact(g, z - y);
+        let channels = l.channel_row(g, a);
         let c = if matches!(g, 4 | 5) {
             tab_color(a.tab())
         } else {
             tone(g)
         };
         d.rect((10, y, w - 10, z - 1), 0x111923, 0x1e2936, 6);
-        d.rect((17, y + 6, 21, y + 19), c, c, 3);
+        let row = meter_row(a, g);
+        let title_y = if row.is_none() {
+            windows_audio::labels(d, a, g, channels);
+            (y + z) / 2
+        } else if compact {
+            y + 10
+        } else {
+            y + 12
+        };
+        d.rect((17, title_y - 6, 21, title_y + 7), c, c, 3);
 
         if matches!(g, 4 | 5) && a.tab() != 6 && a.preview.is_none() {
             let base = a.block(g);
@@ -247,17 +261,19 @@ unsafe fn draw_channels(
             } else {
                 format!("{host}      {} Hz   /   {} bit", word(0x8098), word(0x8094))
             };
-            d.label((l.x(16) + 18, y + 25, w - 165, z - 6), &note, DIM, 0, false);
+            let (_, top, _, bottom) = channels.cell(0);
+            d.label((l.x(16) + 18, top, w - 165, bottom), &note, DIM, 0, false);
         }
-        let row = meter_row(a, g);
-        let row_lost = match &a.live {
+        let row_lost = row.is_some_and(|row| match &a.live {
             Some(l) => l.lost_row(row, now),
             None => a
                 .failed_stream
                 .is_some_and(|wdm| matches!(row, 0 | 1 | 6 | 7) || wdm && matches!(row, 2 | 3)),
-        };
-        let channels = l.channel_row(g, a);
+        });
         for i in 0..channels.count {
+            if !channels.contains(i) {
+                continue;
+            }
             let p = Pin(g, i);
             let area = channels.cell(i);
             if meters_only
@@ -276,11 +292,21 @@ unsafe fn draw_channels(
             }
             let highlighted = a.selected.is_some_and(|r| ends(r).contains(&p))
                 || a.drag.is_some_and(|t| t.origin == p);
-            let lost = row_lost || lost_endpoint(a, p);
-            let hot = a.live.as_ref().is_some_and(|l| l.hot(row, i as usize, now));
+            let port = if row.is_none() {
+                windows_audio::meter(a, p, now)
+            } else {
+                WindowsMeter::default()
+            };
+            let lost = row_lost || port.lost || lost_endpoint(a, p);
+            let hot = port.hot
+                || row.is_some_and(|row| {
+                    a.live.as_ref().is_some_and(|l| l.hot(row, i as usize, now))
+                });
             let peak = if lost {
                 0.
-            } else if let Some(live) = &a.live {
+            } else if row.is_none() {
+                port.level
+            } else if let (Some(live), Some(row)) = (&a.live, row) {
                 live.level(row, i as usize)
             } else if a.rack == 6 && matches!(g, 4 | 5) {
                 u8::from(a.loop_signal & (1u64 << p.1) != 0) as f32
@@ -298,9 +324,13 @@ unsafe fn draw_channels(
                 0.
             };
             let signal = peak > 0.;
-            let bg = [
-                0x332724, 0x302229, 0x182d2b, 0x302b22, 0x252339, 0x172b32, 0x1d2b3d, 0x222b40,
-            ][if g == DRIVER_OUT { 0 } else { g as usize }];
+            let bg = match g {
+                WINDOWS_IN => 0x183138,
+                WINDOWS_OUT => 0x322434,
+                _ => [
+                    0x332724, 0x302229, 0x182d2b, 0x302b22, 0x252339, 0x172b32, 0x1d2b3d, 0x222b40,
+                ][if g == DRIVER_OUT { 0 } else { g as usize }],
+            };
             d.rect(
                 area,
                 bg,
@@ -315,7 +345,9 @@ unsafe fn draw_channels(
                 },
                 7,
             );
-            let num = if matches!(g, 2 | 3) {
+            let num = if row.is_none() {
+                i % 2 + 1
+            } else if matches!(g, 2 | 3) {
                 WdmChannel::new(i, a.wdm_width()).channel
             } else {
                 p.1 + 1
@@ -339,11 +371,11 @@ unsafe fn draw_channels(
                 );
                 bright = edge <= (top + bottom) / 2;
             }
-            let line = a
-                .live
-                .as_ref()
-                .filter(|live| live.started && !lost)
-                .map_or(0., |live| live.peak_line(row, i as usize));
+            let line = match (&a.live, row) {
+                (Some(live), Some(row)) if live.started && !lost => live.peak_line(row, i as usize),
+                (_, None) if !lost => port.line,
+                _ => 0.,
+            };
             let height = bottom - top - 2 * inset;
             if line > 0. && height >= 2 {
                 let y = bottom - inset - meter_height(line, height).max(2);
@@ -362,8 +394,18 @@ unsafe fn draw_channels(
     let _ = SetBkMode(dc, OPAQUE);
     let _ = SetBkColor(dc, color(0x111923));
     for g in Layout::rows(a) {
-        let (y, _) = l.row(g, a);
-        d.label((29, y, 390, y + 24), name(g, a.tab()), TEXT, 1, false);
+        let (y, z) = l.row(g, a);
+        let area = if matches!(g, WINDOWS_IN | WINDOWS_OUT) {
+            (29, y, WINDOWS_LABEL_END, z)
+        } else {
+            (
+                29,
+                y,
+                390,
+                y + if Layout::compact(g, z - y) { 20 } else { 24 },
+            )
+        };
+        d.label(area, name(g, a.tab()), TEXT, 1, false);
     }
     let mut background = None;
     let mut transparent = false;
@@ -386,7 +428,11 @@ unsafe fn draw_channels(
             } else {
                 TEXT
             },
-            if area.2 - area.0 < 20 { 4 } else { 2 },
+            if area.2 - area.0 < 20 || has_windows && area.3 - area.1 < 19 {
+                4
+            } else {
+                2
+            },
         );
         if lost {
             let (left, top, right, bottom) = area;
@@ -726,7 +772,11 @@ impl PeakHint {
     pub(crate) fn read(a: &App, now: std::time::Instant) -> Option<Self> {
         let pin @ Pin(g, i) = a.hover_pin?;
         let live = a.live.as_ref()?;
-        let row = meter_row(a, g);
+        let Some(row) = meter_row(a, g) else {
+            a.windows_port(pin)?;
+            let port = windows_audio::meter(a, pin, now);
+            return (live.started && !port.lost).then(|| Self::from_peak(pin, port.peak));
+        };
         if !live.started
             || i >= a.count(g)
             || !Layout::rows(a).any(|r| r == g)
@@ -778,7 +828,8 @@ unsafe fn draw_channel_hint(d: &mut Canvas, l: Layout, a: &App, now: std::time::
             .endpoints
             .pin
             .filter(|p| *p == pin)
-            .and_then(|_| a.endpoints.label(a.wdm_width()));
+            .and_then(|_| a.endpoints.label(a.wdm_width()))
+            .or_else(|| windows_audio::hint(a, pin));
         if peak.is_none() && alias.is_none() {
             return;
         }

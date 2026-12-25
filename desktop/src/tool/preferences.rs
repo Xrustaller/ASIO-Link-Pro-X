@@ -1,15 +1,29 @@
 use super::{sizes, ToolConfig, GUID, RATES};
+use asio_link_host::wasapi::Config;
 
 const MAGIC: &[u8; 8] = b"ALTOOL01";
 const FLAGS: usize = 18;
 const DRIVER: usize = FLAGS + 11;
 const HEADER: usize = DRIVER + 16;
+const WINDOWS_TAG: &[u8; 8] = b"ALPWAS\x01\0";
+
+// An old snapshot authorizes a session without any Windows devices. This is
+// distinct from not requesting automatic startup at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowsBindings(Option<[u8; 8]>);
+
+impl WindowsBindings {
+    pub(crate) fn matches(self, cfg: &Config) -> bool {
+        crate::windows_store::stamp(cfg).is_ok_and(|stamp| stamp == self.0)
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Snapshot<'a> {
     pub prefs: Prefs,
     pub driver: Option<GUID>,
     pub profile: &'a [u8],
+    pub windows: WindowsBindings,
 }
 
 // Preserve the standalone driver's GUID and embedded auto-start profile
@@ -207,7 +221,23 @@ impl Prefs {
         }
         b
     }
+    pub(crate) fn session_bytes(
+        &self,
+        id: Option<GUID>,
+        profile: &[u8],
+        windows: &Config,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut bytes = self.bytes(id, profile);
+        if self.auto {
+            if let Some(stamp) = crate::windows_store::stamp(windows)? {
+                bytes.extend(WINDOWS_TAG);
+                bytes.extend(stamp);
+            }
+        }
+        Ok(bytes)
+    }
     pub(crate) fn decode(b: &[u8]) -> Option<Snapshot<'_>> {
+        use asio_link_core::oas::Document;
         if b.len() < HEADER
             || &b[..MAGIC.len()] != MAGIC
             || b[FLAGS..DRIVER]
@@ -232,16 +262,27 @@ impl Prefs {
         )?;
         let guid = GUID::from_u128(u128::from_le_bytes(b[DRIVER..HEADER].try_into().ok()?));
         let id = (guid != GUID::zeroed()).then_some(guid);
+        let mut profile = &b[HEADER..];
+        let mut windows = WindowsBindings::default();
         if cfg.auto {
             id?;
-            asio_link_core::oas::Document::parse(b[HEADER..].to_vec()).ok()?;
+            // Only inspect a suffix outside valid OAS lengths. The last
+            // bytes of a complete legacy record are always profile data.
+            if !Document::supports_length(profile.len()) {
+                let (data, trailer) = profile.split_last_chunk::<16>()?;
+                windows =
+                    WindowsBindings(Some(trailer.strip_prefix(WINDOWS_TAG)?.try_into().ok()?));
+                profile = data;
+            }
+            Document::parse(profile.to_vec()).ok()?;
         } else if b.len() != HEADER {
             return None;
         }
         Some(Snapshot {
             prefs: cfg,
             driver: id,
-            profile: &b[HEADER..],
+            profile,
+            windows,
         })
     }
 }

@@ -5,6 +5,7 @@ use asio_link_host::{local_format, tr};
 pub(super) enum Command {
     AsioPanel,
     WindowsSound,
+    WindowsAudio,
     Clients,
     Looper,
     Network2,
@@ -32,6 +33,7 @@ fn entries(a: &App) -> Vec<(Command, String)> {
         rows.push((AsioPanel, tr!(ASIO_CONTROL_PANEL).into()));
     }
     rows.push((WindowsSound, tr!(WINDOWS_SOUND).into()));
+    rows.push((WindowsAudio, tr!(WINDOWS_AUDIO_DEVICES).into()));
     if let Some(l) = &a.live {
         rows.push((Separator, String::new()));
         rows.push((Clients, counted(tr!(ASIO_CLIENTS), l.clients.len())));
@@ -131,10 +133,11 @@ pub(crate) fn check_tools(a: &mut App, managed: bool) {
         assert_eq!(commands.contains(&KeepOpen), wdm);
         assert_eq!(commands.contains(&Diagnostics), wdm);
         assert_eq!(
-            &commands[..6],
+            &commands[..7],
             &[
                 AsioPanel,
                 WindowsSound,
+                WindowsAudio,
                 Separator,
                 Clients,
                 Looper,
@@ -204,10 +207,21 @@ fn offline_tools_follow_enabled_tabs() {
             .map(|(cmd, _)| cmd)
             .collect::<Vec<_>>()
     };
-    assert_eq!(actions(&a), [WindowsSound, Separator, Test, Status]);
+    assert_eq!(
+        actions(&a),
+        [WindowsSound, WindowsAudio, Separator, Test, Status]
+    );
     a.prefs.net2 = true;
     assert_eq!(
         actions(&a),
-        [WindowsSound, Separator, Rack(8), Separator, Test, Status]
+        [
+            WindowsSound,
+            WindowsAudio,
+            Separator,
+            Rack(8),
+            Separator,
+            Test,
+            Status
+        ]
     );
 }

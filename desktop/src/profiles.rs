@@ -41,7 +41,19 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     )
 }
 pub fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    create_with(path, bytes, || Ok(()))
+}
+pub fn create_with(
+    path: &Path,
+    bytes: &[u8],
+    finalize: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::Storage::FileSystem::MoveFileW;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_SHARE_DELETE,
+    };
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     if name.encode_wide().any(|c| c == 0) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -54,11 +66,30 @@ pub fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
             // directory once, including Windows' extended prefix for long paths.
             let from = fs::canonicalize(tmp)?;
             let to = from.with_file_name(name);
+            // Block readers and competing writers until the local bindings
+            // have also been committed. Roll back by handle, never by name.
+            let guard = fs::OpenOptions::new()
+                .read(true)
+                .access_mode(DELETE.0)
+                .share_mode(FILE_SHARE_DELETE.0)
+                .open(&from)?;
             unsafe {
                 MoveFileW(
                     &HSTRING::from(from.as_os_str()),
                     &HSTRING::from(to.as_os_str()),
                 )?;
+            }
+            if let Err(e) = finalize() {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                unsafe {
+                    SetFileInformationByHandle(
+                        windows::Win32::Foundation::HANDLE(guard.as_raw_handle()),
+                        FileDispositionInfo,
+                        std::ptr::from_ref(&info).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )?;
+                }
+                return Err(e);
             }
             Ok(())
         },
@@ -206,7 +237,7 @@ pub fn remember(a: &mut App) {
         }
     }
 }
-pub fn startup(a: &mut App, file: Option<OsString>, auto: bool) -> bool {
+pub fn startup(a: &mut App, file: Option<OsString>, auto: Option<tool::WindowsBindings>) -> bool {
     restore(a, file, auto, index().and_then(|p| Library::read(&p)))
 }
 
@@ -230,7 +261,12 @@ pub(super) fn load_session_file(
     Ok(routes.is_none_or(|saved| a.encode(false).as_deref().ok() == Some(saved)))
 }
 
-fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<Library>) -> bool {
+fn restore(
+    a: &mut App,
+    file: Option<OsString>,
+    auto: Option<tool::WindowsBindings>,
+    library: io::Result<Library>,
+) -> bool {
     match library {
         Ok(lib) => a.profiles = lib,
         Err(e) => {
@@ -248,18 +284,26 @@ fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<
         }
         return false;
     }
-    let Some(i) = a.profiles.last else {
-        return auto;
+    let restored = if let Some(i) = a.profiles.last {
+        let path = a.profiles.paths[i].clone();
+        let snapshot = auto.map(|_| a.encode(false).unwrap());
+        load_session_file(a, &path, snapshot.as_deref())
+    } else {
+        // A missing recent list leaves only the embedded routes, with no
+        // way to re-establish a previous Windows device selection.
+        Ok(true)
     };
-    let path = a.profiles.paths[i].clone();
-    let snapshot = auto.then(|| a.encode(false).unwrap());
-    match load_session_file(a, &path, snapshot.as_deref()) {
-        Ok(false) if auto => {
-            a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
+    match restored {
+        Ok(matches) => {
+            if let Some(windows) = auto {
+                if matches && windows.matches(&a.windows) {
+                    return true;
+                }
+                a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
+            }
         }
-        Ok(_) => return auto,
         Err(e) => {
-            if auto {
+            if auto.is_some() {
                 a.clear_document()
             }
             a.note = e;
@@ -357,7 +401,7 @@ pub fn roundtrip() {
     let one = root.join("Профиль 1.OAS");
     let two = root.join("Другая папка").join("Профиль 1.OAS");
     let mut a = App::new();
-    assert!(!restore(&mut a, None, false, Library::read(&file)));
+    assert!(!restore(&mut a, None, None, Library::read(&file)));
     assert!(a.routes.is_empty() && !a.dirty() && a.source.is_none());
     assert_eq!(
         a.profiles.items(None),
@@ -387,7 +431,7 @@ pub fn roundtrip() {
         client_file(&exe, GUID::new().unwrap()).unwrap()
     );
     let mut again = App::new();
-    assert!(!restore(&mut again, None, false, Library::read(&file)));
+    assert!(!restore(&mut again, None, None, Library::read(&file)));
     assert_eq!(again.path.as_ref(), Some(&one));
     assert_eq!(again.encode(false).unwrap(), saved);
     let items = again.profiles.items(again.path.as_deref());
@@ -398,18 +442,19 @@ pub fn roundtrip() {
     save_client(&key, &one).unwrap();
     assert_eq!(client_path(&key), Some(one.clone()));
     let mut empty = App::new();
-    assert!(!restore(&mut empty, None, true, Library::read(&file)));
+    let auto = Some(tool::WindowsBindings::default());
+    assert!(!restore(&mut empty, None, auto, Library::read(&file)));
     assert!(empty.note.contains("автозапуск"));
     let mut same = App::new();
     same.restore_tool(&saved);
-    assert!(restore(&mut same, None, true, Library::read(&file)));
+    assert!(restore(&mut same, None, auto, Library::read(&file)));
     assert_eq!(same.path.as_ref(), Some(&one));
     fs::write(&one, b"changed").unwrap();
     assert!(again.save_current().is_err());
     assert_eq!(fs::read(&one).unwrap(), b"changed");
     fs::remove_file(&one).unwrap();
     let mut missing = App::new();
-    assert!(!restore(&mut missing, None, false, Library::read(&file)));
+    assert!(!restore(&mut missing, None, None, Library::read(&file)));
     assert!(missing.path.is_none() && missing.routes.is_empty() && !missing.note.is_empty());
     fs::remove_file(two).unwrap();
     fs::remove_file(file.with_extension("lock")).unwrap();
@@ -454,10 +499,11 @@ fn failed_writes_do_not_publish_partial_profiles_or_overwrite_backups() {
 #[test]
 fn standalone_auto_start_distinguishes_an_unreadable_index_from_a_missing_one() {
     let mut a = App::new();
-    assert!(restore(&mut a, None, true, Ok(Library::default())));
+    let auto = Some(tool::WindowsBindings::default());
+    assert!(restore(&mut a, None, auto, Ok(Library::default())));
     for kind in [io::ErrorKind::InvalidData, io::ErrorKind::PermissionDenied] {
         a.note.clear();
-        assert!(!restore(&mut a, None, true, Err(kind.into())));
+        assert!(!restore(&mut a, None, auto, Err(kind.into())));
         assert!(!a.note.is_empty());
     }
 }
@@ -473,7 +519,7 @@ fn recent_alp_preserves_device_layout_without_automatic_start() {
     saved.channels = 32;
     saved.map(2, 0, false);
     saved.save_copy(&path).unwrap();
-    let open = |driver, layout: (usize, usize), auto| {
+    let open = |driver, layout: (usize, usize), auto: bool| {
         let mut a = App::new();
         a.driver = driver;
         (a.prefs.inputs, a.prefs.outputs) = layout;
@@ -483,7 +529,12 @@ fn recent_alp_preserves_device_layout_without_automatic_start() {
             last: Some(0),
         };
         // The current routes differ. No case should start ASIO here.
-        assert!(!restore(&mut a, None, auto, Ok(library)));
+        assert!(!restore(
+            &mut a,
+            None,
+            auto.then(tool::WindowsBindings::default),
+            Ok(library)
+        ));
         assert_eq!(a.driver, saved.driver);
         assert_eq!(a.routes, saved.routes);
         assert!(!a.dirty());
@@ -495,6 +546,58 @@ fn recent_alp_preserves_device_layout_without_automatic_start() {
     }
     assert_eq!(open(Some(GUID::new().unwrap()), (2, 32), false), (32, 32));
     assert_eq!(open(saved.driver, (2, 64), false), (32, 32));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn standalone_auto_start_checks_windows_routes_even_if_oas_bytes_are_unchanged() {
+    let path = std::env::temp_dir().join(format!("{:?}.oas", GUID::new().unwrap()));
+    let mut editor = App::new();
+    editor.driver = Some(GUID::new().unwrap());
+    editor.prefs.auto = true;
+    let port = asio_link_host::wasapi::Endpoint {
+        id: "headphones".into(),
+        name: "USB".into(),
+        channels: 2,
+        rate: 48000,
+    };
+    editor.assign_windows(WINDOWS_OUT, 2, Some(port)).unwrap();
+    editor.save_copy(&path).unwrap();
+    let mix = editor.encode(false).unwrap();
+    let bytes = editor
+        .prefs
+        .session_bytes(editor.driver, &mix, &editor.windows)
+        .unwrap();
+    let snapshot = tool::Prefs::decode(&bytes).unwrap();
+    let start = |recent: bool, windows| {
+        let mut a = App::new();
+        a.driver = snapshot.driver;
+        a.restore_tool(snapshot.profile);
+        let library = Library {
+            paths: vec![path.clone()],
+            last: recent.then_some(0),
+        };
+        let accepted = restore(&mut a, None, Some(windows), Ok(library));
+        if !accepted {
+            assert_eq!(
+                a.note,
+                asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED)
+            );
+        }
+        accepted
+    };
+    assert!(start(true, snapshot.windows));
+    assert!(!start(false, snapshot.windows));
+    assert!(!start(true, Default::default()));
+    editor.begin(Pin(7, 0), None, (0, 0));
+    editor.drop_at(Some(Pin(WINDOWS_OUT, 4)));
+    editor.save_current().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), mix);
+    assert!(!start(true, snapshot.windows));
+    editor.assign_windows(WINDOWS_OUT, 2, None).unwrap();
+    editor.save_current().unwrap();
+    assert!(!start(true, snapshot.windows));
+    assert!(start(true, Default::default()));
     fs::remove_file(path).unwrap();
 }
 
@@ -517,7 +620,7 @@ fn standalone_auto_start_preserves_asymmetric_alp_channels() {
             paths: vec![path.clone()],
             last: Some(0),
         };
-        assert!(restore(&mut a, None, true, Ok(library)));
+        assert!(restore(&mut a, None, Some(Default::default()), Ok(library)));
         assert_eq!(a.path.as_ref(), Some(&path));
         assert_eq!(a.channels, 32);
         assert!(!a.dirty());
@@ -539,7 +642,7 @@ fn concurrent_profile_selection() {
             restore(
                 &mut a,
                 None,
-                false,
+                None,
                 Library::read(&root.join("snapshot.bin")),
             );
             assert_eq!(a.path, Some(root.join(NAMES[0])));
@@ -547,7 +650,7 @@ fn concurrent_profile_selection() {
             a.load(&path).unwrap();
             a.profiles.select(&path, &file).unwrap();
         } else {
-            restore(&mut a, None, false, Library::read(&file));
+            restore(&mut a, None, None, Library::read(&file));
             assert_eq!(a.profiles.paths.len(), 3);
             for name in NAMES {
                 assert!(a.profiles.paths.contains(&root.join(name)));

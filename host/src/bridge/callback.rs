@@ -148,6 +148,12 @@ impl Client {
                 self.activity.as_mut().map(|a| &mut a[4]),
             );
         }
+        if let (Some(windows), Some(tool)) = (&mut self.windows, &self.tool) {
+            windows.receive(
+                &mut self.mix[..tool.config.inputs * self.frames],
+                &mut output[..tool.config.outputs * self.frames],
+            );
+        }
         // Native MIX writes negotiate their own formats and can continue
         // after a failed or deferred SPEAKERS transaction.
         if speakers_ready {
@@ -291,6 +297,12 @@ impl Client {
         let f = self.frames;
         if let Some(ports) = &mut self.ports {
             ports.send(&self.mix, output, self.activity.as_mut().map(|a| &mut a[5]));
+        }
+        if let (Some(windows), Some(tool)) = (&mut self.windows, &self.tool) {
+            windows.send(
+                &self.mix[..tool.config.inputs * f],
+                &output[..tool.config.outputs * f],
+            );
         }
         if let Some(rows) = &mut self.activity {
             rows[7].record(output, f);

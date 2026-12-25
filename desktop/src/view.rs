@@ -2,6 +2,7 @@ mod channels;
 pub(crate) use channels::{name, pin_text, route_text, src_label, WdmChannel, TEST_SOURCES};
 mod layout;
 mod render;
+mod windows_audio;
 #[cfg(test)]
 pub use render::draw;
 pub(crate) use render::{asio_status, draw_frame, meter_cells, PeakHint};
@@ -15,6 +16,16 @@ use windows::{
 };
 pub type Pt = (i32, i32);
 pub type Area = (i32, i32, i32, i32);
+const WINDOWS_LABEL_END: i32 = 162;
+#[derive(Default)]
+pub(crate) struct WindowsMeter {
+    pub level: f32,
+    pub line: f32,
+    pub peak: f32,
+    pub hot: bool,
+    pub lost: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     ResetAsio,
@@ -55,12 +66,14 @@ pub fn inside((x, y): Pt, (l, t, r, b): Area) -> bool {
     x >= l && x < r && y >= t && y < b
 }
 pub fn tone(g: u32) -> u32 {
-    if g == DRIVER_OUT {
-        return 0xffad81;
+    match g {
+        DRIVER_OUT => 0xffad81,
+        WINDOWS_IN => 0x68cddd,
+        WINDOWS_OUT => 0xe7a1cb,
+        _ => [
+            0, 0xff9385, 0x63e5ab, 0xecc270, 0xb998ff, 0x55d1d6, 0x88beff, 0x93aaff,
+        ][g as usize],
     }
-    [
-        0, 0xff9385, 0x63e5ab, 0xecc270, 0xb998ff, 0x55d1d6, 0x88beff, 0x93aaff,
-    ][g as usize]
 }
 pub fn db(v: i32) -> String {
     if v <= 0 {

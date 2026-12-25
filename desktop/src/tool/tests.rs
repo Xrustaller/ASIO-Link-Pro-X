@@ -253,6 +253,48 @@ pub fn dialog_roundtrip() {
 }
 
 #[test]
+fn automatic_snapshot_keeps_legacy_bytes_unless_windows_devices_are_selected() {
+    let id = Some(GUID::new().unwrap());
+    let mut prefs = Prefs {
+        auto: true,
+        ..Default::default()
+    };
+    let profile = empty_profile();
+    let routes = profile.bytes();
+    let mut ports = asio_link_host::wasapi::Config::default();
+    let legacy = prefs.bytes(id, routes);
+    assert_eq!(prefs.session_bytes(id, routes, &ports).unwrap(), legacy);
+    let original = Prefs::decode(&legacy).unwrap();
+    assert!(original.windows.matches(&ports));
+    ports.inputs[2] = Some(asio_link_host::wasapi::Endpoint {
+        id: "capture".into(),
+        name: "USB".into(),
+        rate: 48000,
+        channels: 1,
+    });
+    assert!(!original.windows.matches(&ports));
+    let mut extended = prefs.session_bytes(id, routes, &ports).unwrap();
+    assert!(extended.starts_with(&legacy));
+    let shared = common_bytes(Some(&extended), &Prefs::default());
+    let snapshot = Prefs::decode(&shared).unwrap();
+    assert_eq!(snapshot.profile, routes);
+    assert_eq!(snapshot.driver, id);
+    assert!(snapshot.windows.matches(&ports));
+    let mic = ports.inputs[2].as_mut().unwrap();
+    mic.name = "Renamed".into();
+    mic.rate = 44100;
+    assert!(snapshot.windows.matches(&ports));
+    assert!(Prefs::decode(&extended[..extended.len() - 1]).is_none());
+    extended[legacy.len()] ^= 1;
+    assert!(Prefs::decode(&extended).is_none());
+    prefs.auto = false;
+    assert_eq!(
+        prefs.session_bytes(id, routes, &ports).unwrap(),
+        prefs.bytes(id, routes)
+    );
+}
+
+#[test]
 fn shared_settings_keep_host_and_standalone_audio_separate() {
     let guid = GUID::new().unwrap();
     let standalone = Prefs {
@@ -277,6 +319,7 @@ fn shared_settings_keep_host_and_standalone_audio_separate() {
         mut prefs,
         driver: id,
         profile,
+        windows: _,
     } = Prefs::decode(&saved).unwrap();
     assert_eq!(profile, empty_profile().bytes());
     assert_eq!(id, Some(guid));

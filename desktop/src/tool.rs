@@ -1,7 +1,7 @@
 //! Native ASIO Link Pro X. Configuration belongs only to the Rust host.
 mod preferences;
 use preferences::{common_bytes, flag_id};
-pub use preferences::{Prefs, Snapshot};
+pub use preferences::{Prefs, Snapshot, WindowsBindings};
 mod layout;
 mod status;
 use status::refresh;
@@ -50,18 +50,17 @@ fn stored(path: &std::path::Path) -> io::Result<Option<(Prefs, Vec<u8>)>> {
 pub fn shared() -> Option<Prefs> {
     Some(stored(&file().ok()?).ok()??.0)
 }
-pub fn load(a: &mut App, restore: bool) -> bool {
-    let Some(b) = file().ok().and_then(|p| std::fs::read(p).ok()) else {
-        return false;
-    };
+pub fn load(a: &mut App, restore: bool) -> Option<WindowsBindings> {
+    let b = std::fs::read(file().ok()?).ok()?;
     let Some(Snapshot {
         prefs,
         driver: id,
         profile,
+        windows,
     }) = Prefs::decode(&b)
     else {
         a.note = asio_link_host::tr!(INVALID_TOOL_SETTINGS_AUTO_START_CANCELLED).into();
-        return false;
+        return None;
     };
     let auto = restore && prefs.auto;
     a.driver = id;
@@ -70,7 +69,7 @@ pub fn load(a: &mut App, restore: bool) -> bool {
     if auto {
         a.restore_tool(profile)
     }
-    auto
+    auto.then_some(windows)
 }
 pub(super) unsafe fn login(on: bool) -> Result<(), String> {
     let module = own_module().map_err(|e| e.to_string())?;
@@ -400,7 +399,10 @@ unsafe fn apply(w: HWND) -> Result<(), String> {
         if id.is_none() && p.auto {
             return Err(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER).into());
         }
-        let bytes = p.bytes(id, &app(|a| a.encode(false))?);
+        let bytes = app(|a| {
+            p.session_bytes(id, &a.encode(false)?, &a.windows)
+                .map_err(|e| e.to_string())
+        })?;
         if p.auto
             && previous != Some(bytes.as_slice())
             && !confirm(

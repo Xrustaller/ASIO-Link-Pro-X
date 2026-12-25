@@ -172,6 +172,7 @@ impl Standalone {
         }
         Ok(Self {
             meter_feed,
+            windows_monitor: Default::default(),
             pcm_bits,
             bridge,
             buffers,
@@ -344,6 +345,14 @@ impl Standalone {
     /// or for retries while the audio thread is using the graph.
     pub fn update_from(&self, profile: &Profile) -> Result<()> {
         self.bridge.apply_profile(Cow::Borrowed(profile))
+    }
+
+    pub(crate) fn update_mix(
+        &self,
+        profile: &Profile,
+        next: &mut Option<Box<crate::wasapi::Rack>>,
+    ) -> Result<()> {
+        self.bridge.apply_mix(Cow::Borrowed(profile), Some(next))
     }
 
     #[cfg(test)]

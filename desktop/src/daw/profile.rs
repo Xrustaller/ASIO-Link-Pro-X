@@ -17,6 +17,11 @@ pub fn saved_driver(a: &App) -> Option<GUID> {
 }
 // Never silently adopt a standalone backend or one embedded in a recent ALP.
 pub(super) fn restore_selected(a: &mut App, selected: Option<GUID>) -> bool {
+    // The global recent profile can belong to another application. Only
+    // this DAW's own saved session may reopen its microphones and outputs.
+    if !a.dirty() && a.windows != Default::default() {
+        a.clear_document();
+    }
     a.driver = None;
     if let Some(id) = selected.filter(|id| a.drivers.iter().any(|d| d.id == *id)) {
         return restore(a, id) == Restoration::Ready;
@@ -44,6 +49,7 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
     let Some(tool::Snapshot {
         prefs: mut cfg,
         profile,
+        windows,
         ..
     }) = saved_snapshot(&data, id)
     else {
@@ -72,7 +78,7 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
         Err(e) => Err(asio_link_host::local_format!(FMT_DAW_PROFILE, e = e)),
     };
     match restored {
-        Ok(true) => {}
+        Ok(true) if windows.matches(&a.windows) => {}
         Err(e) => {
             // A broken link or profile must not replace the last known mix
             // with an empty graph when the user retries Start.
@@ -80,7 +86,7 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
             a.note = e;
             return Restoration::Review;
         }
-        Ok(false) => {
+        Ok(_) => {
             // Keep edits for review only if they belong to the same device.
             if a.driver != Some(id) {
                 a.clear_document();
@@ -106,10 +112,20 @@ pub(super) fn save(a: &App, wdm: bool) -> io::Result<()> {
     let mut cfg = a.prefs.clone();
     cfg.auto = true;
     cfg.wdm = wdm;
+    // Match host_snapshot: edits to a named file are not committed by Start.
+    let windows = if a.path.is_some() {
+        &a.saved_windows
+    } else {
+        &a.windows
+    };
     fs::create_dir_all(&d.dir)?;
     profiles::replace(
         &d.snapshot(id),
-        &cfg.bytes(Some(id), &a.host_snapshot().map_err(io::Error::other)?),
+        &cfg.session_bytes(
+            Some(id),
+            &a.host_snapshot().map_err(io::Error::other)?,
+            windows,
+        )?,
     )?;
     // An ALP can name a different hardware driver. Keep that file untouched.
     if let Some(path) = a.path.as_ref().filter(|_| a.profile_matches_driver()) {

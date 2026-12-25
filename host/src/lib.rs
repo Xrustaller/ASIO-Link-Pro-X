@@ -483,7 +483,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         reset::disarm();
         let _ = self.stop();
-        GRAPH.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let graph = GRAPH.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(graph);
         unsafe {
             if self.allocated {
                 call!(self.object, 20, i32);
@@ -506,3 +507,4 @@ pub mod media;
 pub mod invite;
 
 pub mod warm;
+pub mod wasapi;

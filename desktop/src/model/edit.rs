@@ -1,3 +1,4 @@
+use super::windows_audio::windows_group;
 use super::*;
 use asio_link_core::oas::Document;
 
@@ -44,7 +45,8 @@ impl App {
         if self.undo.len() == UNDO_LIMIT {
             self.undo.pop_front();
         }
-        self.undo.push_back((self.rack, snapshot));
+        self.undo
+            .push_back((self.rack, snapshot, self.windows.clone()));
     }
     fn commit(&mut self, old: Vec<u8>) {
         if old != self.profile.bytes() {
@@ -74,7 +76,12 @@ impl App {
     }
     pub fn undo(&mut self) {
         if self.live.is_none() {
-            if let Some((rack, bytes)) = self.undo.pop_back() {
+            if let Some((rack, bytes, windows)) = self.undo.pop_back() {
+                if self.windows.inputs != windows.inputs || self.windows.outputs != windows.outputs
+                {
+                    self.windows_names.invalidate();
+                }
+                self.windows = windows;
                 self.show_document(bytes, rack);
                 self.sync_tabs();
             }
@@ -82,18 +89,25 @@ impl App {
         }
         // Undo snapshots use canonical rack order. Keep the current document
         // and history intact until the running graph accepts the replacement.
-        let Some((_, bytes)) = self.undo.back() else {
+        let Some((_, bytes, windows)) = self.undo.back() else {
             return;
         };
         let Ok(doc) = Document::parse(bytes.clone()) else {
             self.note = asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE).into();
             return;
         };
-        if let Err(message) = self.apply_undo(&doc) {
+        let windows = windows.clone();
+        let result = if windows == self.windows {
+            self.apply_undo(&doc)
+        } else {
+            self.apply_mix(&doc.main, &doc.extra, &windows)
+        };
+        if let Err(message) = result {
             self.note = message;
             return;
         }
         self.undo.pop_back();
+        self.windows = windows;
         self.profile = doc.main;
         self.extra = doc.extra;
         self.rack = 4;
@@ -199,10 +213,16 @@ impl App {
     }
     pub fn edit(&mut self, level: i32) {
         if let Some(mut r) = self.selected {
-            let old = self.profile.bytes().to_vec();
             r.level = level;
-            self.profile.set(r).unwrap();
-            self.commit(old);
+            if windows_group(r.group) {
+                if !self.change_windows_route(None, r) {
+                    return;
+                }
+            } else {
+                let old = self.profile.bytes().to_vec();
+                self.profile.set(r).unwrap();
+                self.commit(old);
+            }
             self.selected = (level >= 0).then_some(r)
         }
     }
@@ -236,7 +256,7 @@ impl App {
             pins.contains(&pin)
                 && (!matches!(r.group, 4 | 5)
                     || (self.preview.is_none() && self.tab_visible(self.rack)))
-                && pins.iter().all(|p| p.1 < self.count(p.0))
+                && pins.iter().all(|p| self.has_pin(*p))
         };
         // A shared endpoint alone does not identify which cable to extend.
         self.selected.filter(visible).or_else(|| {
@@ -307,11 +327,17 @@ impl App {
             self.note = asio_link_host::tr!(CONNECTION_ALREADY_EXISTS).into();
             return;
         }
-        let old = self.profile.bytes().to_vec();
-        if let Some(previous) = drag
+        let previous = drag
             .cable
-            .filter(|_| drag.wire && drag.origin.input() == to.input())
-        {
+            .filter(|_| drag.wire && drag.origin.input() == to.input());
+        if windows_group(route.group) || previous.is_some_and(|r| windows_group(r.group)) {
+            if self.change_windows_route(previous, route) {
+                self.selected = Some(route);
+            }
+            return;
+        }
+        let old = self.profile.bytes().to_vec();
+        if let Some(previous) = previous {
             self.profile
                 .set(Route {
                     level: -1,

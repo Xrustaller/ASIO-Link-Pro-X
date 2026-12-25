@@ -81,6 +81,9 @@ struct DriverChoice {
     sent: bool,
 }
 pub struct Live {
+    pub(crate) windows_status: asio_link_host::wasapi::Status,
+    pub(crate) windows_dirty: bool,
+    windows_active: bool,
     driver_choice: Option<DriverChoice>,
     pub awaiting_return: bool,
     #[cfg(test)]
@@ -123,6 +126,9 @@ pub struct Live {
 impl Live {
     fn new(owner: Owner, wdm: bool) -> Self {
         Self {
+            windows_status: Default::default(),
+            windows_dirty: false,
+            windows_active: false,
             driver_choice: None,
             awaiting_return: false,
             #[cfg(test)]
@@ -266,6 +272,40 @@ impl Live {
         };
         p
     }
+    pub(crate) fn set_windows(
+        &mut self,
+        cfg: &asio_link_host::wasapi::Config,
+    ) -> Result<(), String> {
+        let enabled = cfg.inputs.iter().chain(&cfg.outputs).any(Option::is_some);
+        if !self.windows_active && !enabled {
+            return Ok(());
+        }
+        self.stream().set_windows(cfg)?;
+        self.windows_applied(enabled);
+        Ok(())
+    }
+
+    fn windows_applied(&mut self, enabled: bool) {
+        self.windows_status = Default::default();
+        self.windows_dirty = true;
+        self.windows_active = enabled;
+    }
+
+    pub(crate) fn switch_mix(
+        &mut self,
+        profile: &Profile,
+        cfg: &asio_link_host::wasapi::Config,
+    ) -> Result<(), String> {
+        if !self.started {
+            return self.switch_profile(profile);
+        }
+        self.stream().set_mix(profile, cfg)?;
+        self.pending = false;
+        self.rejected = false;
+        self.windows_applied(cfg.inputs.iter().chain(&cfg.outputs).any(Option::is_some));
+        Ok(())
+    }
+
     pub fn switch_profile(&mut self, profile: &Profile) -> Result<(), String> {
         for attempt in 0..=20 {
             match self.stream().update_from(profile) {

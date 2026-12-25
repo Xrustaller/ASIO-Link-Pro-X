@@ -1,0 +1,285 @@
+//! Optional Windows devices. Device activation, conversion and reconnects all
+//! run off the ASIO thread. Only planar mixing and bounded queue I/O happen here.
+use crate::{Standalone, GRAPH};
+use asio_link_core::{matrix::Matrix, oas::Route};
+use std::sync::Arc;
+
+mod io;
+mod queue;
+mod worker;
+
+pub use io::{list, Endpoint};
+#[cfg(test)]
+pub(crate) use worker::tests::install_test_rack;
+use worker::Port;
+
+pub const WINDOWS_IN: u32 = 12;
+pub const WINDOWS_OUT: u32 = 13;
+pub const SLOTS: usize = 4;
+const CHANNELS: usize = 2 * SLOTS;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    pub inputs: [Option<Endpoint>; SLOTS],
+    pub outputs: [Option<Endpoint>; SLOTS],
+    pub routes: Vec<Route>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Status {
+    pub inputs: [PortStatus; SLOTS],
+    pub outputs: [PortStatus; SLOTS],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PortStatus {
+    pub online: bool,
+    pub channels: usize,
+    pub rate: u32,
+    pub latency_ms: u32,
+    pub drops: u64,
+    pub peaks: [f32; 2],
+}
+
+type Ports = [Option<Arc<Port>>; SLOTS];
+
+#[derive(Default, Clone)]
+pub(crate) struct Devices {
+    inputs: Ports,
+    outputs: Ports,
+}
+
+impl Config {
+    fn validate(&self) -> Result<(), String> {
+        for slots in [&self.inputs, &self.outputs] {
+            for (i, endpoint) in slots.iter().enumerate() {
+                let Some(endpoint) = endpoint else { continue };
+                if endpoint.id.is_empty()
+                    || endpoint.id.contains('\0')
+                    || !(1..=2).contains(&endpoint.channels)
+                    || slots[..i].iter().flatten().any(|e| e.id == endpoint.id)
+                {
+                    return Err(routing_error(crate::Error::InvalidConfig));
+                }
+            }
+        }
+        if self.routes.iter().any(|r| {
+            let slots = match r.group {
+                WINDOWS_IN => &self.inputs,
+                WINDOWS_OUT => &self.outputs,
+                _ => return true,
+            };
+            let row = usize::from(r.row);
+            r.bank > 1
+                || r.column >= 64
+                || !(0..=256).contains(&r.level)
+                || slots
+                    .get(row / 2)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|e| row % 2 >= e.channels)
+        }) {
+            return Err(routing_error(crate::Error::InvalidConfig));
+        }
+        Ok(())
+    }
+
+    fn matrix(&self, group: u32, bank: u8) -> Result<Matrix, &'static str> {
+        let routes = self
+            .routes
+            .iter()
+            .filter(|r| r.group == group && r.bank == bank && r.level > 0)
+            .map(|r| {
+                let (device, host) = (r.row as usize, r.column as usize);
+                let (src, dst) = if group == WINDOWS_IN {
+                    (device, host)
+                } else {
+                    (host, device)
+                };
+                (src, dst, r.level as f64 / 256.)
+            })
+            .collect();
+        Matrix::new(routes)
+    }
+}
+
+pub(crate) struct Rack {
+    devices: Devices,
+    to_input: Matrix,
+    to_output: Matrix,
+    from_input: Matrix,
+    from_output: Matrix,
+    frames: usize,
+    scratch: Vec<f64>,
+}
+
+impl Rack {
+    fn prepare(
+        cfg: &Config,
+        previous: Devices,
+        frames: usize,
+        mut connect: impl FnMut(&Endpoint, bool) -> Result<Arc<Port>, String>,
+    ) -> Result<Option<Box<Self>>, String> {
+        cfg.validate()?;
+        if cfg.inputs.iter().chain(&cfg.outputs).all(Option::is_none) {
+            return Ok(None);
+        }
+        let mut devices = Devices::default();
+        for (input, slots, current, next) in [
+            (true, &cfg.inputs, &previous.inputs, &mut devices.inputs),
+            (false, &cfg.outputs, &previous.outputs, &mut devices.outputs),
+        ] {
+            for (slot, endpoint) in next.iter_mut().zip(slots) {
+                let Some(endpoint) = endpoint else { continue };
+                *slot = Some(
+                    match current.iter().flatten().find(|p| p.id == endpoint.id) {
+                        Some(port) => Arc::clone(port),
+                        None => connect(endpoint, input)?,
+                    },
+                );
+            }
+        }
+        Ok(Some(Box::new(Self {
+            devices,
+            to_input: cfg.matrix(WINDOWS_IN, 0)?,
+            to_output: cfg.matrix(WINDOWS_IN, 1)?,
+            from_input: cfg.matrix(WINDOWS_OUT, 0)?,
+            from_output: cfg.matrix(WINDOWS_OUT, 1)?,
+            frames,
+            scratch: vec![0.; CHANNELS * frames],
+        })))
+    }
+
+    pub(crate) fn receive(&mut self, host: &mut [f64], output: &mut [f64]) {
+        let f = self.frames;
+        if self.devices.inputs.iter().all(Option::is_none) {
+            return;
+        }
+        for (slot, lane) in self.scratch.chunks_exact_mut(2 * f).enumerate() {
+            if let Some(port) = &self.devices.inputs[slot] {
+                let mut peaks = [0.; 2];
+                port.receive(lane, &mut peaks);
+                port.publish(peaks);
+            } else {
+                lane.fill(0.);
+            }
+        }
+        let _ = self.to_input.accumulate(f, &self.scratch, host);
+        let _ = self.to_output.accumulate(f, &self.scratch, output);
+    }
+
+    pub(crate) fn send(&mut self, host: &[f64], output: &[f64]) {
+        let f = self.frames;
+        if self.devices.outputs.iter().all(Option::is_none) {
+            return;
+        }
+        self.scratch.fill(0.);
+        let _ = self.from_input.accumulate(f, host, &mut self.scratch);
+        let _ = self.from_output.accumulate(f, output, &mut self.scratch);
+        for (slot, lane) in self.scratch.chunks_exact(2 * f).enumerate() {
+            if let Some(port) = &self.devices.outputs[slot] {
+                let mut peaks = [0.; 2];
+                port.send(lane, &mut peaks);
+                port.publish(peaks);
+            }
+        }
+    }
+}
+
+impl Devices {
+    fn status(&self) -> Status {
+        let read =
+            |slot: &Option<Arc<Port>>| slot.as_ref().map(|p| p.take_status()).unwrap_or_default();
+        Status {
+            inputs: self.inputs.each_ref().map(read),
+            outputs: self.outputs.each_ref().map(read),
+        }
+    }
+
+    fn from_rack(rack: &Option<Box<Rack>>) -> Self {
+        rack.as_ref().map(|r| r.devices.clone()).unwrap_or_default()
+    }
+}
+
+fn routing_error(e: crate::Error) -> String {
+    local_format!(FMT_ROUTING_ERROR, e = e)
+}
+
+fn with_client<T>(f: impl FnOnce(&mut crate::bridge::Client) -> T) -> Result<T, String> {
+    for attempt in 0..=20 {
+        match GRAPH.try_lock() {
+            Ok(mut graph) => {
+                return graph
+                    .as_mut()
+                    .and_then(|g| g.client.as_mut())
+                    .map(f)
+                    .ok_or_else(|| routing_error(crate::Error::Init))
+            }
+            Err(std::sync::TryLockError::WouldBlock) if attempt < 20 => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(_) => break,
+        }
+    }
+    Err(routing_error(crate::Error::Busy))
+}
+
+impl Standalone {
+    /// Control thread only. Keep the existing graph active while creating
+    /// workers. On failure it retains its previous devices and routes.
+    fn prepare_windows(&self, cfg: &Config) -> Result<Option<Box<Rack>>, String> {
+        let previous = self.windows_monitor.borrow().clone();
+        let rate = self.rate().round() as u32;
+        let frames = self.frames() as usize;
+        Rack::prepare(cfg, previous, frames, |e, input| {
+            Port::connect(e, input, rate, frames)
+        })
+    }
+
+    pub fn set_windows(&self, cfg: &Config) -> Result<(), String> {
+        let next = self.prepare_windows(cfg)?;
+        let devices = Devices::from_rack(&next);
+        let old = with_client(|client| std::mem::replace(&mut client.windows, next))?;
+        self.windows_monitor.replace(devices);
+        drop(old);
+        Ok(())
+    }
+
+    pub fn set_mix(
+        &self,
+        profile: &asio_link_core::oas::Profile,
+        cfg: &Config,
+    ) -> Result<(), String> {
+        let mut next = self.prepare_windows(cfg)?;
+        let devices = Devices::from_rack(&next);
+        for attempt in 0..=20 {
+            match self.update_mix(profile, &mut next) {
+                Err(crate::Error::Busy) if attempt < 20 => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(()) => {
+                    self.windows_monitor.replace(devices);
+                    return Ok(());
+                }
+                Err(e) => return Err(routing_error(e)),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Fetch error details on demand. Never hold the ASIO graph lock while
+    /// accessing the text shared with an endpoint worker.
+    pub fn windows_failure(&self, input: bool, slot: usize) -> Option<String> {
+        let devices = self.windows_monitor.borrow();
+        let slots = if input {
+            &devices.inputs
+        } else {
+            &devices.outputs
+        };
+        slots.get(slot)?.as_ref()?.failure()
+    }
+
+    /// The UI can drain peaks without locking or delaying an ASIO callback.
+    pub fn windows_status(&self) -> Status {
+        self.windows_monitor.borrow().status()
+    }
+}

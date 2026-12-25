@@ -85,7 +85,14 @@ pub(super) unsafe fn refresh_meters(win: HWND, changes: [u64; 12]) {
 }
 
 pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]) {
-    if changes == [0; 12] && areas.is_empty() {
+    // Both the fast timer and service poll arrive here. WASAPI meters and
+    // device state are independent of the twelve ASIO/WDM meter rows.
+    let windows_dirty = app(|a| {
+        a.live
+            .as_mut()
+            .is_some_and(|live| std::mem::take(&mut live.windows_dirty))
+    });
+    if changes == [0; 12] && areas.is_empty() && !windows_dirty {
         return;
     }
     // Never narrow a pending edit, resize or system repaint to a meter update.
@@ -98,6 +105,7 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
     let cell = CreateRectRgn(0, 0, 0, 0);
     let mut valid = !region.0.is_null() && !cell.0.is_null();
     let mut dirty = false;
+    let mut meters_only = areas.is_empty();
     app(|a| {
         let mut mark = |(left, top, right, bottom): Area| {
             dirty = true;
@@ -113,12 +121,26 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
                 && CombineRgn(Some(region), Some(region), Some(cell), RGN_OR) != RGN_ERROR;
         };
         meter_cells(a, l, changes, &mut mark);
+        if windows_dirty {
+            for group in [WINDOWS_IN, WINDOWS_OUT] {
+                if a.count(group) == 0 {
+                    continue;
+                }
+                let (top, bottom) = l.row(group, a);
+                mark((10, top, l.w - 10, bottom));
+                if let Some(pin) = a.hover_pin.filter(|p| p.0 == group) {
+                    // Hints extend above the meters and can cover controls.
+                    mark((0, l.cell(pin, a).1 - 34, l.w, top + 6));
+                    meters_only = false;
+                }
+            }
+        }
         for &area in areas {
             mark(area);
         }
     });
     let _ = DeleteObject(cell.into());
-    if dirty && !(valid && blit_region(win, l, w, h, region, areas.is_empty())) {
+    if dirty && !(valid && blit_region(win, l, w, h, region, meters_only)) {
         let _ = InvalidateRect(Some(win), None, false);
     }
     let _ = DeleteObject(region.into());

@@ -399,7 +399,75 @@ fn summed_device_peaks() {
     });
 }
 
+// Inject a stereo impulse at the queue boundary, run the real ASIO callback
+// and inspect the first output sample. Only the device side is simulated.
+fn windows_roundtrip(embedded: bool, wdm: bool) {
+    use crate::wasapi::{install_test_rack, WINDOWS_IN, WINDOWS_OUT};
+    with_stereo::<19, _>(32, BufferUse::Mixer, wdm, |stream, device| {
+        let route = |group, bank, row, column| Route {
+            group,
+            bank,
+            row,
+            column,
+            level: 256,
+        };
+        let rack = install_test_rack(
+            stream,
+            vec![
+                route(WINDOWS_IN, 0, 0, 14),
+                route(WINDOWS_IN, 0, 1, 15),
+                route(WINDOWS_OUT, 0, 0, 14),
+                route(WINDOWS_OUT, 1, 1, 30),
+            ],
+            F,
+            [0.25, -0.5],
+        );
+        let key = stream.add_daw(500).unwrap();
+        let mut daw = multi::Remote::reserve(key, N, F, 48000., &routes(N)).unwrap();
+        let render = |_: multi::Block, input: &[f64], out: &mut [f64]| {
+            out[30 * F] = input[15 * F] * 0.5;
+        };
+        if embedded {
+            assert!(daw.bind_embedded(move |b, input, out| {
+                render(b, input, out);
+                true
+            }));
+        }
+        daw.enable().unwrap();
+        std::thread::scope(|scope| {
+            if !embedded {
+                scope.spawn(move || assert!(daw.process(render).unwrap()));
+            }
+            unsafe { ((*device.callback).switch)(0, 1) };
+        });
+        assert_eq!(
+            rack.output(),
+            Some([0.25, -0.25]),
+            "embedded={embedded}, wdm={wdm}"
+        );
+        let peaks = {
+            let _guard = crate::GRAPH.lock().unwrap();
+            stream.windows_status()
+        };
+        assert_eq!(peaks.inputs[0].peaks, [0.25, 0.5]);
+        assert_eq!(peaks.outputs[0].peaks, [0.25, 0.25]);
+        let mut rejected = routes(N);
+        rejected.set_wdm_delay(2, 0, f64::NAN).unwrap();
+        if wdm {
+            assert!(stream.set_mix(&rejected, &Default::default()).is_err());
+            assert!(stream.windows_status().inputs[0].online);
+        }
+        stream.set_mix(&routes(N), &Default::default()).unwrap();
+        assert_eq!(stream.windows_status(), Default::default());
+    });
+}
+
 pub(super) fn compare_paths() {
+    for embedded in [false, true] {
+        for wdm in [false, true] {
+            windows_roundtrip(embedded, wdm);
+        }
+    }
     switch_output_routes();
     summed_device_peaks();
     mono_to_stereo_device();

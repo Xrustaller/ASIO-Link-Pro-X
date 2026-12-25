@@ -11,6 +11,7 @@ use windows::Win32::System::{
 };
 
 pub const TIMER: usize = 76;
+pub const WINDOWS_TIMER: usize = 80;
 const DESCRIPTION: PCWSTR = w!("{a45c254e-df1c-4efd-8020-67d146a850e0},2");
 const ADAPTER: PCWSTR = w!("{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
 const KS_PATH: PCWSTR = w!("{233164c8-1b2c-4c7d-bc68-b671687a2567},1");
@@ -95,6 +96,122 @@ impl Watch {
 }
 
 type Scan = (Names, Option<Watch>);
+
+// Keep names transient. A rename or temporarily unavailable endpoint must
+// neither mark the profile dirty nor change a slot's routing identity.
+#[derive(Default)]
+pub(crate) struct WindowsNames {
+    active: bool,
+    watch: Option<Watch>,
+    ports: Vec<asio_link_host::wasapi::Endpoint>,
+    scanning: bool,
+}
+
+impl WindowsNames {
+    pub fn lookup<'a>(
+        &'a self,
+        saved: &'a asio_link_host::wasapi::Endpoint,
+    ) -> &'a asio_link_host::wasapi::Endpoint {
+        self.ports
+            .iter()
+            .find(|p| p.id == saved.id)
+            .unwrap_or(saved)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.watch = None;
+        self.ports.clear();
+    }
+
+    unsafe fn subscribe() -> Option<Watch> {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio"),
+            None,
+            KEY_NOTIFY,
+            &mut key,
+        )
+        .ok()
+        .ok()?;
+        let owner = Key(key);
+        Some(Watch {
+            event: Watch::subscribe(key)?,
+            _key: owner,
+        })
+    }
+}
+
+pub(crate) unsafe fn sync_windows_timer(win: HWND) {
+    app(|a| {
+        let enabled = a
+            .windows
+            .inputs
+            .iter()
+            .chain(&a.windows.outputs)
+            .any(Option::is_some);
+        let names = &mut a.windows_names;
+        if enabled != names.active {
+            if enabled {
+                names.active = SetTimer(Some(win), WINDOWS_TIMER, 150, None) != 0;
+            } else {
+                let _ = KillTimer(Some(win), WINDOWS_TIMER);
+                *names = WindowsNames::default();
+            }
+        }
+    })
+}
+
+pub(crate) unsafe fn refresh_windows(win: HWND) -> bool {
+    if !IsWindowVisible(win).as_bool() || IsIconic(win).as_bool() {
+        return false;
+    }
+    let request = app(|a| {
+        let names = &mut a.windows_names;
+        if !names.active || names.scanning || names.watch.as_ref().is_some_and(Watch::unchanged) {
+            return None;
+        }
+        names.scanning = true;
+        names.watch = WindowsNames::subscribe();
+        Some([
+            a.windows.inputs.iter().any(Option::is_some),
+            a.windows.outputs.iter().any(Option::is_some),
+        ])
+    });
+    let Some(directions) = request else {
+        return false;
+    };
+    let _ = SetTimer(Some(win), WINDOWS_TIMER, 1500, None);
+    // Enumerate outside STATE. MMDevice may pump messages on this thread.
+    let mut list = Vec::new();
+    let mut failed = false;
+    for (enabled, input) in directions.into_iter().zip([true, false]) {
+        if enabled {
+            match asio_link_host::wasapi::list(input) {
+                Ok(mut choices) => list.append(&mut choices),
+                Err(_) => failed = true,
+            }
+        }
+    }
+    app(|a| {
+        let names = &mut a.windows_names;
+        names.scanning = false;
+        if failed {
+            names.watch = None;
+        }
+        let mut ports = vec![];
+        for saved in a.windows.inputs.iter().chain(&a.windows.outputs).flatten() {
+            if let Some(current) = list.iter().find(|p| p.id == saved.id) {
+                let mut port = current.clone();
+                port.channels = saved.channels;
+                ports.push(port);
+            }
+        }
+        let changed = names.ports != ports;
+        names.ports = ports;
+        changed
+    })
+}
 fn scan(group: u32) -> Scan {
     let mut names = Names::default();
     let direction = if group == 2 { "Render" } else { "Capture" };

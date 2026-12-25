@@ -138,6 +138,8 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         return Ok(());
     };
     let bytes = read_profile(path.clone())?;
+    let has_windows =
+        crate::windows_store::load(&path, &bytes).map_err(|e| e.to_string())? != Default::default();
     let profile = Document::parse(bytes).map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE))?;
     let target = exe.file_name().unwrap_or_default().to_string_lossy();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -146,10 +148,13 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     } else {
         ""
     };
-    if !confirm(
-        win,
-        &asio_link_host::local_format!(FMT_CONNECT, target = target, name = name, looper = looper),
-    ) {
+    let mut prompt =
+        asio_link_host::local_format!(FMT_CONNECT, target = target, name = name, looper = looper);
+    if has_windows {
+        prompt.push_str("\n\n");
+        prompt.push_str(asio_link_host::tr!(WINDOWS_PRIMARY_ONLY));
+    }
+    if !confirm(win, &prompt) {
         return Ok(());
     }
     control(|l| l.invite_client(&exe, profile, false))?;

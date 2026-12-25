@@ -215,6 +215,82 @@ fn reviewing_a_changed_alp_keeps_the_daw_device_and_asymmetric_layout() {
 }
 
 #[test]
+fn first_daw_choice_does_not_open_another_applications_windows_devices() {
+    let (mut a, dir) = test_session();
+    let id = GUID::new().unwrap();
+    a.drivers.push(asio_link_host::catalog::Entry {
+        id,
+        name: "ASIO".into(),
+    });
+    a.assign_windows(WINDOWS_IN, 0, Some(microphone("recent")))
+        .unwrap();
+    a.map(2, 0, false);
+    let path = dir.join("recent.oas");
+    a.save_copy(&path).unwrap();
+    assert!(!restore_selected(&mut a, None));
+    assert!(apply_choice(&mut a, id, true));
+    assert!(a.path.is_none() && a.routes.is_empty() && !a.dirty());
+    assert_eq!(a.windows, Default::default());
+    // The global file and its bindings remain available through explicit Open.
+    a.load(&path).unwrap();
+    assert_eq!(a.windows.inputs[0], Some(microphone("recent")));
+    a.assign_windows(WINDOWS_IN, 0, None).unwrap();
+    a.save_current().unwrap();
+    remove_test_session(dir);
+}
+
+fn microphone(id: &str) -> asio_link_host::wasapi::Endpoint {
+    asio_link_host::wasapi::Endpoint {
+        id: id.into(),
+        name: "USB".into(),
+        channels: 1,
+        rate: 48000,
+    }
+}
+
+#[test]
+fn daw_reviews_changed_windows_devices_even_when_the_external_mix_is_identical() {
+    for ext in ["oas", "alp"] {
+        let (mut a, dir, id) = settings_driver_session(ext, 2, 32);
+        let path = dir.join(format!("target.{ext}"));
+        let bytes = fs::read(&path).unwrap();
+        let mut editor = App::new();
+        editor.load(&path).unwrap();
+        editor
+            .assign_windows(WINDOWS_IN, 0, Some(microphone("A")))
+            .unwrap();
+        editor.save_current().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!restore_selected(&mut a, Some(id)));
+        assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
+        assert_eq!(a.windows, editor.windows);
+        assert_eq!(a.driver, Some(id));
+        assert_eq!((a.prefs.inputs, a.prefs.outputs), (2, 32));
+        save(&a, true).unwrap();
+        assert!(restore_selected(&mut a, Some(id)));
+        // Starting a named profile with unsaved edits keeps its saved identity.
+        a.assign_windows(WINDOWS_IN, 0, Some(microphone("B")))
+            .unwrap();
+        save(&a, true).unwrap();
+        assert!(restore_selected(&mut a, Some(id)));
+        assert_eq!(a.windows, editor.windows);
+        editor
+            .assign_windows(WINDOWS_IN, 0, Some(microphone("B")))
+            .unwrap();
+        editor.save_current().unwrap();
+        assert_eq!(restore(&mut a, id), Restoration::Review);
+        assert_eq!(a.windows, editor.windows);
+        save(&a, true).unwrap();
+        fs::remove_file(a.daw.as_ref().unwrap().path(id)).unwrap();
+        assert_eq!(restore(&mut a, id), Restoration::Review);
+        assert_eq!(a.windows, Default::default());
+        editor.assign_windows(WINDOWS_IN, 0, None).unwrap();
+        editor.save_current().unwrap();
+        remove_test_session(dir);
+    }
+}
+
+#[test]
 fn settings_driver_choice_restores_target_format_and_preserves_shared_edits() {
     for (inputs, outputs) in [(2, 32), (32, 2)] {
         let (mut a, dir, id) = settings_driver_session("oas", inputs, outputs);

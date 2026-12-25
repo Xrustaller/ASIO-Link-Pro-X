@@ -121,6 +121,7 @@ pub(super) struct Client {
     sample_position: u64,
     clock: CallbackClock,
     pub(crate) ports: Option<media::Ports>,
+    pub(crate) windows: Option<Box<crate::wasapi::Rack>>,
     pub(crate) timing: Timing,
     pub(super) period: Option<Duration>,
     activity: Option<Box<[Meter; 8]>>,
@@ -193,10 +194,21 @@ impl Bridge {
     }
 
     fn apply_profile(&self, profile: Cow<'_, Profile>) -> Result<()> {
+        self.apply_mix(profile, None)
+    }
+
+    fn apply_mix(
+        &self,
+        profile: Cow<'_, Profile>,
+        windows: Option<&mut Option<Box<crate::wasapi::Rack>>>,
+    ) -> Result<()> {
         let mut settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
+        if windows.is_some() && settings.active_rate.is_none() {
+            return Err(Error::Init);
+        }
         if let Some(rate) = settings
             .active_rate
-            .filter(|_| settings.profile.matches_except_wdm_delays(&profile))
+            .filter(|_| windows.is_none() && settings.profile.matches_except_wdm_delays(&profile))
         {
             if self.transport.is_some() {
                 let delays =
@@ -245,6 +257,11 @@ impl Bridge {
             std::mem::swap(&mut client.input, &mut input);
             std::mem::swap(&mut client.hardware_routes, &mut hardware_routes);
             std::mem::swap(&mut graph.mix, &mut output);
+            // A callback must never observe the old microphone connected to
+            // the new profile's destinations, even for one ASIO block.
+            if let Some(next) = windows {
+                std::mem::swap(&mut client.windows, next);
+            }
             drop(guard);
         }
         settings.profile = profile.into_owned();
@@ -469,6 +486,7 @@ impl Bridge {
             sample_position: 0,
             clock: CallbackClock::windows(timeGetTime(), Instant::now()),
             ports: None,
+            windows: None,
             timing: Timing::default(),
             period: None,
             activity: None,
@@ -594,6 +612,7 @@ impl ToolSignal {
 }
 pub struct Standalone {
     meter_feed: Arc<meter_feed::Feed>,
+    pub(crate) windows_monitor: std::cell::RefCell<crate::wasapi::Devices>,
     pub pcm_bits: u16,
     bridge: Bridge,
     pub(super) buffers: Vec<Buffer>,

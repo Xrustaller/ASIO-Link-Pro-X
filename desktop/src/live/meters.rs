@@ -1,5 +1,5 @@
 use super::*;
-use asio_link_host::Meter;
+use asio_link_host::{wasapi, Meter};
 
 pub(super) const TIMER: usize = 79;
 const FAST: u32 = 15;
@@ -17,6 +17,15 @@ struct PeakMarker {
 }
 
 impl PeakMarker {
+    fn advance(&mut self, level: &mut f32, raw: f32, elapsed: Duration, fall: f32) -> bool {
+        let previous = self.line;
+        self.update(raw, elapsed);
+        let next = raw.clamp(0., 1.).max(*level - fall);
+        let changed = next != *level || self.line != previous;
+        *level = next;
+        changed
+    }
+
     fn update(&mut self, raw: f32, elapsed: Duration) {
         self.age = self.age.saturating_add(elapsed);
         if self.age > PEAK_HOLD {
@@ -39,6 +48,19 @@ impl Default for PeakRow {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WindowsLane {
+    level: f32,
+    marker: PeakMarker,
+    clip: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MeterClock {
+    block: Option<(u64, Instant)>,
+    last: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(super) struct Display {
     pub(super) service_changes: [u64; 12],
@@ -47,20 +69,17 @@ pub(super) struct Display {
     markers: [PeakRow; 12],
     // Fast reads drain the host. Return their maxima to the next service poll.
     pending: [Meter; 12],
-    block: Option<(u64, Instant)>,
-    last: Option<Instant>,
+    clock: MeterClock,
+    // The service timer also drains the main rows. Windows peaks are read
+    // only by the fast timer, so measure elapsed time independently.
+    windows_clock: MeterClock,
+    windows: [[WindowsLane; 2 * wasapi::SLOTS]; 2],
     active: Option<Instant>,
     interval: u32,
 }
 
-impl Display {
-    fn update<'a>(
-        &mut self,
-        rows: impl Iterator<Item = &'a Meter>,
-        blocks: u64,
-        now: Instant,
-        fast: bool,
-    ) -> [u64; 12] {
+impl MeterClock {
+    fn step(&mut self, blocks: u64, now: Instant) -> (Duration, f32) {
         // A second read of the same block is not silence. Still decay if audio stalls.
         let hold = match self.block {
             Some((id, at)) if id == blocks => {
@@ -80,6 +99,65 @@ impl Display {
         } else {
             elapsed.as_secs_f32() / RELEASE.as_secs_f32()
         };
+        (elapsed, fall)
+    }
+}
+
+impl Display {
+    fn update_windows(
+        &mut self,
+        previous: &wasapi::Status,
+        next: &wasapi::Status,
+        blocks: u64,
+        now: Instant,
+    ) -> bool {
+        let (elapsed, fall) = self.windows_clock.step(blocks, now);
+        let mut dirty = previous != next;
+        for (row, old, new) in [
+            (0, &previous.inputs, &next.inputs),
+            (1, &previous.outputs, &next.outputs),
+        ] {
+            for (slot, (before, port)) in old.iter().zip(new).enumerate() {
+                let pair = &mut self.windows[row][2 * slot..2 * slot + 2];
+                if before.online != port.online
+                    || before.rate != port.rate
+                    || before.channels != port.channels
+                {
+                    pair.fill(WindowsLane::default());
+                }
+                if !port.online {
+                    continue;
+                }
+                for (lane, raw) in pair.iter_mut().zip(port.peaks).take(port.channels) {
+                    if raw > 0. {
+                        self.active = Some(now);
+                    } else if lane.level == 0. && lane.marker.line == 0. && lane.clip.is_none() {
+                        continue;
+                    }
+                    if raw > 1. {
+                        lane.clip = Some(now);
+                    } else if lane
+                        .clip
+                        .is_some_and(|at| now.saturating_duration_since(at) >= PEAK_HOLD)
+                    {
+                        lane.clip = None;
+                        dirty = true;
+                    }
+                    dirty |= lane.marker.advance(&mut lane.level, raw, elapsed, fall);
+                }
+            }
+        }
+        dirty
+    }
+
+    fn update<'a>(
+        &mut self,
+        rows: impl Iterator<Item = &'a Meter>,
+        blocks: u64,
+        now: Instant,
+        fast: bool,
+    ) -> [u64; 12] {
+        let (elapsed, fall) = self.clock.step(blocks, now);
         let mut dirty = [0; 12];
         for (r, meter) in rows.enumerate() {
             for (ch, &raw) in meter.0.iter().enumerate() {
@@ -94,12 +172,8 @@ impl Display {
                 } else if *shown == 0. && marker.line == 0. {
                     continue;
                 }
-                let previous = marker.line;
-                marker.update(raw, elapsed);
-                let next = raw.clamp(0., 1.).max(*shown - fall);
-                if next != *shown || marker.line != previous || raw > 1. {
+                if marker.advance(shown, raw, elapsed, fall) || raw > 1. {
                     dirty[r] |= 1 << ch;
-                    *shown = next;
                 }
             }
         }
@@ -144,6 +218,20 @@ impl Display {
 }
 
 impl Live {
+    pub(crate) fn windows_meter(&self, Pin(group, i): Pin, raw: f32, now: Instant) -> WindowsMeter {
+        let lane = &self.meters.windows[usize::from(group == WINDOWS_OUT)][usize::from(i)];
+        WindowsMeter {
+            level: lane.level.max(raw.min(1.)),
+            line: lane.marker.line.max(raw.min(1.)),
+            peak: lane.marker.value.max(raw),
+            hot: raw > 1.
+                || lane
+                    .clip
+                    .is_some_and(|at| now.saturating_duration_since(at) < PEAK_HOLD),
+            lost: false,
+        }
+    }
+
     pub(crate) fn level(&self, row: usize, channel: usize) -> f32 {
         self.meters.levels[row].0[channel]
     }
@@ -158,6 +246,13 @@ impl Live {
 
     fn sample_meters(&mut self, now: Instant) -> [u64; 12] {
         let (blocks, main, aux) = self.stream().take_meter_peaks();
+        if self.windows_active {
+            let status = self.stream().windows_status();
+            self.windows_dirty |=
+                self.meters
+                    .update_windows(&self.windows_status, &status, blocks, now);
+            self.windows_status = status;
+        }
         let rows = main.iter().chain(&aux);
         self.clips.observe_rows(rows.clone(), now);
         self.meters.update(rows, blocks, now, true)
@@ -218,6 +313,52 @@ pub(super) unsafe fn frame(win: HWND) {
     if let Some(changes) = changes {
         surface::refresh_meters(win, changes);
     }
+}
+
+#[test]
+fn windows_levels_hold_clip_and_retain_the_last_peak_until_disconnect() {
+    let mut display = Display::default();
+    let now = Instant::now();
+    let mut pulse = wasapi::Status::default();
+    pulse.inputs[3] = wasapi::PortStatus {
+        online: true,
+        channels: 2,
+        peaks: [1.25, 0.5],
+        ..Default::default()
+    };
+    pulse.outputs[3] = wasapi::PortStatus {
+        online: true,
+        channels: 1,
+        peaks: [0.75, 0.],
+        ..Default::default()
+    };
+    assert!(display.update_windows(&Default::default(), &pulse, 1, now));
+    assert_eq!(display.windows[0][6].clip, Some(now));
+    assert_eq!(display.windows[0][7].clip, None);
+    assert_eq!(display.windows[1][6].marker.line, 0.75);
+    assert_eq!(display.windows[1][7].marker.line, 0.);
+    let mut quiet = pulse;
+    quiet.inputs[3].peaks = [0.; 2];
+    quiet.outputs[3].peaks = [0.; 2];
+    display.service(&mut Activity::default(), now + RELEASE / 4);
+    assert!(display.update_windows(&pulse, &quiet, 2, now + RELEASE / 2));
+    assert_eq!(display.windows[0][6].level, 0.5);
+    assert!(display.update_windows(&quiet, &quiet, 3, now + RELEASE));
+    assert_eq!(display.windows[0][6].level, 0.);
+    assert_eq!(display.windows[0][6].clip, Some(now));
+    let end = now + PEAK_HOLD;
+    assert!(display.update_windows(&quiet, &quiet, 4, end));
+    assert_eq!(display.windows[0][6].clip, None);
+    assert!(display.update_windows(&quiet, &quiet, 5, end + PEAK_FALL / 2));
+    assert_eq!(display.windows[0][6].marker.line, 0.5);
+    assert!(display.update_windows(&quiet, &quiet, 6, end + PEAK_FALL));
+    assert_eq!(display.windows[0][6].marker.line, 0.);
+    assert_eq!(display.windows[0][6].marker.value, 1.25);
+    let mut unplugged = quiet;
+    unplugged.inputs[3].online = false;
+    assert!(display.update_windows(&quiet, &unplugged, 7, end + PEAK_FALL));
+    assert_eq!(display.windows[0][6].marker.value, 0.);
+    assert_eq!(display.windows[1][6].marker.value, 0.75);
 }
 
 #[test]

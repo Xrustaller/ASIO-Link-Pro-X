@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct ChannelRow {
     pub(super) count: u8,
+    windows_lanes: Option<u8>,
     columns: i32,
     width: i32,
     top: i32,
@@ -10,7 +11,31 @@ pub(super) struct ChannelRow {
 }
 
 impl ChannelRow {
+    // Keep four device slots fixed when a device is mono or a slot is empty.
+    // The device name and status occupy the space before its two meters.
+    pub(super) fn windows_slot(self, slot: u8) -> Area {
+        let x = |k| {
+            WINDOWS_LABEL_END
+                + (self.width + 16 - WINDOWS_LABEL_END) * k / asio_link_host::wasapi::SLOTS as i32
+        };
+        let i = i32::from(slot);
+        (x(i) + 2, self.top, x(i + 1) - 2, self.bottom)
+    }
+
+    pub(super) fn contains(self, channel: u8) -> bool {
+        channel < self.count
+            && self
+                .windows_lanes
+                .is_none_or(|mask| mask & (1 << channel) != 0)
+    }
+
     pub(super) fn cell(self, channel: u8) -> Area {
+        if self.windows_lanes.is_some() {
+            let (left, top, right, bottom) = self.windows_slot(channel / 2);
+            let step = ((right - left) / 6).clamp(28, 62);
+            let x = right - (2 - i32::from(channel % 2)) * step;
+            return (x + 1, top, x + step - 1, bottom);
+        }
         let i = i32::from(channel);
         let x = |k| 16 + self.width * k / self.columns;
         (x(i) + 1, self.top, x(i + 1) - 1, self.bottom)
@@ -19,6 +44,9 @@ impl ChannelRow {
     fn hit(self, xy: Pt) -> Option<u8> {
         if !(self.top..self.bottom).contains(&xy.1) || !(16..16 + self.width).contains(&xy.0) {
             return None;
+        }
+        if self.windows_lanes.is_some() {
+            return (0..self.count).find(|&i| self.contains(i) && inside(xy, self.cell(i)));
         }
         // Every clickable pixel is strictly inside the column. Check the
         // actual rectangle as well to reject rounded boundaries and gutters.
@@ -34,7 +62,7 @@ pub(super) fn connector(group: u32, (l, t, r, b): Area) -> Pt {
         DRIVER_OUT => shift,
         _ => 0,
     };
-    let y = if matches!(group, 3 | 5 | 6 | DRIVER_OUT) {
+    let y = if matches!(group, 3 | 5 | 6 | DRIVER_OUT | WINDOWS_OUT) {
         t + 5
     } else {
         b - 6
@@ -70,7 +98,7 @@ impl RoutingGrid {
             return None;
         }
         let pins = ends(route);
-        if pins.iter().any(|p| p.1 >= self.row(p.0).count) {
+        if pins.iter().any(|p| !self.row(p.0).contains(p.1)) {
             return None;
         }
         Some(pins.map(|p| self.dot(p)))
@@ -95,32 +123,49 @@ impl Layout {
     pub fn route_menu(self, xy: Pt, a: &App) -> bool {
         a.preview.is_none()
             && a.available_routes().next().is_some()
-            && inside(xy, (14, self.top(0, a), self.w - 14, self.top(8, a)))
+            && inside(xy, (14, 99, self.w - 14, self.h - 44))
             && self.pin(xy, a).is_none()
             && self.wire(xy, a).is_none()
             && self.hover(a, xy).0.is_none()
     }
-    pub(super) fn top(self, i: i32, a: &App) -> i32 {
-        let expanded = a.tab_visible(a.tab());
-        let rows = if expanded { 8 } else { 6 };
+    pub(crate) fn row(self, g: u32, a: &App) -> (i32, i32) {
+        let missing_in = i32::from(a.count(WINDOWS_IN) == 0);
+        let missing_out = i32::from(a.count(WINDOWS_OUT) == 0);
+        let index = row_index(g);
+        let i = index as i32
+            - missing_in * i32::from(index > row_index(WINDOWS_IN))
+            - missing_out * i32::from(index > row_index(WINDOWS_OUT));
+        let main = row_index(4) as i32 - missing_in - missing_out;
+        let rows = main + 2 * i32::from(a.tab_visible(a.tab()));
         let bar = if a.prefs.tabs().next().is_some() {
             40
         } else {
             0
         };
-        let i = i.min(rows);
-        99 + (self.h - 197 - bar) * i / rows
-            + 27 * (i32::from(i > 0) + i32::from(i > 5))
-            + bar * i32::from(i >= 6)
+        // The two WDM rows also contain delay controls. Keep the original
+        // proportions without WASAPI, even at the minimum client size.
+        let delay = if missing_in + missing_out == 2 {
+            27
+        } else {
+            30
+        };
+        let top = |n: i32| {
+            let n = n.min(rows);
+            99 + (self.h - 143 - 2 * delay - bar) * n / rows
+                + delay * i32::from(n > 0)
+                + (delay + bar) * i32::from(n >= main)
+        };
+        (top(i), top(i + 1) - bar * i32::from(g == 3))
     }
-    pub(crate) fn row(self, g: u32, a: &App) -> (i32, i32) {
-        let i = row_index(g) as i32;
-        let strip = i == 5 && a.prefs.tabs().next().is_some();
-        (self.top(i, a), self.top(i + 1, a) - 40 * i32::from(strip))
+    pub(super) fn rows(a: &App) -> impl Iterator<Item = u32> + '_ {
+        ROWS.into_iter().filter(move |&g| match g {
+            WINDOWS_IN | WINDOWS_OUT => a.count(g) != 0,
+            4 | 5 => a.tab_visible(a.tab()),
+            _ => true,
+        })
     }
-    pub(super) fn rows(a: &App) -> impl Iterator<Item = u32> {
-        ROWS.into_iter()
-            .take(if a.tab_visible(a.tab()) { 8 } else { 6 })
+    pub(super) fn compact(group: u32, height: i32) -> bool {
+        height < if matches!(group, 2 | 3) { 75 } else { 48 }
     }
     pub(super) fn x(self, i: i32) -> i32 {
         16 + (self.w - 32) * i / 32
@@ -134,12 +179,25 @@ impl Layout {
             _ => count.max(8),
         };
         let (y, z) = self.row(g, a);
+        let windows_lanes = matches!(g, WINDOWS_IN | WINDOWS_OUT).then(|| {
+            (0..count)
+                .filter(|&i| a.windows_port(Pin(g, i)).is_some())
+                .fold(0, |mask, i| mask | (1 << i))
+        });
+        let (header, inset) = if windows_lanes.is_some() {
+            (4, 5)
+        } else if Self::compact(g, z - y) {
+            (20, 3)
+        } else {
+            (25, 6)
+        };
         ChannelRow {
             count,
+            windows_lanes,
             columns: i32::from(columns),
             width: self.w - 32,
-            top: y + 25,
-            bottom: z - if matches!(g, 2 | 3) { 32 } else { 6 },
+            top: y + header,
+            bottom: z - if matches!(g, 2 | 3) { 32 } else { inset },
         }
     }
     pub(crate) fn cell(self, p: Pin, a: &App) -> Area {
@@ -317,14 +375,20 @@ impl Layout {
                 &|| !a.switching && a.tab() != id && (a.has_pair(id) || a.live.is_none()),
             );
         }
-        for g in Layout::rows(a).filter(|g| !matches!(g, 6 | 7)) {
+        for g in Layout::rows(a).filter(|&g| !matches!(g, 6 | 7 | WINDOWS_IN | WINDOWS_OUT)) {
             let (y, z) = self.row(g, a);
+            let compact = Self::compact(g, z - y);
+            let (top, bottom) = if compact {
+                (y + 1, y + 19)
+            } else {
+                (y + 2, y + 23)
+            };
             if matches!(g, 4 | 5) && a.preview.is_some() {
                 continue;
             }
             if g != DRIVER_OUT {
                 add(
-                    (w - 302, y + 2, w - 208, y + 23),
+                    (w - 302, top, w - 208, bottom),
                     Master(g),
                     &|| db(a.profile.group_level(g).unwrap()),
                     &always,
@@ -333,7 +397,7 @@ impl Layout {
             for k in 0..2 {
                 let x = w - 202 + 96 * k;
                 add(
-                    (x, y + 2, x + 90, y + 23),
+                    (x, top, x + 90, bottom),
                     Map(g, k as u8),
                     &|| {
                         if k == 0 {
@@ -354,13 +418,13 @@ impl Layout {
                 if g == 4 {
                     let delay = a.delay(4, 0);
                     add(
-                        (w - 441, y + 2, w - 344, y + 23),
+                        (w - 441, top, w - 344, bottom),
                         Delay(4, 0),
                         &|| format!("{delay:.1} ms"),
                         &|| delay.is_finite(),
                     );
                     add(
-                        (w - 340, y + 2, w - 308, y + 23),
+                        (w - 340, top, w - 308, bottom),
                         ResetNetwork,
                         &|| "R".into(),
                         &|| {
@@ -371,7 +435,11 @@ impl Layout {
                     );
                 }
                 add(
-                    (w - 158, y + 28, w - 20, z - 9),
+                    if compact {
+                        (w - 158, y + 20, w - 20, z - 3)
+                    } else {
+                        (w - 158, y + 28, w - 20, z - 9)
+                    },
                     Net(g),
                     &|| {
                         match job {
@@ -411,6 +479,99 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint(id: &str, channels: usize) -> asio_link_host::wasapi::Endpoint {
+        asio_link_host::wasapi::Endpoint {
+            id: id.into(),
+            name: format!("Audio {id}"),
+            channels,
+            rate: 48000,
+        }
+    }
+
+    #[test]
+    fn windows_rows_fit_with_and_without_auxiliary_tabs() {
+        let mut a = App::new();
+        a.channels = 64;
+        a.prefs.inputs = 64;
+        a.prefs.outputs = 64;
+        let l = Layout::for_client(924, 531, 96);
+        assert_eq!(l.row(2, &a), (99, 174));
+        assert_eq!(l.row(3, &a), (370, 446));
+        assert_eq!(l.row(4, &a).0, 486);
+        for inputs in [false, true] {
+            a.windows.inputs[3] = inputs.then(|| endpoint("in", 2));
+            for outputs in [false, true] {
+                a.windows.outputs[3] = outputs.then(|| endpoint("out", 2));
+                for tabs in [false, true] {
+                    a.prefs.network = tabs;
+                    a.prefs.looper = tabs;
+                    a.prefs.net2 = tabs;
+                    let mut bottom = 99;
+                    for g in Layout::rows(&a) {
+                        let (top, end) = l.row(g, &a);
+                        assert_eq!(top, bottom + if g == 4 { 40 } else { 0 });
+                        let (_, y, _, z) = l.cell(Pin(g, 0), &a);
+                        assert!(y >= top && z - y >= 15 && z <= end, "row {g}");
+                        bottom = end;
+                    }
+                    assert_eq!(bottom, l.h - 44);
+                    for (rect, action, _, _) in l.controls(&a) {
+                        assert!(rect.3 > rect.1, "{action:?}");
+                        assert!(!matches!(
+                            action,
+                            Action::Master(WINDOWS_IN | WINDOWS_OUT)
+                                | Action::Map(WINDOWS_IN | WINDOWS_OUT, _)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_pins_and_wires_ignore_empty_slots_and_missing_mono_lanes() {
+        let mut a = App::new();
+        a.channels = 64;
+        a.prefs.inputs = 64;
+        a.prefs.outputs = 64;
+        a.windows.inputs[1] = Some(endpoint("mic", 1));
+        a.windows.inputs[3] = Some(endpoint("stereo", 2));
+        a.windows.outputs[2] = Some(endpoint("speakers", 2));
+        let l = Layout::for_client(924, 531, 96);
+        for group in [WINDOWS_IN, WINDOWS_OUT] {
+            for i in 0..8 {
+                let pin = Pin(group, i);
+                let area = l.cell(pin, &a);
+                let expected = a.windows_port(pin).map(|_| pin);
+                assert_eq!(l.pin(connector(group, area), &a), expected);
+                assert_eq!(l.pin((area.0 - 1, area.1), &a), None);
+            }
+        }
+        for (port, bus) in [
+            (Pin(WINDOWS_IN, 2), Pin(6, 63)),
+            (Pin(WINDOWS_OUT, 5), Pin(7, 63)),
+        ] {
+            let grid = RoutingGrid::new(l, &a);
+            let origin = grid.dot(port);
+            a.begin(l.pin(origin, &a).unwrap(), None, origin);
+            a.drop_at(l.pin(grid.dot(bus), &a));
+            let route = a.selected.unwrap();
+            assert_eq!(ends(route), [port, bus]);
+            assert_eq!(l.wire(origin, &a), Some((route, port)));
+            assert!(grid.endpoints(Route { row: 3, ..route }).is_none());
+            assert!(grid.endpoints(Route { row: 0, ..route }).is_none());
+        }
+        a.prefs.net2 = true;
+        a.preview = Some(8);
+        let grid = RoutingGrid::new(l, &a);
+        let pin = Pin(WINDOWS_IN, 7);
+        assert_eq!(l.pin(grid.dot(pin), &a), Some(pin));
+        assert_eq!(l.pin(grid.dot(Pin(4, 0)), &a), None);
+        crate::view::meter_cells(&a, l, [u64::MAX; 12], |area| {
+            assert!(!inside(grid.dot(pin), area));
+        });
+    }
 
     #[test]
     fn hit_testing_matches_drawn_channels_including_gutters() {

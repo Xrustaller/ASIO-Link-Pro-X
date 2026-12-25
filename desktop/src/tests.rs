@@ -1,6 +1,7 @@
 mod render;
 mod session;
 mod tabs;
+mod windows_audio;
 use render::*;
 pub(crate) use render::{capture, preview};
 mod recording_tests;

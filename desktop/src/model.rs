@@ -1,5 +1,6 @@
 mod document;
 mod edit;
+mod windows_audio;
 
 use asio_link_core::oas::{Profile, Route};
 use asio_link_host::{
@@ -11,7 +12,9 @@ use std::path::{Path, PathBuf};
 use windows::core::GUID;
 const UNDO_LIMIT: usize = 20;
 pub use asio_link_core::oas::{DRIVER_OUT, PROFILE_SIZE, RECORD_SIZE as SIZE};
-pub const ROWS: [u32; 8] = [2, 1, 6, 7, DRIVER_OUT, 3, 4, 5];
+use asio_link_host::wasapi::Config as WindowsAudio;
+pub use asio_link_host::wasapi::{WINDOWS_IN, WINDOWS_OUT};
+pub const ROWS: [u32; 10] = [2, 1, WINDOWS_IN, 6, 7, WINDOWS_OUT, DRIVER_OUT, 3, 4, 5];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pin(pub u32, pub u8);
 impl Pin {
@@ -19,7 +22,7 @@ impl Pin {
         self.0 == 6 || self.0 == 7
     }
     fn input(self) -> bool {
-        matches!(self.0, 1 | 2 | 4)
+        matches!(self.0, 1 | 2 | 4 | WINDOWS_IN)
     }
 }
 pub fn ends(r: Route) -> [Pin; 2] {
@@ -64,6 +67,9 @@ pub struct App {
     pub knob: Option<Knob>,
     pub prefs: crate::tool::Prefs,
     pub profile: Profile,
+    pub windows: WindowsAudio,
+    pub(crate) windows_names: crate::endpoint_names::WindowsNames,
+    pub(crate) saved_windows: WindowsAudio,
     pub routes: Vec<Route>,
     pub selected: Option<Route>,
     pub drag: Option<Drag>,
@@ -97,7 +103,7 @@ pub struct App {
     extra: Vec<u8>,
     pub rack: u8,
     saved_session: Option<SavedSession>,
-    pub undo: VecDeque<(u8, Vec<u8>)>,
+    pub undo: VecDeque<(u8, Vec<u8>, WindowsAudio)>,
     pub note: String,
 }
 pub(crate) fn empty_profile() -> Profile {
@@ -148,6 +154,9 @@ impl App {
             daw: None,
             prefs: Default::default(),
             saved: profile.bytes().to_vec(),
+            windows: WindowsAudio::default(),
+            windows_names: Default::default(),
+            saved_windows: WindowsAudio::default(),
             extra: Vec::new(),
             rack: 4,
             saved_session: None,
@@ -250,10 +259,10 @@ impl App {
             .chain(self.other_routes.iter().copied())
     }
     pub fn available_routes(&self) -> impl Iterator<Item = Route> + '_ {
-        self.routes
-            .iter()
-            .copied()
-            .filter(|r| r.group != DRIVER_OUT || ends(*r).iter().all(|p| p.1 < self.count(p.0)))
+        self.routes.iter().copied().filter(|r| {
+            !matches!(r.group, DRIVER_OUT | WINDOWS_IN | WINDOWS_OUT)
+                || ends(*r).iter().all(|p| self.has_pin(*p))
+        })
     }
     pub fn wdm_width(&self) -> u8 {
         self.live
@@ -264,6 +273,7 @@ impl App {
     pub fn count(&self, g: u32) -> u8 {
         let cfg = self.prefs.config(self.channels);
         match g {
+            WINDOWS_IN | WINDOWS_OUT => self.windows_count(g),
             1 => self
                 .live
                 .as_ref()
@@ -332,6 +342,7 @@ impl App {
         self.selected = None;
         self.hover_pin = None;
         self.routes = self.profile.routes().collect();
+        self.routes.extend_from_slice(&self.windows.routes);
         if self.profile.legacy_outputs() {
             // Keep the entire diagonal available across driver/width changes.
             self.routes.extend((0..64).map(|i| Route {

@@ -21,6 +21,7 @@ impl Live {
     // Until the host accepts the format and the invitation is published,
     // dropping the policy must still restore the original Windows formats.
     pub(crate) fn confirm_start(&mut self, a: &App, persist: bool) -> Result<(), String> {
+        self.set_windows(&a.windows)?;
         daw::publish(a, self, persist)?;
         if let Some(policy) = &mut self.policy {
             policy.commit();

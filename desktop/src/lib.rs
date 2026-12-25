@@ -19,6 +19,7 @@ mod tray;
 mod updates;
 mod vad_version;
 mod view;
+mod windows_store;
 use model::*;
 use std::{cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use view::*;
@@ -98,6 +99,11 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         return LRESULT(0);
     }
     match msg {
+        WM_TIMER if wp.0 == endpoint_names::WINDOWS_TIMER => {
+            if endpoint_names::refresh_windows(win) {
+                redraw()
+            }
+        }
         WM_TIMER if wp.0 == endpoint_names::TIMER => {
             if app(|a| {
                 // A profile or rack change can clear the hover without WM_MOUSELEAVE.
@@ -127,7 +133,10 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 },
             );
         }
-        WM_PAINT => paint(win),
+        WM_PAINT => {
+            endpoint_names::sync_windows_timer(win);
+            paint(win)
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
             live::sync_timer(win);

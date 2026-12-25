@@ -35,7 +35,7 @@ const KS_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x233164c8_1b2c_4c7d_bc68_b671687a2567),
     pid: 1,
 };
-const ADAPTER: PROPERTYKEY = PROPERTYKEY {
+pub(crate) const ADAPTER: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
     pid: 6,
 };
@@ -45,7 +45,10 @@ pub fn wave_index(path: &str) -> Option<usize> {
     let n = leaf.strip_prefix("wave")?.parse::<usize>().ok()?;
     (1..=16).contains(&n).then(|| n - 1)
 }
-unsafe fn property(store: &IPropertyStore, key: &PROPERTYKEY) -> windows::core::Result<String> {
+pub(crate) unsafe fn property(
+    store: &IPropertyStore,
+    key: &PROPERTYKEY,
+) -> windows::core::Result<String> {
     let mut v = store.GetValue(key)?;
     let p = PropVariantToStringAlloc(&v);
     let _ = PropVariantClear(&mut v);
@@ -54,10 +57,10 @@ unsafe fn property(store: &IPropertyStore, key: &PROPERTYKEY) -> windows::core::
     CoTaskMemFree(Some(p.0.cast()));
     Ok(name?)
 }
-fn is_vad_adapter(name: &str) -> bool {
+pub(crate) fn is_vad_adapter(name: &str) -> bool {
     name.eq_ignore_ascii_case("ASIOVADPRO Driver")
 }
-unsafe fn device_id(d: &IMMDevice) -> windows::core::Result<String> {
+pub(crate) unsafe fn device_id(d: &IMMDevice) -> windows::core::Result<String> {
     let p = d.GetId()?;
     let id = p.to_string();
     CoTaskMemFree(Some(p.0.cast()));
@@ -100,7 +103,7 @@ struct State {
     empty: AtomicU64,
 }
 
-fn event(manual: bool) -> windows::core::Result<OwnedHandle> {
+pub(crate) fn event(manual: bool) -> windows::core::Result<OwnedHandle> {
     unsafe {
         Ok(OwnedHandle::from_raw_handle(
             CreateEventW(None, manual, false, PCWSTR::null())?.0,

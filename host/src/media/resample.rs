@@ -14,7 +14,7 @@ impl Drop for Lane {
         unsafe { network_delete(self.0.as_ptr()) }
     }
 }
-pub(super) struct Bank {
+pub(crate) struct Bank {
     lanes: Vec<Lane>,
     work: Vec<f64>,
     nominal: f64,
@@ -103,8 +103,20 @@ impl Bank {
         self.lanes.is_empty()
     }
     pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> io::Result<()> {
-        let frames = input.len() / 16;
-        if frames == 0 || frames * 16 != input.len() {
+        // NETWORK always exchanges complete 16-channel racks.
+        self.process_planar(input, out, 16)
+    }
+    pub(crate) fn process_planar(
+        &mut self,
+        input: &[f64],
+        out: &mut Vec<f64>,
+        width: usize,
+    ) -> io::Result<()> {
+        if !(1..=16).contains(&width) || width < self.lanes.len() {
+            return Err(bad());
+        }
+        let frames = input.len() / width;
+        if frames == 0 || frames * width != input.len() {
             return Err(bad());
         }
         out.clear();
@@ -141,9 +153,8 @@ impl Bank {
                 return Err(bad());
             }
         }
-        // The ASIO rack is always 16 channels, independent of the wire format.
-        if self.lanes.len() < 16 {
-            out.resize(expected.unwrap_or(0) * 16, 0.);
+        if self.lanes.len() < width {
+            out.resize(expected.unwrap_or(0) * width, 0.);
         }
         Ok(())
     }

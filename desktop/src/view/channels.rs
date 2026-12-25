@@ -13,6 +13,8 @@ pub fn name(g: u32, rack: u8) -> &'static str {
         5 => "NETWORK OUT",
         6 => "ASIO HOST IN",
         7 => "ASIO HOST OUT",
+        WINDOWS_IN => "WINDOWS IN",
+        WINDOWS_OUT => "WINDOWS OUT",
         DRIVER_OUT => "ASIO DRIVER OUT",
         _ => unreachable!(),
     }
@@ -46,7 +48,9 @@ impl WdmChannel {
 
 pub(crate) fn pin_text(Pin(group, index): Pin, rack: u8, width: u8) -> String {
     let title = name(group, rack);
-    if matches!(group, 2 | 3) {
+    if matches!(group, WINDOWS_IN | WINDOWS_OUT) {
+        format!("{title} {}", WdmChannel::new(index, 2).label())
+    } else if matches!(group, 2 | 3) {
         format!("{title} {}", WdmChannel::new(index, width).label())
     } else {
         format!("{title} {:02}", index + 1)
@@ -57,8 +61,8 @@ pub(crate) fn route_text(r: Route, rack: u8, width: u8) -> String {
     // OAS stores the rack end first even when it receives the signal.
     let [rack_pin, bus] = ends(r);
     let (from, to) = match r.group {
-        1 | 2 | 4 => (rack_pin, bus),
-        3 | 5 | DRIVER_OUT => (bus, rack_pin),
+        1 | 2 | 4 | WINDOWS_IN => (rack_pin, bus),
+        3 | 5 | DRIVER_OUT | WINDOWS_OUT => (bus, rack_pin),
         _ => unreachable!(),
     };
     format!(
@@ -142,6 +146,14 @@ mod tests {
                 format!("{host} → ASIOVADPRO MIX OUT 01 · {channel} 1")
             );
             assert_eq!(text(DRIVER_OUT, 4), format!("{host} → ASIO DRIVER OUT 01"));
+            assert_eq!(
+                text(WINDOWS_IN, 4),
+                format!("WINDOWS IN 01 · {channel} 1 → {host}")
+            );
+            assert_eq!(
+                text(WINDOWS_OUT, 4),
+                format!("{host} → WINDOWS OUT 01 · {channel} 1")
+            );
             for (rack, title) in [(4, "NETWORK"), (6, "LOOPER"), (8, "NETWORK 2")] {
                 assert_eq!(text(4, rack), format!("{title} IN 01 → {host}"));
                 assert_eq!(text(5, rack), format!("{host} → {title} OUT 01"));

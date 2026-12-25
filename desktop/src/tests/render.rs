@@ -318,7 +318,7 @@ fn undo_keeps_last_twenty_changes() {
         a.turn(-3);
         a.finish_turn(false);
     }
-    let bytes: usize = a.undo.iter().map(|(_, snapshot)| snapshot.len()).sum();
+    let bytes: usize = a.undo.iter().map(|(_, snapshot, _)| snapshot.len()).sum();
     assert_eq!(bytes, 20 * 6 * SIZE); // five legacy groups plus hardware outputs
     assert_eq!(a.undo.len(), 20);
     for snapshot in expected.iter().rev() {
@@ -458,6 +458,42 @@ pub(super) unsafe fn channel_indicators(win: HWND) {
             }
             a.preview = preview;
             a.prefs.net2 = net2;
+
+            // Draw cached endpoint data only. This fixture never opens WASAPI.
+            use asio_link_host::wasapi::{Endpoint, PortStatus};
+            let ports = std::mem::take(&mut a.windows);
+            let status = std::mem::take(&mut a.live.as_mut().unwrap().windows_status);
+            let hovered = a.hover_pin;
+            a.windows.inputs[3] = Some(Endpoint {
+                id: "capture".into(),
+                name: "USB microphone".into(),
+                channels: 2,
+                rate: 48000,
+            });
+            a.windows.outputs[0] = Some(Endpoint {
+                id: "playback".into(),
+                name: "Headphones".into(),
+                channels: 2,
+                rate: 44100,
+            });
+            a.live.as_mut().unwrap().windows_status.inputs[3] = PortStatus {
+                online: true,
+                channels: 2,
+                rate: 48000,
+                latency_ms: 12,
+                drops: 3,
+                peaks: [1.25, 0.5],
+            };
+            a.hover_pin = Some(Pin(WINDOWS_IN, 7));
+            assert!(PeakHint::read(a, std::time::Instant::now()).is_some());
+            draw(dc, layout, a);
+            assert!(contains(a, Pin(WINDOWS_IN, 6), 0xff394d));
+            assert!(contains(a, Pin(WINDOWS_IN, 7), 0x69ea9f));
+            assert!(!contains(a, Pin(WINDOWS_IN, 7), 0xff394d));
+            assert!(contains(a, Pin(WINDOWS_OUT, 0), 0xff5264));
+            a.hover_pin = hovered;
+            a.live.as_mut().unwrap().windows_status = status;
+            a.windows = ports;
         })
     });
     if let Some(path) = std::env::var_os("ASIO_INDICATORS") {

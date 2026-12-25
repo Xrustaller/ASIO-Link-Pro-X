@@ -1,5 +1,6 @@
 mod clients;
 mod tools;
+mod windows_audio;
 use clients::clients;
 #[cfg(test)]
 pub(crate) use tools::check_tools;
@@ -291,7 +292,7 @@ fn module_status(a: &App) -> String {
         Some(_) => state(true),
         None => state(false),
     };
-    format!(
+    let mut report = format!(
         "ASIO     {}\nWDM     {}\n{}     {}\nLOOPER     {}\n\
          NETWORK IN / OUT     {} / {}\nNETWORK 2 IN / OUT     {} / {}\nFLAC     {}",
         state(l.started),
@@ -304,7 +305,23 @@ fn module_status(a: &App) -> String {
         job(3),
         job(4),
         job(0)
-    )
+    );
+    for (input, ports, title) in [
+        (true, &a.windows.inputs, tr!(WINDOWS_MIC)),
+        (false, &a.windows.outputs, tr!(WINDOWS_SPEAKER)),
+    ] {
+        for (i, endpoint) in ports.iter().enumerate() {
+            let Some(endpoint) = endpoint else { continue };
+            if let Some(reason) = l.stream().windows_failure(input, i) {
+                report.push_str(&format!(
+                    "\n{title} {} · {} · {reason}",
+                    i + 1,
+                    endpoint.name
+                ));
+            }
+        }
+    }
+    report
 }
 
 pub unsafe fn handle(win: HWND, act: Action) {
@@ -335,6 +352,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
                 }
                 Some(Rack(id)) if app(|a| a.live.is_none()) => app(|a| a.show_pair(id)),
                 Some(WindowsSound) => sound_panel(),
+                Some(WindowsAudio) => windows_audio::choose_device(win),
                 Some(AsioPanel) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),
                 Some(Clients) => clients(win),
                 Some(Looper) => extra(win, false),

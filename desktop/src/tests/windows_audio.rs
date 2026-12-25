@@ -1,0 +1,210 @@
+use super::*;
+use asio_link_host::wasapi::{self, Endpoint, PortStatus, SLOTS};
+
+fn device(id: &str, channels: usize) -> Endpoint {
+    Endpoint {
+        id: id.into(),
+        name: format!("USB · {id}"),
+        channels,
+        rate: 48000,
+    }
+}
+
+fn connect(a: &mut App, from: Pin, to: Pin) {
+    a.begin(from, None, (1, 1));
+    a.drop_at(Some(to));
+}
+
+#[test]
+fn windows_routing_keeps_slot_identity_and_the_feed_when_monitoring() {
+    let mut a = App::new();
+    let empty = a.encode(false).unwrap();
+    for i in 0..SLOTS {
+        a.assign_windows(WINDOWS_IN, i, Some(device(&format!("mic-{i}"), 1)))
+            .unwrap();
+        a.assign_windows(WINDOWS_OUT, i, Some(device(&format!("out-{i}"), 2)))
+            .unwrap();
+    }
+    assert!(a.dirty() && a.routes.is_empty());
+    assert!(a
+        .assign_windows(WINDOWS_IN, 0, Some(device("mic-2", 1)))
+        .is_err());
+    assert!(a.assign_windows(WINDOWS_OUT, SLOTS, None).is_err());
+    let mic = Pin(WINDOWS_IN, 6);
+    let monitor = Pin(WINDOWS_OUT, 7);
+    connect(&mut a, Pin(WINDOWS_IN, 7), Pin(6, 0));
+    assert!(a.routes.is_empty());
+    connect(&mut a, mic, Pin(6, 14));
+    a.edit(120);
+    connect(&mut a, mic, monitor);
+    connect(&mut a, Pin(7, 15), Pin(WINDOWS_OUT, 6));
+    let before = a.windows.clone();
+    assert_eq!(a.routes.len(), 3);
+    assert_eq!(a.routes[0].level, 120);
+    assert_eq!(ends(a.routes[1]), [monitor, Pin(6, 14)]);
+    assert_eq!(a.routes[1].level, 256);
+    assert_eq!(ends(a.routes[2]), [Pin(WINDOWS_OUT, 6), Pin(7, 15)]);
+    assert_eq!(a.encode(false).unwrap(), empty);
+    a.assign_windows(WINDOWS_IN, 0, None).unwrap();
+    assert!(a.windows_port(Pin(WINDOWS_IN, 0)).is_none());
+    assert_eq!(a.windows_port(mic).unwrap().id, "mic-3");
+    assert_eq!(a.routes.len(), 3);
+    a.undo();
+    a.assign_windows(WINDOWS_OUT, 3, Some(device("replacement", 2)))
+        .unwrap();
+    assert_eq!(a.routes.len(), 1);
+    a.undo();
+    assert_eq!(a.windows, before);
+    let cable = a.routes[1];
+    a.begin(monitor, Some(cable), (4, 4));
+    a.drop_at(Some(Pin(DRIVER_OUT, 1)));
+    assert_eq!(a.windows.routes.len(), 2);
+    assert_eq!(a.profile.routes().next().unwrap().group, DRIVER_OUT);
+    a.undo();
+    assert_eq!(a.windows, before);
+    assert_eq!(a.encode(false).unwrap(), empty);
+    a.selected = Some(cable);
+    a.edit(-1);
+    assert_eq!(a.windows.routes.len(), 2);
+    a.undo();
+    assert_eq!(a.windows, before);
+}
+
+#[test]
+fn windows_failed_save_as_releases_the_new_name_and_preserves_the_original() {
+    let path = std::env::temp_dir().join(format!("{:?}.oas", windows::core::GUID::new().unwrap()));
+    let mut a = App::new();
+    a.windows.inputs[0] = Some(device("invalid\0id", 1));
+    assert!(a.save_copy(&path).is_err());
+    assert!(!path.exists());
+    assert!(a.path.is_none() && a.dirty());
+    a.windows.inputs[0] = None;
+    a.save_copy(&path).unwrap();
+    assert!(a.save_copy(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), a.encode(false).unwrap());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn windows_bindings_are_local_revision_checked_and_do_not_change_oas_or_alp() {
+    use std::fs;
+    for ext in ["oas", "alp"] {
+        let path =
+            std::env::temp_dir().join(format!("{:?}.{ext}", windows::core::GUID::new().unwrap()));
+        let copy = path.with_extension(format!("copy.{ext}"));
+        let mut a = App::new();
+        a.driver = Some(windows::core::GUID::new().unwrap());
+        a.save_copy(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut b = App::new();
+        b.load(&path).unwrap();
+        a.assign_windows(WINDOWS_IN, 3, Some(device("микрофон", 1)))
+            .unwrap();
+        a.assign_windows(WINDOWS_OUT, 2, Some(device("наушники", 2)))
+            .unwrap();
+        connect(&mut a, Pin(WINDOWS_IN, 6), Pin(6, 0));
+        connect(&mut a, Pin(7, 0), Pin(WINDOWS_OUT, 4));
+        a.save_current().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!a.dirty());
+        b.assign_windows(WINDOWS_IN, 0, Some(device("mic", 1)))
+            .unwrap();
+        assert!(b.save_current().is_err());
+        b.load(&path).unwrap();
+        assert_eq!(a.windows, b.windows);
+        assert_eq!(a.routes, b.routes);
+        assert!(!b.dirty());
+        fs::copy(&path, &copy).unwrap();
+        b.load(&copy).unwrap();
+        assert!(b.routes.is_empty() && b.windows == wasapi::Config::default());
+        fs::remove_file(&copy).unwrap();
+        a.save_copy(&copy).unwrap();
+        b.load(&copy).unwrap();
+        assert_eq!(a.windows, b.windows);
+        b.parameter(2, Some(0), 5.);
+        b.save_current().unwrap();
+        a.load(&copy).unwrap();
+        assert_eq!(a.windows, b.windows);
+        fs::write(&copy, &original).unwrap();
+        b.load(&copy).unwrap();
+        assert!(b.routes.is_empty());
+        for p in [&copy, &path] {
+            crate::windows_store::save(p, &original, &Default::default()).unwrap();
+            fs::remove_file(p).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "read-only Windows endpoint inventory, no activation or recording"]
+fn windows_inventory() {
+    for input in [true, false] {
+        let ports = wasapi::list(input).unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        for p in &ports {
+            assert!(ids.insert(&p.id) && !p.id.is_empty());
+            assert!((1..=2).contains(&p.channels) && !p.name.is_empty());
+        }
+        println!(
+            "{}: {} endpoints, {} mono, {} stereo",
+            if input { "capture" } else { "render" },
+            ports.len(),
+            ports.iter().filter(|p| p.channels == 1).count(),
+            ports.iter().filter(|p| p.channels == 2).count()
+        );
+    }
+}
+
+#[test]
+#[ignore = "render four synthetic input and output slots without opening devices"]
+fn windows_preview() {
+    let Some(path) = std::env::var_os("ASIO_PREVIEW") else {
+        return;
+    };
+    let mut a = App::new();
+    for (i, (mic, output)) in [
+        ("USB Microphone", "Headphones"),
+        ("Wireless Headset", "HDMI Monitor"),
+        ("Line In", "Studio USB"),
+        ("Streaming Mic", "Speakers"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        a.assign_windows(WINDOWS_IN, i, Some(device(mic, if i == 2 { 2 } else { 1 })))
+            .unwrap();
+        a.assign_windows(WINDOWS_OUT, i, Some(device(output, 2)))
+            .unwrap();
+        connect(&mut a, Pin(WINDOWS_IN, i as u8 * 2), Pin(6, i as u8 * 8));
+        connect(&mut a, Pin(7, i as u8 * 8), Pin(WINDOWS_OUT, i as u8 * 2));
+        connect(
+            &mut a,
+            Pin(7, i as u8 * 8 + 1),
+            Pin(WINDOWS_OUT, i as u8 * 2 + 1),
+        );
+    }
+    let mut live = live::Live::simulated(a.profile.clone());
+    for i in 0..SLOTS {
+        let mut status = PortStatus {
+            online: true,
+            channels: 2,
+            rate: 48000,
+            latency_ms: 33,
+            drops: 0,
+            peaks: [0.24 + 0.12 * i as f32, 0.18 + 0.14 * i as f32],
+        };
+        live.windows_status.outputs[i] = status;
+        status.channels = a.windows.inputs[i].as_ref().unwrap().channels;
+        live.windows_status.inputs[i] = status;
+    }
+    a.live = Some(live);
+    a.selected = None;
+    a.prefs.network = true;
+    STATE.with(|s| *s.borrow_mut() = Some(a));
+    unsafe {
+        let win = create_window().unwrap();
+        preview(win, PathBuf::from(path));
+        DestroyWindow(win).unwrap();
+    }
+    STATE.with(|s| *s.borrow_mut() = None);
+}

@@ -164,6 +164,8 @@ fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
 
 impl App {
     pub fn clear_document(&mut self) {
+        self.windows = WindowsAudio::default();
+        self.saved_windows = WindowsAudio::default();
         self.path = None;
         self.saved_session = None;
         self.profile = empty_profile();
@@ -204,7 +206,8 @@ impl App {
             // Only a concrete replacement changes the driver in that session.
             let picking_driver = self.daw.is_some() && self.driver.is_none();
             self.channels != s.channels || (!picking_driver && self.driver != Some(s.id))
-        }) || !self.matches_saved()
+        }) || self.windows != self.saved_windows
+            || !self.matches_saved()
     }
 
     fn matches_saved(&self) -> bool {
@@ -241,6 +244,13 @@ impl App {
     }
     // Commit the audio graph before publishing a new document or changing the recent list.
     pub(super) fn apply_document(&mut self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
+        self.check_document(profile, extra)?;
+        if let Some(live) = &mut self.live {
+            live.switch_profile(profile)?;
+        }
+        Ok(())
+    }
+    pub(super) fn check_document(&self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
         let Some(l) = &self.live else { return Ok(()) };
         if (l.looping || l.jobs[3..].iter().any(Option::is_some)) && extra != self.extra {
             return Err(asio_link_host::tr!(STOP_LOOPER_AND_NETWORK_2_BEFORE_CHANGING).into());
@@ -261,7 +271,7 @@ impl App {
                 return Err(asio_link_host::tr!(DISCONNECT_THE_NETWORK_STREAM_FIRST).into());
             }
         }
-        self.live.as_mut().unwrap().switch_profile(profile)
+        Ok(())
     }
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
         let len = path.metadata().map_err(|e| e.to_string())?.len();
@@ -271,6 +281,7 @@ impl App {
             return Err(asio_link_host::tr!(SELECT_AN_OAS_PROFILE_OR_ALP_SESSION).into());
         }
         let b = std::fs::read(path).map_err(|e| e.to_string())?;
+        let windows = crate::windows_store::load(path, &b).map_err(|e| e.to_string())?;
         let alp = Preset::supports_length(b.len());
         let (p, session) = if alp {
             let s =
@@ -279,7 +290,7 @@ impl App {
                 if self.driver != Some(s.id) || self.channels != s.channels {
                     return Err(asio_link_host::tr!(STOP_ASIO_TO_CHANGE_DRIVERS_OR_CHANNELS).into());
                 }
-                self.apply_document(&s.profile, &[])?;
+                self.apply_mix(&s.profile, &[], &windows)?;
             } else {
                 self.driver = Some(s.id);
                 self.channels = s.channels;
@@ -298,11 +309,13 @@ impl App {
         } else {
             let doc = asio_link_core::oas::Document::parse(b)
                 .map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE))?;
-            self.apply_document(&doc.main, &doc.extra)?;
+            self.apply_mix(&doc.main, &doc.extra, &windows)?;
             self.extra = doc.extra;
             (doc.main, None)
         };
         self.saved_session = session;
+        self.saved_windows = windows.clone();
+        self.windows = windows;
         self.rack = 4;
         self.saved = self.canonical(p.bytes());
         self.profile = p;
@@ -360,7 +373,11 @@ impl App {
         } else {
             self.encode(ext == "alp")?
         };
-        crate::profiles::create(path, &data).map_err(|e| {
+        let blank = WindowsAudio::default();
+        crate::profiles::create_with(path, &data, || {
+            crate::windows_store::save(path, &data, if empty { &blank } else { &self.windows })
+        })
+        .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 asio_link_host::tr!(FILE_ALREADY_EXISTS).to_string()
             } else {
@@ -398,7 +415,10 @@ impl App {
         } else {
             disk == self.saved
         };
-        if !unchanged {
+        if !unchanged
+            || crate::windows_store::load(path, &disk).map_err(|e| e.to_string())?
+                != self.saved_windows
+        {
             return Err(asio_link_host::tr!(FILE_CHANGED_ON_DISK_SAVE_A_COPY).into());
         }
         // All legacy documents have an odd number of records. The versioned
@@ -406,7 +426,8 @@ impl App {
         if !self.profile.legacy_outputs() && !(self.saved.len() / SIZE).is_multiple_of(2) {
             crate::profiles::backup_legacy(path, &disk).map_err(|e| e.to_string())?;
         }
-        crate::profiles::replace(path, &data).map_err(|e| e.to_string())?;
+        crate::windows_store::replace(path, &disk, &data, &self.windows)
+            .map_err(|e| e.to_string())?;
         drop(current);
         self.remember_write(data, self.saved_session.is_some());
         self.note.clear();
@@ -415,6 +436,7 @@ impl App {
 
     // Retain exactly what was written, including the original GUID spelling.
     fn remember_write(&mut self, mut data: Vec<u8>, alp: bool) {
+        self.saved_windows = self.windows.clone();
         self.saved_session = alp.then(|| {
             let session = SavedSession {
                 id: self.driver.expect("encoded ALP requires a driver"),

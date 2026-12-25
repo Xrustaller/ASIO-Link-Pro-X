@@ -45,10 +45,14 @@ fn setting(name: &str, host: bool) -> bool {
             | "Updates.txt"
             | "RecordingFolder.bin"
     ) || name
-        .strip_prefix("Client-")
+        .strip_prefix("WindowsAudio-")
         .and_then(|s| s.strip_suffix(".bin"))
-        .and_then(|s| s.split_once('-'))
-        .is_some_and(|(key, id)| host_key(key) && driver_key(id))
+        .is_some_and(host_key)
+        || name
+            .strip_prefix("Client-")
+            .and_then(|s| s.strip_suffix(".bin"))
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(key, id)| host_key(key) && driver_key(id))
 }
 
 fn collect(root: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {

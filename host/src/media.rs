@@ -14,7 +14,7 @@ mod flac;
 #[cfg(test)]
 mod looper_tests;
 pub mod net;
-mod resample;
+pub(crate) mod resample;
 pub struct Sender {
     free: Receiver<Vec<f64>>,
     ready: SyncSender<Vec<f64>>,

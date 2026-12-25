@@ -59,8 +59,8 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         resume: false,
         pending: None,
     });
-    tool::load(a, false);
-    profiles::startup(a, None, false);
+    let auto = tool::load(a, false);
+    profiles::startup(a, None, auto);
     Ok(restore_selected(a, saved_driver(a)))
 }
 pub fn direct(width: usize) -> Document {
