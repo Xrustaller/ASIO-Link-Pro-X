@@ -69,7 +69,7 @@ pub struct Monitor {
     pub failed_writes: u64,
     pub mix_mismatched_hz: [Option<u32>; 16],
     pub invalid_formats: u64,
-    /// Rate mismatch on the last completed read, indexed by speaker group.
+    /// Rate mismatch on the current SPEAKERS block, indexed by speaker group.
     pub mismatched_hz: [Option<u32>; 16],
 }
 pub struct Bus {
@@ -281,6 +281,12 @@ impl Bus {
         self.packet.audio().fill(0);
         let outcome = self.request(false, timestamp, send)?;
         if outcome != Outcome::Complete {
+            // A skipped or failed read ends the current SPEAKERS run. MIX can
+            // still write this block using its last negotiated formats.
+            self.monitor.mismatched_hz.fill(None);
+            for run in &mut self.monitor.runs[..self.packet.devices] {
+                run.observe(false, &[], self.frames);
+            }
             if outcome != Outcome::Deferred {
                 self.monitor.failed_reads += 1;
             }

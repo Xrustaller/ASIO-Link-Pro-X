@@ -586,6 +586,67 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
 }
 
 #[test]
+fn interrupted_speakers_clear_live_status_and_restart_onset_without_losing_mix() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        for (outcome, code) in [
+            (Outcome::Deferred, 3),
+            (Outcome::Failed, 0x80000064),
+            (Outcome::Short, 0x80000065),
+            (Outcome::Reported(1), 0x80000066),
+        ] {
+            let mut bus = mic_bus_for(false, layout);
+            bus.shared_speakers(true);
+            transfer(&mut bus, Direction::Read, |b| {
+                pcm_reply(b, devices, 2);
+                let hz = 0x24c + 18 + 4;
+                b[hz..hz + 4].copy_from_slice(&44100u32.to_le_bytes());
+                Some(RESPONSE)
+            });
+            let before = bus.monitor();
+            assert!(before.runs[0].running);
+            assert_eq!(before.mismatched_hz[1], Some(44100));
+
+            // Removing the final shared client leaves only the local MIX route.
+            let deferred = outcome == Outcome::Deferred;
+            bus.shared_speakers(!deferred);
+            for block in 1..=2 {
+                let result = transfer(&mut bus, Direction::Read, |b| match outcome {
+                    Outcome::Failed => None,
+                    Outcome::Short => Some(RESPONSE - 1),
+                    Outcome::Reported(_) => reported(b),
+                    _ => unreachable!(),
+                });
+                assert_eq!(result, outcome);
+                let m = bus.monitor();
+                assert_eq!(m.streams[0][1].code, code);
+                assert_eq!(m.mismatched_hz[1], None, "{layout:?} {outcome:?}");
+                assert!(!m.runs[0].running);
+                assert_eq!(m.runs[0].silent_runs, 1);
+                assert_eq!(m.failed_reads, if deferred { 0 } else { block });
+
+                let mut driver = [0.; 128];
+                driver[16] = 0.5;
+                bus.write(&[0.; 128], &driver, block, |b| pcm_reply(b, devices, 2))
+                    .unwrap();
+                assert_eq!(bus.capture_samples()[8], 0.5);
+            }
+            bus.shared_speakers(true);
+            transfer(&mut bus, Direction::Read, |b| {
+                b[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
+                pcm_reply(b, devices, 2)
+            });
+            let resumed = bus.monitor().runs[0];
+            assert_eq!(resumed.starts, 2);
+            assert_eq!(resumed.first, Some(0));
+        }
+    }
+}
+
+#[test]
 fn clock_reset_is_latched_and_transient_errors_are_not_disconnects() {
     let mut bus = mic_bus(true);
     let mut input = vec![0.; 32 * 4];
