@@ -25,24 +25,50 @@ pub fn backup_legacy(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut name = path.as_os_str().to_owned();
     name.push(".bak");
     let mut backup = PathBuf::from(name);
-    let mut file = match fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&backup)
-    {
+    match create(&backup, bytes) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             backup.set_extension(format!("{:?}.bak", GUID::new().map_err(io::Error::other)?));
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&backup)?
+            create(&backup, bytes)
         }
-        result => result?,
-    };
-    file.write_all(bytes)?;
-    file.sync_all()
+        result => result,
+    }
 }
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(
+        path,
+        |file| file.write_all(bytes),
+        |tmp| fs::rename(tmp, path),
+    )
+}
+pub fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    if name.encode_wide().any(|c| c == 0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    stage(
+        path,
+        |file| file.write_all(bytes),
+        |tmp| {
+            // MoveFileW never replaces a competing save. Resolve the common
+            // directory once, including Windows' extended prefix for long paths.
+            let from = fs::canonicalize(tmp)?;
+            let to = from.with_file_name(name);
+            unsafe {
+                MoveFileW(
+                    &HSTRING::from(from.as_os_str()),
+                    &HSTRING::from(to.as_os_str()),
+                )?;
+            }
+            Ok(())
+        },
+    )
+}
+fn stage(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".asio-{:?}.tmp",
         GUID::new().map_err(io::Error::other)?
@@ -51,9 +77,9 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .create_new(true)
         .write(true)
         .open(&tmp)?;
-    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    let result = write(&mut f).and_then(|_| f.sync_all());
     drop(f);
-    let result = result.and_then(|_| fs::rename(&tmp, path));
+    let result = result.and_then(|_| publish(&tmp));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
@@ -377,6 +403,38 @@ pub fn roundtrip() {
     fs::remove_file(key).unwrap();
     fs::remove_dir(root.join("Другая папка")).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn failed_writes_do_not_publish_partial_profiles_or_overwrite_backups() {
+    let dir = std::env::temp_dir().join(format!("asio-{:?}", GUID::new().unwrap()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("Карта.oas");
+    let failed = stage(
+        &path,
+        |file| {
+            file.write_all(b"partial")?;
+            assert!(!path.exists());
+            Err(io::ErrorKind::StorageFull.into())
+        },
+        |_| panic!("incomplete file published"),
+    );
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    create(&path, b"saved").unwrap();
+    assert_eq!(
+        create(&path, b"conflict").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+    backup_legacy(&path, b"first").unwrap();
+    backup_legacy(&path, b"next").unwrap();
+    assert_eq!(fs::read(path.with_extension("oas.bak")).unwrap(), b"first");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    for entry in fs::read_dir(&dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
 }
 
 #[test]

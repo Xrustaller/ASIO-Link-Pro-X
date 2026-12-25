@@ -360,21 +360,13 @@ impl App {
         } else {
             self.encode(ext == "alp")?
         };
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    asio_link_host::tr!(FILE_ALREADY_EXISTS).to_string()
-                } else {
-                    e.to_string()
-                }
-            })?;
-        f.write_all(&data)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| e.to_string())?;
+        crate::profiles::create(path, &data).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                asio_link_host::tr!(FILE_ALREADY_EXISTS).to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
         if empty {
             self.clear_document();
         }
