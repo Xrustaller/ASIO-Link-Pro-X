@@ -839,6 +839,7 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
         assert_eq!(l.activity.daw_progress, Some((0, 0)));
     });
     click_reset(win, Action::ResetAsio, false);
+    let selected = app(|a| a.live.as_ref().unwrap().clients[0].key);
     let mut old = client();
     app(|a| {
         let l = a.live.as_mut().unwrap();
@@ -905,6 +906,13 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
     assert_eq!(next.take_notices(), 8);
     assert!(old.is_closed());
     assert_eq!(old.take_notices(), 0);
+    // The confirmation dialog can stay open across driver resets.
+    app(|a| {
+        let l = a.live.as_mut().unwrap();
+        assert_ne!(selected, l.clients[0].key);
+        assert!(l.disconnect_client(selected).is_err());
+        check_clients(l);
+    });
     let starved = client();
     live::tick(win, 71);
     app(|a| {
@@ -917,8 +925,15 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
     live::tick(win, 71);
     assert_eq!(starved.take_notices(), 8);
     app(|a| {
-        check_clients(a.live.as_ref().unwrap());
-        assert!(a.live.as_ref().unwrap().waiting().is_some());
+        let l = a.live.as_mut().unwrap();
+        check_clients(l);
+        assert!(l.waiting().is_some());
+        let (first, second) = (l.clients[0].key, l.clients[1].key);
+        l.disconnect_client(first).unwrap();
+        assert_eq!(l.stream().peer_status(first), None);
+        assert_eq!(l.clients.len(), 1);
+        assert_eq!(l.clients[0].key, second);
+        assert_eq!(l.stream().peer_input(second, None), Ok(false));
         a.live = None;
         a.daw = None;
     });

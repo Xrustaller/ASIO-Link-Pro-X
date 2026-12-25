@@ -1,5 +1,5 @@
 use super::*;
-use asio_link_host::Error;
+use asio_link_host::{multi::Key, Error};
 use std::{path::Path, time::Duration};
 
 // Owner thread only. As for the primary DAW, a running hardware callback
@@ -15,6 +15,17 @@ fn client_control<T>(mut op: impl FnMut() -> Result<T, Error>) -> Result<T, Erro
 }
 
 impl Live {
+    pub(crate) fn disconnect_client(&mut self, key: Key) -> Result<(), String> {
+        let index = self
+            .clients
+            .iter()
+            .position(|ticket| ticket.key == key)
+            .ok_or(asio_link_host::tr!(SESSION_ENDED))?;
+        client_control(|| self.stream().remove_peer(key)).map_err(|e| format!("{e:?}"))?;
+        self.clients.remove(index);
+        Ok(())
+    }
+
     pub(crate) fn invite_client(
         &mut self,
         exe: &Path,
@@ -46,6 +57,9 @@ impl Live {
 
 pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     let mut items = vec![asio_link_host::tr!(ADD_APPLICATION).to_owned()];
+    // Both popups and the confirmation dialog pump messages. A reset can
+    // repopulate the same row with a different client before either returns.
+    let mut keys = Vec::new();
     app(|a| {
         if let Some(l) = &a.live {
             for c in &l.clients {
@@ -56,7 +70,8 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
                     Some(0) => asio_link_host::tr!(WAITING),
                     _ => asio_link_host::tr!(BUSY),
                 };
-                items.push(asio_link_host::local_format!(FMT_CLIENT_ROW, c.name, state))
+                keys.push(c.key);
+                items.push(asio_link_host::local_format!(FMT_CLIENT_ROW, c.name, state));
             }
         }
     });
@@ -66,13 +81,10 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         return Ok(());
     };
     if i > 0 && i != pick_new {
-        let (key, on) = app(|a| {
+        let key = *keys.get(i - 1).ok_or(asio_link_host::tr!(SESSION_ENDED))?;
+        let on = app(|a| {
             let l = a.live.as_ref()?;
-            let key = l.clients.get(i - 1)?.key;
-            Some((
-                key,
-                client_control(|| l.stream().peer_input(key, None)).ok()?,
-            ))
+            client_control(|| l.stream().peer_input(key, None)).ok()
         })
         .ok_or(asio_link_host::tr!(CLIENT_UNAVAILABLE))?;
         match menu(
@@ -99,16 +111,7 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         if !confirm(win, asio_link_host::tr!(DISCONNECT_APPLICATION)) {
             return Ok(());
         }
-        return control(|l| {
-            let key = l
-                .clients
-                .get(i - 1)
-                .ok_or(asio_link_host::tr!(SESSION_ENDED))?
-                .key;
-            client_control(|| l.stream().remove_peer(key)).map_err(|e| format!("{e:?}"))?;
-            l.clients.remove(i - 1);
-            Ok(())
-        });
+        return control(|l| l.disconnect_client(key));
     }
     let Some(exe) = choose(
         win,
