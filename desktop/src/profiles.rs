@@ -200,10 +200,13 @@ fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<
     };
     let path = a.profiles.paths[i].clone();
     let snapshot = auto.then(|| (a.encode(false).unwrap(), a.driver, a.channels));
+    let layout = (a.prefs.inputs, a.prefs.outputs);
     match a.load(&path) {
         Ok(()) => {
             if let Some((bytes, id, n)) = snapshot {
                 if a.driver == id && a.channels == n && a.encode(false).unwrap() == bytes {
+                    // ALP stores one width. Only a matching snapshot supplies both counts.
+                    (a.prefs.inputs, a.prefs.outputs) = layout;
                     return true;
                 }
                 a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
@@ -355,6 +358,36 @@ pub fn roundtrip() {
     fs::remove_file(key).unwrap();
     fs::remove_dir(root.join("Другая папка")).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn standalone_auto_start_preserves_asymmetric_alp_channels() {
+    let path = std::env::temp_dir().join(format!("{:?}.alp", GUID::new().unwrap()));
+    let mut session = App::new();
+    session.driver = Some(GUID::new().unwrap());
+    session.channels = 32;
+    session.map(2, 0, false);
+    session.save_copy(&path).unwrap();
+    let saved = session.encode(false).unwrap();
+    let layouts = [(2, 32), (32, 2)];
+    let restored = layouts.map(|(inputs, outputs)| {
+        let mut a = App::new();
+        a.driver = session.driver;
+        a.channels = session.channels;
+        (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
+        a.restore_tool(&saved);
+        let library = Library {
+            paths: vec![path.clone()],
+            last: Some(0),
+        };
+        assert!(restore(&mut a, None, true, Ok(library)));
+        assert_eq!(a.path.as_ref(), Some(&path));
+        assert_eq!(a.channels, 32);
+        assert!(!a.dirty());
+        (a.prefs.inputs, a.prefs.outputs)
+    });
+    fs::remove_file(path).unwrap();
+    assert_eq!(restored, layouts);
 }
 
 #[test]
