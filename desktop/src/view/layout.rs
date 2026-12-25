@@ -62,7 +62,7 @@ pub(super) fn connector(group: u32, (l, t, r, b): Area) -> Pt {
         DRIVER_OUT => shift,
         _ => 0,
     };
-    let y = if matches!(group, 3 | 5 | 6 | DRIVER_OUT | WINDOWS_OUT) {
+    let y = if matches!(group, 3 | 5 | 6 | DRIVER_OUT | WINDOWS_IN | WINDOWS_OUT) {
         t + 5
     } else {
         b - 6
@@ -74,14 +74,18 @@ pub(super) fn connector(group: u32, (l, t, r, b): Area) -> Pt {
 // must affect visibility and both endpoints at the same time.
 pub(super) struct RoutingGrid {
     rows: [ChannelRow; ROWS.len()],
-    auxiliary: bool,
 }
 
 impl RoutingGrid {
     pub(super) fn new(layout: Layout, a: &App) -> Self {
         Self {
-            rows: ROWS.map(|g| layout.channel_row(g, a)),
-            auxiliary: a.preview.is_none() && a.tab_visible(a.tab()),
+            rows: ROWS.map(|g| {
+                let mut row = layout.channel_row(g, a);
+                if !a.editable_group(g) {
+                    row.count = 0;
+                }
+                row
+            }),
         }
     }
 
@@ -94,9 +98,6 @@ impl RoutingGrid {
     }
 
     pub(super) fn endpoints(&self, route: Route) -> Option<[Pt; 2]> {
-        if !self.auxiliary && matches!(route.group, 4 | 5) {
-            return None;
-        }
         let pins = ends(route);
         if pins.iter().any(|p| !self.row(p.0).contains(p.1)) {
             return None;
@@ -129,38 +130,37 @@ impl Layout {
             && self.hover(a, xy).0.is_none()
     }
     pub(crate) fn row(self, g: u32, a: &App) -> (i32, i32) {
-        let missing_in = i32::from(a.count(WINDOWS_IN) == 0);
-        let missing_out = i32::from(a.count(WINDOWS_OUT) == 0);
-        let index = row_index(g);
-        let i = index as i32
-            - missing_in * i32::from(index > row_index(WINDOWS_IN))
-            - missing_out * i32::from(index > row_index(WINDOWS_OUT));
-        let main = row_index(4) as i32 - missing_in - missing_out;
+        // All auxiliary tabs use the same area. Changing tabs must not
+        // resize the main channels or move the tab strip under the cursor.
+        let main = row_index(4) as i32;
         let rows = main + 2 * i32::from(a.tab_visible(a.tab()));
-        let bar = if a.prefs.tabs().next().is_some() {
-            40
-        } else {
-            0
-        };
-        // The two WDM rows also contain delay controls. Keep the original
-        // proportions without WASAPI, even at the minimum client size.
-        let delay = if missing_in + missing_out == 2 {
-            27
-        } else {
-            30
-        };
+        let bar = if a.tabs().next().is_some() { 40 } else { 0 };
+        let delay = 27;
         let top = |n: i32| {
             let n = n.min(rows);
             99 + (self.h - 143 - 2 * delay - bar) * n / rows
                 + delay * i32::from(n > 0)
                 + (delay + bar) * i32::from(n >= main)
         };
-        (top(i), top(i + 1) - bar * i32::from(g == 3))
+        match g {
+            WINDOWS_IN => (
+                top(main),
+                top(main + 1 + i32::from(a.count(WINDOWS_OUT) == 0)),
+            ),
+            WINDOWS_OUT => (
+                top(main + i32::from(a.count(WINDOWS_IN) != 0)),
+                top(main + 2),
+            ),
+            _ => {
+                let i = row_index(g) as i32;
+                (top(i), top(i + 1) - bar * i32::from(g == 3))
+            }
+        }
     }
     pub(super) fn rows(a: &App) -> impl Iterator<Item = u32> + '_ {
         ROWS.into_iter().filter(move |&g| match g {
-            WINDOWS_IN | WINDOWS_OUT => a.count(g) != 0,
-            4 | 5 => a.tab_visible(a.tab()),
+            WINDOWS_IN | WINDOWS_OUT => a.tab() == WINDOWS_TAB && a.count(g) != 0,
+            4 | 5 => a.tab() != WINDOWS_TAB && a.tab_visible(a.tab()),
             _ => true,
         })
     }
@@ -208,8 +208,7 @@ impl Layout {
     }
     pub fn pin(self, xy: Pt, a: &App) -> Option<Pin> {
         // Read-only racks still have meters, but cannot start or accept a cable.
-        self.hovered_pin(xy, a)
-            .filter(|p| a.preview.is_none() || !matches!(p.0, 4 | 5))
+        self.hovered_pin(xy, a).filter(|p| a.editable_group(p.0))
     }
     pub fn wire(self, xy: Pt, a: &App) -> Option<(Route, Pin)> {
         const RADIUS: i32 = 5;
@@ -225,6 +224,9 @@ impl Layout {
             .routes
             .chunk_by(|a, b| a.group == b.group && a.bank == b.bank)
             .filter(|run| {
+                if !a.editable_group(run[0].group) {
+                    return false;
+                }
                 let [y, v] = ends(run[0]).map(|p| grid.dot(p).1);
                 xy.1 > y.min(v) - RADIUS && xy.1 < y.max(v) + RADIUS
             });
@@ -353,26 +355,26 @@ impl Layout {
         }
         let y = self.row(4, a).0;
         let counts = LazyCell::new(|| {
-            let mut counts = [0usize; 3];
+            let mut counts = [0usize; TAB_IDS.len()];
             for (id, _) in a.tab_routes() {
-                counts[usize::from((id - 4) / 2)] += 1;
+                counts[tab_index(id)] += 1;
             }
             counts
         });
-        for (i, (id, label)) in a.prefs.tabs().enumerate() {
+        for (i, (id, label)) in a.tabs().enumerate() {
             let x = 16 + i as i32 * 156;
             add(
                 (x, y - 33, x + 150, y - 4),
                 Rack(id),
                 &|| {
-                    let n = counts[usize::from((id - 4) / 2)];
+                    let n = counts[tab_index(id)];
                     if n == 0 {
                         label.into()
                     } else {
                         format!("{label}   ·   {n}")
                     }
                 },
-                &|| !a.switching && a.tab() != id && (a.has_pair(id) || a.live.is_none()),
+                &|| !a.switching && a.tab() != id && (a.tab_available(id) || a.live.is_none()),
             );
         }
         for g in Layout::rows(a).filter(|&g| !matches!(g, 6 | 7 | WINDOWS_IN | WINDOWS_OUT)) {
@@ -507,10 +509,15 @@ mod tests {
                     a.prefs.network = tabs;
                     a.prefs.looper = tabs;
                     a.prefs.net2 = tabs;
+                    a.sync_tabs();
+                    if inputs || outputs {
+                        a.show_pair(WINDOWS_TAB).unwrap();
+                    }
                     let mut bottom = 99;
                     for g in Layout::rows(&a) {
                         let (top, end) = l.row(g, &a);
-                        assert_eq!(top, bottom + if g == 4 { 40 } else { 0 });
+                        let first_aux = g == 4 || g == WINDOWS_IN || (g == WINDOWS_OUT && !inputs);
+                        assert_eq!(top, bottom + if first_aux { 40 } else { 0 });
                         let (_, y, _, z) = l.cell(Pin(g, 0), &a);
                         assert!(y >= top && z - y >= 15 && z <= end, "row {g}");
                         bottom = end;
@@ -538,6 +545,7 @@ mod tests {
         a.windows.inputs[1] = Some(endpoint("mic", 1));
         a.windows.inputs[3] = Some(endpoint("stereo", 2));
         a.windows.outputs[2] = Some(endpoint("speakers", 2));
+        a.show_pair(WINDOWS_TAB).unwrap();
         let l = Layout::for_client(924, 531, 96);
         for group in [WINDOWS_IN, WINDOWS_OUT] {
             for i in 0..8 {
@@ -562,8 +570,6 @@ mod tests {
             assert!(grid.endpoints(Route { row: 3, ..route }).is_none());
             assert!(grid.endpoints(Route { row: 0, ..route }).is_none());
         }
-        a.prefs.net2 = true;
-        a.preview = Some(8);
         let grid = RoutingGrid::new(l, &a);
         let pin = Pin(WINDOWS_IN, 7);
         assert_eq!(l.pin(grid.dot(pin), &a), Some(pin));
@@ -571,6 +577,18 @@ mod tests {
         crate::view::meter_cells(&a, l, [u64::MAX; 12], |area| {
             assert!(!inside(grid.dot(pin), area));
         });
+        a.show_pair(4).unwrap();
+        a.prefs.net2 = true;
+        a.preview = Some(8);
+        let hidden = RoutingGrid::new(l, &a);
+        assert_ne!(l.pin(grid.dot(pin), &a), Some(pin));
+        for &r in &a.windows.routes {
+            assert!(hidden.endpoints(r).is_none());
+            assert!(l.wire(grid.dot(ends(r)[0]), &a).is_none());
+        }
+        a.show_pair(WINDOWS_TAB).unwrap();
+        assert!(a.preview.is_none());
+        assert_eq!(l.pin(grid.dot(pin), &a), Some(pin));
     }
 
     #[test]

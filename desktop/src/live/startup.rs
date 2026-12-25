@@ -131,7 +131,7 @@ pub(crate) unsafe fn try_launch(
     settings: tool::Prefs,
 ) -> Result<Live, LaunchError> {
     let preset = app(|a| {
-        a.show_pair(4).unwrap();
+        a.prepare_main_pair();
         a.switching = true;
         a.probe = None;
         a.levels = None;

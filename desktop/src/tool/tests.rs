@@ -88,7 +88,7 @@ pub unsafe fn managed_dialog_test(main: HWND) {
         assert!(!enabled(id), "control {id}");
     }
     for id in [
-        1, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 53, 54, 56, 57, 59,
+        1, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 53, 54, 56, 57, 59, 60,
     ] {
         assert!(enabled(id), "control {id}");
     }
@@ -195,12 +195,16 @@ pub fn dialog_roundtrip() {
             tabs.windows(2).all(|pair| pair[0].right < pair[1].left),
             "overlapping NETWORK / LOOPER / NETWORK 2 controls"
         );
+        let mut audio = RECT::default();
+        GetWindowRect(GetDlgItem(Some(w), 60).unwrap(), &mut audio).unwrap();
+        assert!(tabs.iter().all(|tab| tab.top > audio.bottom));
         let shown = |id| {
             let mut s = [0u16; 128];
             let n = GetDlgItemTextW(w, id, &mut s) as usize;
             String::from_utf16_lossy(&s[..n])
         };
         assert_eq!(shown(10), "Выберите ASIO x64");
+        assert_eq!(shown(60), asio_link_host::tr!(WINDOWS_AUDIO_DEVICES));
         assert_eq!(shown(70), "Выберите ASIO-драйвер.");
         assert_eq!(shown(57), "Проверить обновления");
         assert_eq!(shown(59), "Выход");

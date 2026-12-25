@@ -56,48 +56,94 @@ impl App {
         }
     }
 
-    pub fn assign_windows(
+    pub fn has_windows(&self) -> bool {
+        self.windows
+            .inputs
+            .iter()
+            .chain(&self.windows.outputs)
+            .any(Option::is_some)
+    }
+
+    /// Keep a cable only when its original endpoint and channel still exist
+    /// in that slot. Moving a device cannot transfer an unrelated mix to it.
+    pub fn plan_windows(
+        &self,
+        inputs: [Option<Endpoint>; SLOTS],
+        outputs: [Option<Endpoint>; SLOTS],
+    ) -> Result<WindowsAudio, String> {
+        for slots in [&inputs, &outputs] {
+            for (slot, device) in slots.iter().enumerate() {
+                let Some(device) = device else { continue };
+                if device.id.is_empty() || !(1..=2).contains(&device.channels) {
+                    return Err(tr!(WINDOWS_BAD_SETTINGS).into());
+                }
+                if slots[..slot]
+                    .iter()
+                    .flatten()
+                    .any(|other| other.id == device.id)
+                {
+                    return Err(tr!(WINDOWS_DEVICE_IN_USE).into());
+                }
+            }
+        }
+        let mut next = WindowsAudio {
+            inputs,
+            outputs,
+            routes: vec![],
+        };
+        next.routes = self
+            .windows
+            .routes
+            .iter()
+            .copied()
+            .filter(|r| {
+                let slot = usize::from(r.row / 2);
+                let before = ports(&self.windows, r.group)
+                    .get(slot)
+                    .and_then(Option::as_ref);
+                let after = ports(&next, r.group).get(slot).and_then(Option::as_ref);
+                before.zip(after).is_some_and(|(old, new)| {
+                    old.id == new.id && usize::from(r.row % 2) < new.channels
+                })
+            })
+            .collect();
+        Ok(next)
+    }
+
+    pub fn accept_windows(&mut self, next: WindowsAudio) -> Result<(), String> {
+        if self.switching {
+            return Err(tr!(SESSION_ENDED).into());
+        }
+        if next != self.windows {
+            self.apply_windows(&next)?;
+            self.push_undo(self.canonical(self.profile.bytes()));
+            self.windows = next;
+            self.refresh_controls();
+        }
+        if self.has_windows() {
+            self.show_pair(WINDOWS_TAB)?;
+        } else {
+            self.sync_tabs();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assign_windows(
         &mut self,
         group: u32,
         slot: usize,
         port: Option<Endpoint>,
     ) -> Result<(), String> {
-        if !windows_group(group) || slot >= SLOTS || self.switching {
-            return Err(tr!(SESSION_ENDED).into());
-        }
-        let mut next = self.windows.clone();
-        let endpoints = if group == WINDOWS_IN {
-            &mut next.inputs
-        } else {
-            &mut next.outputs
+        let mut inputs = self.windows.inputs.clone();
+        let mut outputs = self.windows.outputs.clone();
+        let slots = match group {
+            WINDOWS_IN => &mut inputs,
+            WINDOWS_OUT => &mut outputs,
+            _ => return Err(tr!(SESSION_ENDED).into()),
         };
-        if let Some(new) = &port {
-            if endpoints
-                .iter()
-                .enumerate()
-                .any(|(i, other)| i != slot && other.as_ref().is_some_and(|p| p.id == new.id))
-            {
-                return Err(tr!(WINDOWS_DEVICE_IN_USE).into());
-            }
-        }
-        let changed = endpoints[slot].as_ref().map(|p| &p.id) != port.as_ref().map(|p| &p.id);
-        // Never send an old mix to a newly selected speaker, or feed a new
-        // microphone to existing destinations without a routing gesture.
-        let width = port.as_ref().map_or(0, |p| p.channels);
-        endpoints[slot] = port;
-        next.routes.retain(|r| {
-            r.group != group
-                || usize::from(r.row / 2) != slot
-                || (!changed && usize::from(r.row % 2) < width)
-        });
-        if next == self.windows {
-            return Ok(());
-        }
-        self.apply_windows(&next)?;
-        self.push_undo(self.canonical(self.profile.bytes()));
-        self.windows = next;
-        self.refresh_controls();
-        Ok(())
+        *slots.get_mut(slot).ok_or(tr!(SESSION_ENDED))? = port;
+        self.accept_windows(self.plan_windows(inputs, outputs)?)
     }
 
     pub(super) fn apply_windows(&mut self, next: &WindowsAudio) -> Result<(), String> {

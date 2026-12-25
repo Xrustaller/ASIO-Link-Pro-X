@@ -254,8 +254,7 @@ impl App {
         let visible = |r: &Route| {
             let pins = ends(*r);
             pins.contains(&pin)
-                && (!matches!(r.group, 4 | 5)
-                    || (self.preview.is_none() && self.tab_visible(self.rack)))
+                && self.editable_group(r.group)
                 && pins.iter().all(|p| self.has_pin(*p))
         };
         // A shared endpoint alone does not identify which cable to extend.

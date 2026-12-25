@@ -159,13 +159,14 @@ unsafe fn draw_header(d: &mut Canvas, l: Layout, a: &App) {
         0,
         true,
     );
-    if a.prefs.tabs().next().is_some() {
+    let tabs = a.tabs().count() as i32;
+    if tabs > 0 {
         let split = l.row(4, a).0;
         d.rect((10, split - 40, w - 10, split), 0x111c2a, 0x111c2a, 0);
         d.line((10, split - 40), (w - 10, split - 40), 0x486076);
         if a.preview.is_some() {
             d.label(
-                (493, split - 33, w - 26, split - 4),
+                (25 + tabs * 156, split - 33, w - 26, split - 4),
                 asio_link_host::tr!(PROFILE_ROUTES_READ_ONLY),
                 DIM,
                 0,
@@ -224,7 +225,6 @@ unsafe fn draw_channels(
     meters_only: bool,
 ) {
     let (dc, w) = (d.dc, l.w);
-    let has_windows = a.count(WINDOWS_IN) != 0 || a.count(WINDOWS_OUT) != 0;
     let mut labels = Vec::with_capacity(Layout::rows(a).map(|g| usize::from(a.count(g))).sum());
     for g in Layout::rows(a) {
         let (y, z) = l.row(g, a);
@@ -428,7 +428,7 @@ unsafe fn draw_channels(
             } else {
                 TEXT
             },
-            if area.2 - area.0 < 20 || has_windows && area.3 - area.1 < 19 {
+            if area.2 - area.0 < 20 || area.3 - area.1 < 19 {
                 4
             } else {
                 2
@@ -679,7 +679,7 @@ unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
                 continue;
             }
             if id != a.tab() {
-                marks[r.bank as usize][r.column as usize] |= 1 << ((id - 4) / 2);
+                marks[r.bank as usize][r.column as usize] |= 1 << tab_index(id);
             } else if a.preview.is_some() && p.1 < a.count(p.0) {
                 let ink = if r.level == 0 {
                     0x607286
@@ -699,9 +699,9 @@ unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
                 let (left, _, right, bottom) = l.cell(Pin(bank as u32 + 6, i as u8), a);
                 let width = ((right - left) / bits.count_ones() as i32).min(18);
                 let mut x = (left + right - width * bits.count_ones() as i32) / 2;
-                for k in 0..3 {
+                for (k, id) in TAB_IDS.into_iter().enumerate() {
                     if bits & (1 << k) != 0 {
-                        let ink = tab_color(4 + 2 * k);
+                        let ink = tab_color(id);
                         d.rect((x, bottom, x + width, bottom + 5), ink, BG, 2);
                         x += width;
                     }

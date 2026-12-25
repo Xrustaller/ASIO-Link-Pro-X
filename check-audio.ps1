@@ -17,13 +17,14 @@ try {
     New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
     cargo test --release --locked -j 1
     if($LASTEXITCODE){throw 'Rust tests failed'}
-    # These regression tests share the mock ASIO owner or simulate a full
-    # minute of audio. Keep hardware probes and timing benchmarks opt-in.
+    # These tests share the mock ASIO owner, switch UI languages or simulate
+    # a full minute of audio. Keep hardware probes and benchmarks opt-in.
     $hostChecks = @(
         'media::resample::tests::drift_and_first_impulse'
         'warm::tests::first_sample_after_idle'
     )
     $desktopChecks = @(
+        'devices::windows_audio::tests::windows_devices_dialog_offline'
         'tests::recovery::idle_driver_reinit'
         'devices::tools::wdm_failure_survives_replacement_and_clean_stop'
         'live::wdm_delay_retry_uses_the_current_profile'

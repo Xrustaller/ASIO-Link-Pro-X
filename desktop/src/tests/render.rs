@@ -484,6 +484,7 @@ pub(super) unsafe fn channel_indicators(win: HWND) {
                 drops: 3,
                 peaks: [1.25, 0.5],
             };
+            a.show_pair(WINDOWS_TAB).unwrap();
             a.hover_pin = Some(Pin(WINDOWS_IN, 7));
             assert!(PeakHint::read(a, std::time::Instant::now()).is_some());
             draw(dc, layout, a);
@@ -491,6 +492,27 @@ pub(super) unsafe fn channel_indicators(win: HWND) {
             assert!(contains(a, Pin(WINDOWS_IN, 7), 0x69ea9f));
             assert!(!contains(a, Pin(WINDOWS_IN, 7), 0xff394d));
             assert!(contains(a, Pin(WINDOWS_OUT, 0), 0xff5264));
+            let flow = std::mem::replace(&mut a.flow, true);
+            let mic = asio_link_core::oas::Route {
+                group: WINDOWS_IN,
+                row: 6,
+                column: 0,
+                bank: 0,
+                level: 256,
+            };
+            a.windows.routes.push(mic);
+            a.routes.push(mic);
+            a.show_pair(4).unwrap();
+            draw(dc, layout, a);
+            let (left, _, right, bottom) = layout.cell(Pin(6, 0), a);
+            assert!(
+                (bottom..bottom + 5)
+                    .any(|y| (left..right).any(|x| GetPixel(dc, x, y) == view::color(0xe7a1cb))),
+                "missing WASAPI mark on HOST IN"
+            );
+            a.routes.pop();
+            a.flow = flow;
+            a.preview = preview;
             a.hover_pin = hovered;
             a.live.as_mut().unwrap().windows_status = status;
             a.windows = ports;

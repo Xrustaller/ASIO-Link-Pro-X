@@ -218,10 +218,14 @@ impl Canvas {
         );
     }
 }
+fn tab_index(id: u8) -> usize {
+    TAB_IDS.iter().position(|&n| n == id).expect("routing tab")
+}
 fn tab_color(id: u8) -> u32 {
     match id {
         6 => 0xf2bd69,
         8 => 0x55d1d6,
+        WINDOWS_TAB => 0xe7a1cb,
         _ => 0xb998ff,
     }
 }
@@ -266,7 +270,8 @@ fn hint(act: Action, a: &App) -> String {
         Net(_) => tr!(TCP_OUTPUT_ADDRESS_AND_FORMAT),
         Update => tr!(OPEN_RELEASE_ON_GITHUB),
         Tool => tr!(ASIO_WDM_AND_LANGUAGE_SETTINGS),
-        Rack(id) if !a.has_pair(id) && a.live.is_some() => {
+        Rack(WINDOWS_TAB) => tr!(WINDOWS_AUDIO_DEVICES),
+        Rack(id) if !a.tab_available(id) && a.live.is_some() => {
             tr!(MISSING_FROM_PROFILE)
         }
         Rack(_) => tr!(SHOW_RACK_PAIR),

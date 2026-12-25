@@ -4,6 +4,7 @@ mod windows_audio;
 use clients::clients;
 #[cfg(test)]
 pub(crate) use tools::check_tools;
+pub(crate) use windows_audio::choose_devices;
 mod network;
 use network::network;
 mod auxiliary;
@@ -352,7 +353,6 @@ pub unsafe fn handle(win: HWND, act: Action) {
                 }
                 Some(Rack(id)) if app(|a| a.live.is_none()) => app(|a| a.show_pair(id)),
                 Some(WindowsSound) => sound_panel(),
-                Some(WindowsAudio) => windows_audio::choose_device(win),
                 Some(AsioPanel) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),
                 Some(Clients) => clients(win),
                 Some(Looper) => extra(win, false),

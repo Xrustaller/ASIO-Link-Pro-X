@@ -554,6 +554,7 @@ unsafe fn command(w: HWND, main: HWND, id: i32) -> Result<(), String> {
         50 if app(|a| a.live.as_ref().is_some_and(|l| !l.started)) => live::stop(main),
         53 if active => devices::control(|l| l.stream().panel().map_err(|e| format!("{e:?}")))?,
         54 => devices::sound_panel()?,
+        60 => devices::choose_devices(w)?,
         55 if !active => {
             fill(w, Prefs::default());
             send(w, 10, CB_SETCURSEL, 0, 0);
@@ -699,7 +700,7 @@ unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 refresh(w);
                 return 1;
             }
-            if !matches!(id,1|2|40..=42|50..=57|59) {
+            if !matches!(id,1|2|40..=42|50..=57|59|60) {
                 return 0;
             }
             if let Err(e) = command(w, main, id) {

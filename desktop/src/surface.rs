@@ -88,9 +88,11 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
     // Both the fast timer and service poll arrive here. WASAPI meters and
     // device state are independent of the twelve ASIO/WDM meter rows.
     let windows_dirty = app(|a| {
-        a.live
+        let changed = a
+            .live
             .as_mut()
-            .is_some_and(|live| std::mem::take(&mut live.windows_dirty))
+            .is_some_and(|live| std::mem::take(&mut live.windows_dirty));
+        changed && a.tab() == WINDOWS_TAB
     });
     if changes == [0; 12] && areas.is_empty() && !windows_dirty {
         return;

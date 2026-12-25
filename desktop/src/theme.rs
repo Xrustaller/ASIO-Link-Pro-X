@@ -316,7 +316,14 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
                         == BS_AUTOCHECKBOX
                         && SendMessageW(child, WM_GETDLGCODE, None, None).0 as u32 & DLGC_BUTTON
                             != 0;
-                    if checkbox || (10..=15).contains(&id) {
+                    // Numeric IDs are local to each dialog. Only subclass an
+                    // actual combo box in the settings and device pickers.
+                    let combo = (10..=17).contains(&id) && {
+                        let mut class = [0u16; 16];
+                        let n = GetClassNameW(child, &mut class) as usize;
+                        &class[..n] == w!("ComboBox").as_wide()
+                    };
+                    if checkbox || combo {
                         let _ = SetWindowSubclass(child, Some(field), 1, usize::from(checkbox));
                     }
                     let _ = SetWindowTheme(child, w!("DarkMode_Explorer"), PCWSTR::null());

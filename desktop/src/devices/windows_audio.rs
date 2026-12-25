@@ -1,144 +1,168 @@
+//! Edit all eight bindings as one pending change. Listing endpoints reads
+//! their properties only. A live graph is touched only after confirmation.
+mod dialog;
+
 use super::*;
 use asio_link_host::{
-    tr,
+    local_format, tr,
     wasapi::{self, Config, Endpoint, SLOTS},
 };
 
-fn slots(a: &App) -> Vec<(u32, usize, String)> {
-    let mut rows = Vec::new();
-    for (group, title) in [
-        (WINDOWS_IN, tr!(WINDOWS_MIC)),
-        (WINDOWS_OUT, tr!(WINDOWS_SPEAKER)),
-    ] {
-        if group == WINDOWS_OUT {
-            rows.push((0, 0, String::new()));
+pub(crate) use dialog::choose_devices;
+type Slots = [Option<Endpoint>; SLOTS];
+
+struct Choice {
+    port: Endpoint,
+    label: String,
+    // A disconnected device can be kept in its current slot or removed.
+    offline_slot: Option<usize>,
+}
+
+#[derive(Default)]
+struct List {
+    slots: Slots,
+    choices: Vec<Choice>,
+    notice: Option<&'static str>,
+}
+
+impl List {
+    fn refresh(&mut self, result: Result<Vec<Endpoint>, String>) {
+        self.notice = match &result {
+            Err(_) => Some(tr!(WASAPI_ERROR)),
+            Ok(devices) if devices.is_empty() => Some(tr!(WINDOWS_NO_DEVICES)),
+            Ok(_) => None,
+        };
+        let mut devices = result.unwrap_or_default();
+        let mut ids = std::collections::BTreeSet::new();
+        devices.retain(|d| ids.insert(d.id.clone()));
+        devices.sort_by_cached_key(|d| (d.name.to_lowercase(), d.id.clone()));
+        // A hardware width change affects which lanes may keep their
+        // routes. An unknown format (rate 0) is only a stereo fallback.
+        for selected in self.slots.iter_mut().flatten() {
+            if let Some(current) = devices.iter().find(|p| p.id == selected.id) {
+                if current.rate != 0 && current.channels != selected.channels {
+                    selected.clone_from(current);
+                }
+            }
         }
-        for i in 0..SLOTS {
-            let pin = Pin(group, 2 * i as u8);
-            let name = a
-                .windows_port(pin)
-                .map_or(tr!(WINDOWS_FREE_SLOT), |p| p.name.as_str());
-            rows.push((group, i, format!("{title} {}  ·  {name}", i + 1)));
+        self.choices.clear();
+        for group in devices.chunk_by(|a, b| a.name == b.name) {
+            for (i, port) in group.iter().enumerate() {
+                let mut label = if group.len() > 1 {
+                    format!("#{}  {}", i + 1, port.name)
+                } else {
+                    port.name.clone()
+                };
+                let width = if port.channels == 1 {
+                    tr!(WINDOWS_MONO)
+                } else {
+                    tr!(WINDOWS_STEREO)
+                };
+                label.push_str(&format!("  ·  {width}"));
+                if port.rate != 0 {
+                    label.push_str("  ·  ");
+                    label.push_str(&local_format!(FMT_WINDOWS_RATE, port.rate));
+                }
+                self.choices.push(Choice {
+                    port: port.clone(),
+                    label,
+                    offline_slot: None,
+                });
+            }
+        }
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(port) = slot else { continue };
+            if !ids.contains(&port.id) {
+                self.choices.push(Choice {
+                    port: port.clone(),
+                    label: format!("{}  ·  {}", tr!(WINDOWS_UNAVAILABLE), port.name),
+                    offline_slot: Some(i),
+                });
+            }
         }
     }
-    rows
-}
 
-fn label(p: &Endpoint) -> String {
-    let width = if p.channels == 1 { "Mono" } else { "Stereo" };
-    if p.rate == 0 {
-        format!("{}  ·  {width}", p.name)
-    } else {
-        format!("{}  ·  {width}  ·  {} Hz", p.name, p.rate)
-    }
-}
-
-fn candidates(cfg: &Config, input: bool, slot: usize, mut devices: Vec<Endpoint>) -> Vec<Endpoint> {
-    let selected = if input { &cfg.inputs } else { &cfg.outputs };
-    devices.retain(|d| {
-        !selected
-            .iter()
-            .enumerate()
-            .any(|(i, other)| i != slot && other.as_ref().is_some_and(|p| p.id == d.id))
-    });
-    devices.sort_by_cached_key(|d| d.name.to_lowercase());
-    devices
-}
-
-pub(super) unsafe fn choose_device(win: HWND) -> Result<(), String> {
-    let rows = app(|a| slots(a));
-    let Some(index) = menu(win, rows.iter().map(|(_, _, s)| s.clone()).collect()) else {
-        return Ok(());
-    };
-    let Some(&(group @ (WINDOWS_IN | WINDOWS_OUT), slot, _)) = rows.get(index) else {
-        return Ok(());
-    };
-    let input = group == WINDOWS_IN;
-    let original = app(|a| a.windows.clone());
-    let (here, opposite) = if input {
-        (&original.inputs, &original.outputs)
-    } else {
-        (&original.outputs, &original.inputs)
-    };
-    let previous = here[slot].as_ref();
-    // List outside the model borrow. COM may pump window messages. A broken
-    // audio service must not prevent removing an unavailable endpoint.
-    let devices = match wasapi::list(input) {
-        Ok(devices) => candidates(&original, input, slot, devices),
-        Err(_) if previous.is_some() => vec![],
-        Err(e) => return Err(e),
-    };
-    if devices.is_empty() && previous.is_none() {
-        return Err(tr!(WINDOWS_NO_DEVICES).into());
-    }
-    let mut choices: Vec<_> = devices
-        .iter()
-        .map(|p| {
-            let marker = if previous.is_some_and(|prev| prev.id == p.id) {
-                "✓  "
-            } else {
-                ""
-            };
-            format!("{marker}{}", label(p))
+    fn options(&self, slot: usize) -> impl Iterator<Item = &Choice> {
+        self.choices.iter().filter(move |entry| {
+            entry.offline_slot.is_none_or(|i| i == slot)
+                && !self.slots.iter().enumerate().any(|(i, other)| {
+                    i != slot && other.as_ref().is_some_and(|p| p.id == entry.port.id)
+                })
         })
-        .collect();
-    let remove = previous.map(|_| {
-        if !choices.is_empty() {
-            choices.push(String::new());
+    }
+
+    fn select(&mut self, slot: usize, index: usize) -> Result<(), String> {
+        let selected = match index {
+            0 => None,
+            n => Some(
+                self.options(slot)
+                    .nth(n - 1)
+                    .ok_or(tr!(WINDOWS_UNAVAILABLE))?
+                    .port
+                    .clone(),
+            ),
+        };
+        if self.slots[slot].as_ref().map(|p| &p.id) != selected.as_ref().map(|p| &p.id) {
+            self.slots[slot] = selected;
         }
-        choices.push(tr!(DISCONNECT).into());
-        choices.len() - 1
-    });
-    let Some(selected) = menu(win, choices) else {
-        return Ok(());
-    };
-    let next = if Some(selected) == remove {
-        None
-    } else {
-        Some(devices.get(selected).ok_or(tr!(SESSION_ENDED))?.clone())
-    };
-    let replacing = previous.map(|p| &p.id) != next.as_ref().map(|p| &p.id);
-    if replacing
-        && original
-            .routes
-            .iter()
-            .any(|r| r.group == group && usize::from(r.row / 2) == slot)
-        && !confirm(win, tr!(WINDOWS_REPLACE))
-    {
-        return Ok(());
+        Ok(())
     }
-    if replacing
-        && next.is_some()
-        && opposite.iter().any(Option::is_some)
-        && !confirm(win, tr!(WINDOWS_FEEDBACK))
-    {
-        return Ok(());
+}
+
+struct Draft {
+    original: Config,
+    path: Option<PathBuf>,
+    lists: [List; 2],
+}
+
+impl Draft {
+    fn new(a: &App) -> Self {
+        Self {
+            original: a.windows.clone(),
+            path: a.path.clone(),
+            lists: [&a.windows.inputs, &a.windows.outputs].map(|slots| List {
+                slots: slots.clone(),
+                ..Default::default()
+            }),
+        }
     }
-    app(|a| {
-        if a.windows != original || a.switching {
+
+    fn check(&self, a: &App) -> Result<(), String> {
+        if a.switching || self.original != a.windows || self.path != a.path {
             return Err(tr!(SESSION_ENDED).into());
         }
-        a.assign_windows(group, slot, next)
-    })
+        Ok(())
+    }
+
+    fn plan(&self, a: &App) -> Result<Config, String> {
+        self.check(a)?;
+        a.plan_windows(self.lists[0].slots.clone(), self.lists[1].slots.clone())
+    }
+
+    fn warning(&self, next: &Config) -> Option<String> {
+        let mut warnings = Vec::new();
+        if next.routes.len() < self.original.routes.len() {
+            warnings.push(tr!(WINDOWS_REPLACE));
+        }
+        let changed = |old: &Slots, new: &Slots| {
+            old.iter().zip(new).any(|(a, b)| {
+                b.as_ref()
+                    .is_some_and(|p| a.as_ref().is_none_or(|old| old.id != p.id))
+            })
+        };
+        if next.inputs.iter().any(Option::is_some)
+            && next.outputs.iter().any(Option::is_some)
+            && (changed(&self.original.inputs, &next.inputs)
+                || changed(&self.original.outputs, &next.outputs))
+        {
+            warnings.push(tr!(WINDOWS_FEEDBACK));
+        }
+        (!warnings.is_empty()).then(|| {
+            warnings.push(tr!(WINDOWS_CONFIRM));
+            warnings.join("\n\n")
+        })
+    }
 }
 
-#[test]
-fn menu_keeps_four_stable_slots_in_each_direction() {
-    let port = |id: &str| Endpoint {
-        id: id.into(),
-        name: "USB".into(),
-        channels: 2,
-        rate: 48000,
-    };
-    let mut a = App::new();
-    a.windows.inputs[2] = Some(port("C"));
-    let rows = slots(&a);
-    assert_eq!(rows.len(), 9);
-    assert_eq!(rows[2].0, WINDOWS_IN);
-    assert!(rows[2].2.contains("USB"));
-    assert_eq!((rows[8].0, rows[8].1), (WINDOWS_OUT, 3));
-    let list = vec![port("C"), port("D")];
-    assert_eq!(candidates(&a.windows, true, 1, list.clone()), [port("D")]);
-    assert_eq!(candidates(&a.windows, true, 2, list.clone()), list);
-    assert_eq!(candidates(&a.windows, false, 0, list.clone()), list);
-}
+#[cfg(test)]
+mod tests;

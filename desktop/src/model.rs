@@ -14,7 +14,10 @@ const UNDO_LIMIT: usize = 20;
 pub use asio_link_core::oas::{DRIVER_OUT, PROFILE_SIZE, RECORD_SIZE as SIZE};
 use asio_link_host::wasapi::Config as WindowsAudio;
 pub use asio_link_host::wasapi::{WINDOWS_IN, WINDOWS_OUT};
-pub const ROWS: [u32; 10] = [2, 1, WINDOWS_IN, 6, 7, WINDOWS_OUT, DRIVER_OUT, 3, 4, 5];
+pub const ROWS: [u32; 10] = [2, 1, 6, 7, DRIVER_OUT, 3, 4, 5, WINDOWS_IN, WINDOWS_OUT];
+// A UI tab only. Never use this as a rack index in the OAS document.
+pub const WINDOWS_TAB: u8 = 12;
+pub const TAB_IDS: [u8; 4] = [4, 6, 8, WINDOWS_TAB];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pin(pub u32, pub u8);
 impl Pin {
@@ -75,6 +78,7 @@ pub struct App {
     pub drag: Option<Drag>,
     // Live previews never swap the network pair used by the audio engine.
     pub preview: Option<u8>,
+    windows_tab: bool,
     pub other_routes: Vec<(u8, Route)>,
     pub drivers: Vec<Entry>,
     pub driver: Option<GUID>,
@@ -166,6 +170,7 @@ impl App {
             drag: None,
             knob: None,
             preview: None,
+            windows_tab: false,
             other_routes: vec![],
             drivers: drivers().unwrap_or_default(),
             driver: None,
@@ -213,8 +218,31 @@ impl App {
         let i = self.delay_offset(g, pair);
         f64::from_le_bytes(self.profile.bytes()[i..i + 8].try_into().unwrap())
     }
+    pub fn tabs(&self) -> impl Iterator<Item = (u8, &'static str)> + '_ {
+        self.prefs
+            .tabs()
+            .chain(self.has_windows().then_some((WINDOWS_TAB, "WASAPI")))
+    }
     pub fn tab_visible(&self, id: u8) -> bool {
-        self.prefs.tabs().any(|(tab, _)| tab == id)
+        if id == WINDOWS_TAB {
+            self.has_windows()
+        } else {
+            self.prefs.tabs().any(|(tab, _)| tab == id)
+        }
+    }
+    pub fn tab_available(&self, id: u8) -> bool {
+        if id == WINDOWS_TAB {
+            self.has_windows()
+        } else {
+            self.has_pair(id)
+        }
+    }
+    pub fn editable_group(&self, group: u32) -> bool {
+        match group {
+            WINDOWS_IN | WINDOWS_OUT => self.windows_tab,
+            4 | 5 => !self.windows_tab && self.preview.is_none() && self.tab_visible(self.rack),
+            _ => true,
+        }
     }
     pub(crate) fn finish_switch(&mut self) {
         self.switching = false;
@@ -231,10 +259,9 @@ impl App {
         }
         // Never create a rack just because its tab became visible.
         let next = self
-            .prefs
             .tabs()
             .map(|(id, _)| id)
-            .find(|&id| self.has_pair(id))
+            .find(|&id| self.tab_available(id))
             .unwrap_or(4);
         self.drag = None;
         // A shared settings change can hide the rack before mouse-up.
@@ -249,7 +276,11 @@ impl App {
         }
     }
     pub fn tab(&self) -> u8 {
-        self.preview.unwrap_or(self.rack)
+        if self.windows_tab {
+            WINDOWS_TAB
+        } else {
+            self.preview.unwrap_or(self.rack)
+        }
     }
     pub fn tab_routes(&self) -> impl Iterator<Item = (u8, Route)> + '_ {
         self.routes
@@ -257,11 +288,13 @@ impl App {
             .filter(|r| matches!(r.group, 4 | 5))
             .map(|&r| (self.rack, r))
             .chain(self.other_routes.iter().copied())
+            .chain(self.windows.routes.iter().map(|&r| (WINDOWS_TAB, r)))
     }
     pub fn available_routes(&self) -> impl Iterator<Item = Route> + '_ {
         self.routes.iter().copied().filter(|r| {
-            !matches!(r.group, DRIVER_OUT | WINDOWS_IN | WINDOWS_OUT)
-                || ends(*r).iter().all(|p| self.has_pin(*p))
+            self.editable_group(r.group)
+                && (!matches!(r.group, DRIVER_OUT | WINDOWS_IN | WINDOWS_OUT)
+                    || ends(*r).iter().all(|p| self.has_pin(*p)))
         })
     }
     pub fn wdm_width(&self) -> u8 {

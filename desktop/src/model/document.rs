@@ -164,6 +164,7 @@ fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
 
 impl App {
     pub fn clear_document(&mut self) {
+        self.windows_tab = false;
         self.windows = WindowsAudio::default();
         self.saved_windows = WindowsAudio::default();
         self.path = None;
@@ -502,12 +503,31 @@ impl App {
                 .any(|p| p[8] == rack)
     }
     pub fn show_pair(&mut self, rack: u8) -> Result<(), String> {
+        if rack == WINDOWS_TAB {
+            if !self.has_windows() {
+                return Err(asio_link_host::tr!(WINDOWS_NO_DEVICES).into());
+            }
+            self.finish_turn(true);
+            self.preview = None;
+        } else {
+            self.show_oas_pair(rack)?;
+        }
+        self.windows_tab = rack == WINDOWS_TAB;
+        self.hover = None;
+        self.hover_pin = None;
+        self.selected = None;
+        self.drag = None;
+        self.note.clear();
+        Ok(())
+    }
+    // Starting ASIO always requires the canonical NETWORK records, even
+    // while the user is looking at the separate Windows device tab.
+    pub(crate) fn prepare_main_pair(&mut self) {
+        self.show_oas_pair(4).expect("base NETWORK pair");
+    }
+    fn show_oas_pair(&mut self, rack: u8) -> Result<(), String> {
         if self.live.is_some() && matches!(rack, 4 | 6 | 8) && self.has_pair(rack) {
             self.preview = (rack != 4).then_some(rack);
-            self.hover_pin = None;
-            self.selected = None;
-            self.drag = None;
-            self.note.clear();
             return Ok(());
         }
         if self.live.is_some() || !matches!(rack, 4 | 6 | 8) {

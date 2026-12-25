@@ -16,6 +16,98 @@ fn connect(a: &mut App, from: Pin, to: Pin) {
 }
 
 #[test]
+fn windows_tab_batches_device_changes_and_never_uses_an_oas_rack() {
+    let mut a = App::new();
+    a.prefs.network = false;
+    let original = a.encode(false).unwrap();
+    assert!(a.tabs().next().is_none());
+    let new = |prefix| std::array::from_fn(|i| Some(device(&format!("{prefix}-{i}"), 2)));
+    let all = a.plan_windows(new("mic"), new("sink")).unwrap();
+    assert!(a.tabs().next().is_none() && !a.dirty());
+    a.accept_windows(all.clone()).unwrap();
+    assert_eq!(a.undo.len(), 1);
+    assert_eq!(a.tabs().collect::<Vec<_>>(), [(WINDOWS_TAB, "WASAPI")]);
+    assert_eq!((a.tab(), a.rack, a.preview), (WINDOWS_TAB, 4, None));
+    assert_eq!(a.encode(false).unwrap(), original);
+    a.undo();
+    assert!(a.tabs().next().is_none() && !a.dirty());
+    a.accept_windows(all).unwrap();
+    connect(&mut a, Pin(WINDOWS_IN, 6), Pin(6, 14));
+    connect(&mut a, Pin(7, 15), Pin(WINDOWS_OUT, 5));
+    let before = a.windows.clone();
+    let mut outputs = a.windows.outputs.clone();
+    outputs[2] = Some(device("new sink", 1));
+    let next = a.plan_windows(a.windows.inputs.clone(), outputs).unwrap();
+    assert_eq!(next.routes, before.routes[..1]);
+    a.accept_windows(next).unwrap();
+    a.undo();
+    assert_eq!(a.windows, before);
+    a.accept_windows(Default::default()).unwrap();
+    assert!(a.tabs().next().is_none());
+    assert_eq!(a.tab(), 4);
+    a.undo();
+    assert_eq!(a.tab(), WINDOWS_TAB);
+    assert_eq!(a.windows, before);
+    assert_eq!(a.encode(false).unwrap(), original);
+}
+
+#[test]
+fn windows_tab_hides_cables_without_moving_the_main_channels() {
+    let mut a = App::new();
+    a.prefs.looper = true;
+    a.prefs.net2 = true;
+    a.show_pair(6).unwrap();
+    a.show_pair(8).unwrap();
+    let bus = Pin(6, 2);
+    connect(&mut a, Pin(4, 0), bus);
+    let primary = a.encode(false).unwrap();
+    a.assign_windows(WINDOWS_IN, 1, Some(device("mic", 1)))
+        .unwrap();
+    a.begin(bus, None, (0, 0));
+    assert!(a.drag.take().unwrap().cable.is_none());
+    connect(&mut a, Pin(WINDOWS_IN, 2), bus);
+    let win = a.selected.unwrap();
+    let depth = a.undo.len();
+    let layout = Layout::for_client(1000, 628, 96);
+    let host = layout.cell(bus, &a);
+    for tab in [8, 6, 4, WINDOWS_TAB, 8, WINDOWS_TAB] {
+        a.show_pair(tab).unwrap();
+        assert_eq!(layout.cell(bus, &a), host);
+        assert_eq!(a.tab(), tab);
+        assert_eq!(a.encode(false).unwrap(), primary);
+        assert_eq!(a.undo.len(), depth);
+        assert_eq!(
+            a.tab_routes().filter(|(id, _)| *id == WINDOWS_TAB).count(),
+            1
+        );
+        assert_eq!(a.available_routes().any(|r| r == win), tab == WINDOWS_TAB);
+        let controls = layout.controls(&a);
+        let tabs: Vec<_> = controls
+            .iter()
+            .filter_map(|row| match row.1 {
+                Action::Rack(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tabs, TAB_IDS);
+        assert!(controls
+            .iter()
+            .any(|c| c.1 == Action::Rack(WINDOWS_TAB) && c.2.ends_with("·   1")));
+        assert_eq!(
+            controls.iter().any(|c| matches!(c.1, Action::Net(_))),
+            matches!(tab, 4 | 8)
+        );
+        a.begin(bus, None, (0, 0));
+        let cable = a.drag.take().unwrap().cable;
+        assert_eq!(cable == Some(win), tab == WINDOWS_TAB);
+        assert_eq!(cable.is_some(), matches!(tab, 8 | WINDOWS_TAB));
+    }
+    a.prepare_main_pair();
+    assert_eq!((a.rack, a.tab()), (4, WINDOWS_TAB));
+    assert_eq!(a.encode(false).unwrap(), primary);
+}
+
+#[test]
 fn windows_routing_keeps_slot_identity_and_the_feed_when_monitoring() {
     let mut a = App::new();
     let empty = a.encode(false).unwrap();
@@ -200,10 +292,16 @@ fn windows_preview() {
     a.live = Some(live);
     a.selected = None;
     a.prefs.network = true;
+    a.prefs.looper = true;
+    a.prefs.net2 = true;
+    a.show_pair(WINDOWS_TAB).unwrap();
     STATE.with(|s| *s.borrow_mut() = Some(a));
     unsafe {
         let win = create_window().unwrap();
-        preview(win, PathBuf::from(path));
+        let path = PathBuf::from(path);
+        localized_preview(win, path.clone());
+        app(|a| a.show_pair(4).unwrap());
+        preview(win, path.with_file_name("hidden.bmp"));
         DestroyWindow(win).unwrap();
     }
     STATE.with(|s| *s.borrow_mut() = None);

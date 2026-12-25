@@ -109,7 +109,8 @@ impl Menu<'_> {
         self.button(54, [177, 199, 155, 18], tr!(WINDOWS_SOUND));
     }
     fn tabs(&mut self) {
-        self.label(94, [12, 231, 320, 12], tr!(ROUTING_TABS));
+        self.label(94, [12, 231, 157, 12], tr!(ROUTING_TABS));
+        self.button(60, [177, 228, 155, 17], tr!(WINDOWS_AUDIO_DEVICES));
         for (id, x, label) in [
             (32, 12, tr!(ENABLE_NETWORK)),
             (25, 122, tr!(ENABLE_LOOPER_TAB)),
