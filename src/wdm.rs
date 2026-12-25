@@ -266,6 +266,11 @@ impl Bus {
                 Outcome::Short => 0x80000065,
                 _ => self.packet.status(i).unwrap(),
             };
+            // A stopped or interrupted MIX write has its own status. Retain
+            // the negotiated format for recovery, not an earlier rate warning.
+            if write && !matches!(code, 1 | 0x80000000) {
+                self.monitor.mix_mismatched_hz[i] = None;
+            }
             self.monitor.streams[write as usize][i].observe(code, self.packet.correction(i));
         }
         Ok(outcome)
@@ -402,6 +407,7 @@ impl Bus {
         {
             self.failed_frames[1] = 0;
             self.monitor.streams[1].fill(StreamStatus::default());
+            self.monitor.mix_mismatched_hz.fill(None);
             return Ok(Outcome::Deferred);
         }
         self.routing.from_host.render(f, host, &mut self.capture)?;

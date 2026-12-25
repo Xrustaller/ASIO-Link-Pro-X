@@ -586,6 +586,62 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
 }
 
 #[test]
+fn mix_rate_warning_never_masks_a_failed_paused_or_disabled_write() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let slot = 2 / (32 / devices);
+        let reply = |b: &mut [u8], code: u32| {
+            pcm_reply(b, devices, 2);
+            let status = 0x188 + 4 * slot;
+            b[status..status + 4].copy_from_slice(&code.to_le_bytes());
+            let fmt = &mut b[0x36c + 18 * slot..];
+            fmt[4..8].copy_from_slice(&44100u32.to_le_bytes());
+            let bytes_per_second = 44100 * u32::from(fmt[12]);
+            fmt[8..12].copy_from_slice(&bytes_per_second.to_le_bytes());
+            Some(RESPONSE)
+        };
+        let mut bus = mic_bus_for(false, layout);
+        transfer(&mut bus, Direction::Read, |b| pcm_reply(b, devices, 2));
+        for (outcome, code) in [
+            (Outcome::Failed, 0x80000064),
+            (Outcome::Short, 0x80000065),
+            (Outcome::Reported(1), 0x80000066),
+            (Outcome::Complete, 2),
+            (Outcome::Complete, 4),
+            (Outcome::Complete, 5),
+            (Outcome::Deferred, 0),
+        ] {
+            // MIX-only writes negotiate the next format without reading SPEAKERS.
+            transfer(&mut bus, Direction::Write, |b| reply(b, 0x80000000));
+            assert_eq!(bus.monitor().mix_mismatched_hz[slot], Some(44100));
+            assert_eq!(
+                transfer(&mut bus, Direction::Read, |_| unreachable!()),
+                Outcome::Deferred
+            );
+            if outcome == Outcome::Deferred {
+                let mut idle = Routing::prepare(&empty_profile(), 48000).unwrap();
+                bus.swap_routing(&mut idle).unwrap();
+            }
+            let result = transfer(&mut bus, Direction::Write, |b| match outcome {
+                Outcome::Failed => None,
+                Outcome::Short => Some(RESPONSE - 1),
+                Outcome::Reported(_) => reported(b),
+                Outcome::Complete => reply(b, code),
+                _ => unreachable!(),
+            });
+            assert_eq!(result, outcome);
+            let m = bus.monitor();
+            assert_eq!(m.streams[1][slot].code, code);
+            assert_eq!(m.mix_mismatched_hz[slot], None, "{layout:?} {code:#x}");
+        }
+        assert_eq!(bus.monitor().failed_writes, 3);
+    }
+}
+
+#[test]
 fn interrupted_speakers_clear_live_status_and_restart_onset_without_losing_mix() {
     for layout in [
         LegacyDeviceLayout::SixteenStereo,
