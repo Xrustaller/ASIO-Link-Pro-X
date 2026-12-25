@@ -28,6 +28,9 @@ const CHANNELS: usize = 1;
 const FRAMES: usize = 2;
 const RATE: usize = 3;
 const CLAIM: usize = 4;
+// Transient state used only by clients holding the exclusive owner event.
+// Legacy clients can still reserve only unclaimed (0) or released (2) slots.
+const CLAIM_HANDOFF: u64 = 4;
 const CLOSED: usize = 5;
 const REQUEST: usize = 6;
 const FINISHED: usize = 7;
@@ -42,6 +45,8 @@ const HAS_LOOPER: u64 = 1;
 const CANCELLED: u64 = 2;
 // This completed return has no MIX routes. Older peers leave the bit clear.
 const SILENT_CAPTURE: u64 = 4;
+// A live owner keeps a named event open. Older clients leave this bit clear.
+const OWNER_EVENT: u64 = 8;
 const LOOP_ACTIVE: usize = 15;
 const NOTICES: usize = 16;
 const WIDTHS: usize = 17;
@@ -102,6 +107,12 @@ impl Capabilities {
 
 pub type Key = [u8; 16];
 
+fn pipe_name(key: Key, suffix: &str) -> HSTRING {
+    HSTRING::from(format!(
+        "Local\\AsioRust-{:032x}-{suffix}",
+        u128::from_le_bytes(key)
+    ))
+}
 fn handle(h: &OwnedHandle) -> HANDLE {
     HANDLE(h.as_raw_handle())
 }
@@ -159,12 +170,7 @@ impl Pipe {
             .checked_mul(8)
             .filter(|n| *n <= u32::MAX as usize)
             .ok_or(Error::InvalidConfig)?;
-        let name = |suffix: &str| {
-            HSTRING::from(format!(
-                "Local\\AsioRust-{:032x}-{suffix}",
-                u128::from_le_bytes(key)
-            ))
-        };
+        let name = |suffix: &str| pipe_name(key, suffix);
         let flags = FILE_MAP_READ | FILE_MAP_WRITE;
         unsafe {
             let mapping = own(if create {
@@ -698,7 +704,7 @@ impl Drop for Peer {
 pub struct Remote {
     key: Key,
     local: bool,
-    claimed: bool,
+    owner: Option<OwnedHandle>,
     pipe: Pipe,
     passthrough: bool,
     silent_capture_sent: bool,

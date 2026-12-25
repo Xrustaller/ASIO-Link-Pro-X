@@ -1034,6 +1034,98 @@ fn measure_peer_deadlines() {
 }
 
 #[test]
+fn crashed_client_releases_exclusive_ownership() {
+    const CHILD: &str = "ASIO_TEST_PEER_OWNER";
+    let profile = direct_profile(2);
+    if let Ok(arg) = std::env::var(CHILD) {
+        let (key, mode) = arg.split_once(':').unwrap();
+        let key = u128::from_str_radix(key, 16).unwrap().to_le_bytes();
+        let attempt = Remote::reserve(key, 2, 64, 48000., &profile);
+        if mode == "busy" {
+            assert!(matches!(attempt, Err(Error::Busy)));
+        } else {
+            let mut client = attempt.unwrap();
+            client.enable().unwrap();
+            if mode == "paused" {
+                client.pause();
+            }
+            // Exit without unwinding or running the client's Drop.
+            std::process::exit(42);
+        }
+        return;
+    }
+
+    let mut peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
+    let key = peer.key;
+    let child = |mode: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "multi::configuration_tests::crashed_client_releases_exclusive_ownership",
+            ])
+            .env(CHILD, format!("{:032x}:{mode}", u128::from_le_bytes(key)))
+            .output()
+            .unwrap();
+        let expected = if mode == "busy" { 0 } else { 42 };
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+    };
+    let connect = || Remote::open(key, 2, 64, 48000., &profile).unwrap();
+    let mut remote = connect();
+    let mut out = [0.; 128];
+    peer.publish(&[0.75; 128], None, Callback::default(), None);
+    assert!(remote
+        .process(|_, src, dst| dst.copy_from_slice(src))
+        .unwrap());
+    assert!(!peer.collect(Instant::now(), &mut out, None, None));
+    assert_eq!(out, [0.75; 128]);
+    child("busy");
+    remote.pause();
+    child("busy");
+    drop(remote);
+    assert_eq!(peer.state(), 2);
+
+    child("running");
+    assert_eq!(peer.state(), 1);
+    // The failed client's unfinished request must not replay the 0.75 bank.
+    peer.publish(&[0.5; 128], None, Callback::default(), None);
+    let mut replacement = connect();
+    out.fill(0.);
+    assert!(peer.collect(Instant::now(), &mut out, None, None));
+    assert_eq!(out, [0.; 128]);
+    peer.publish(&[0.25; 128], None, Callback::default(), None);
+    assert!(replacement
+        .process(|_, src, dst| dst.copy_from_slice(src))
+        .unwrap());
+    assert!(!peer.collect(Instant::now(), &mut out, None, None));
+    assert_eq!(out, [0.25; 128]);
+    drop(replacement);
+    child("paused");
+    assert_eq!(peer.state(), 3);
+    drop(connect());
+    assert_eq!(peer.state(), 2);
+}
+
+#[test]
+fn legacy_clients_remain_exclusive_and_interrupted_handoffs_can_resume() {
+    let peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
+    let profile = direct_profile(2);
+    let reserve = || Remote::reserve(peer.key, 2, 64, 48000., &profile);
+    drop(reserve().unwrap());
+    for state in [1, 3] {
+        peer.pipe.put(CLAIM, state);
+        assert!(matches!(reserve(), Err(Error::Busy)));
+        assert_eq!(peer.state(), state);
+    }
+    for flags in [CANCELLED, CANCELLED | OWNER_EVENT] {
+        peer.pipe.put(CLAIM, CLAIM_HANDOFF);
+        peer.pipe.put(CLIENT_FLAGS, flags);
+        drop(reserve().unwrap());
+        assert_eq!(peer.state(), 2);
+        assert_eq!(peer.pipe.get(CLIENT_FLAGS), CANCELLED);
+    }
+}
+
+#[test]
 fn pause_discards_only_unprocessed_returns() {
     let profile = return_profile();
     for frames in [64, 128, 256] {

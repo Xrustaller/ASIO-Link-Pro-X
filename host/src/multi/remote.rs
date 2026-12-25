@@ -1,4 +1,37 @@
 use super::*;
+use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+
+// Only the client owns this event. Windows closes it on process exit even if
+// Drop never runs. Never interpret a slow callback or a pause as a dead owner.
+fn claim(pipe: &Pipe, key: Key) -> Result<OwnedHandle> {
+    let name = pipe_name(key, "owner");
+    let (event, existed) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let event = CreateEventW(None, false, false, &name);
+        (event, GetLastError() == ERROR_ALREADY_EXISTS)
+    };
+    let owner = own(event)?;
+    if existed {
+        return Err(Error::Busy);
+    }
+    // Older clients have no owner event. Their live claims are protected by
+    // the same CAS as before. HANDOFF covers exit between the two shared writes.
+    pipe.word(CLAIM)
+        .try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            Acquire,
+            |state| match state {
+                0 | 2 | CLAIM_HANDOFF => Some(CLAIM_HANDOFF),
+                1 | 3 if pipe.get(CLIENT_FLAGS) & OWNER_EVENT != 0 => Some(CLAIM_HANDOFF),
+                _ => None,
+            },
+        )
+        .map_err(|_| Error::Busy)?;
+    pipe.word(CLIENT_FLAGS).fetch_or(OWNER_EVENT, Release);
+    pipe.put(CLAIM, 3);
+    Ok(owner)
+}
+
 impl Remote {
     pub fn open(
         key: Key,
@@ -35,7 +68,7 @@ impl Remote {
         let mut remote = Self {
             key,
             local: false,
-            claimed: false,
+            owner: None,
             pipe,
             passthrough,
             silent_capture_sent: false,
@@ -50,14 +83,7 @@ impl Remote {
             direct: zeros(n)?,
             looper: None,
         };
-        remote
-            .pipe
-            .word(CLAIM)
-            .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |v| {
-                matches!(v, 0 | 2).then_some(3)
-            })
-            .map_err(|_| Error::Busy)?;
-        remote.claimed = true;
+        remote.owner = Some(claim(&remote.pipe, key)?);
         remote.pipe.put(NOTICES, 0);
         Ok(remote)
     }
@@ -168,11 +194,7 @@ impl Remote {
         Wake(self.pipe.request.clone())
     }
     fn capability_flags(&self) -> u64 {
-        if self.looper.is_some() {
-            HAS_LOOPER
-        } else {
-            0
-        }
+        OWNER_EVENT | if self.looper.is_some() { HAS_LOOPER } else { 0 }
     }
     // A matching peer can only be found in the same loaded host library.
     // GRAPH serializes installation/removal against hardware callbacks.
@@ -358,7 +380,13 @@ impl Remote {
 impl Drop for Remote {
     fn drop(&mut self) {
         self.detach();
-        if self.claimed {
+        if self.owner.is_some() {
+            // Clear ownership before a legacy client can reserve the slot.
+            // Preserve any completed audio and its cancellation/capture flags.
+            self.pipe.put(CLAIM, CLAIM_HANDOFF);
+            self.pipe
+                .word(CLIENT_FLAGS)
+                .fetch_and(!OWNER_EVENT, Release);
             self.pipe.put(CLAIM, 2);
             signal(&self.pipe.done)
         }
