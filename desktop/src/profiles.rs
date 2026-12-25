@@ -209,6 +209,27 @@ pub fn remember(a: &mut App) {
 pub fn startup(a: &mut App, file: Option<OsString>, auto: bool) -> bool {
     restore(a, file, auto, index().and_then(|p| Library::read(&p)))
 }
+
+/// Load a remembered file and report whether it matches the session's
+/// device, width and (when available) saved routes. Explicit Open uses App::load.
+pub(super) fn load_session_file(
+    a: &mut App,
+    path: &Path,
+    routes: Option<&[u8]>,
+) -> Result<bool, String> {
+    let device = (a.driver, a.channels);
+    let layout = (a.prefs.inputs, a.prefs.outputs);
+    a.load(path)
+        .map_err(|e| format!("{} · {e}", path.display()))?;
+    if (a.driver, a.channels) != device {
+        return Ok(false);
+    }
+    // ALP stores one width. The matching device supplies both counts even
+    // when the user has edited the routes or disabled automatic startup.
+    (a.prefs.inputs, a.prefs.outputs) = layout;
+    Ok(routes.is_none_or(|saved| a.encode(false).as_deref().ok() == Some(saved)))
+}
+
 fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<Library>) -> bool {
     match library {
         Ok(lib) => a.profiles = lib,
@@ -232,28 +253,16 @@ fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<
     };
     let path = a.profiles.paths[i].clone();
     let snapshot = auto.then(|| a.encode(false).unwrap());
-    let device = (a.driver, a.channels);
-    let layout = (a.prefs.inputs, a.prefs.outputs);
-    match a.load(&path) {
-        Ok(()) => {
-            // ALP stores a single width. The device settings supply both
-            // counts even on manual startup or after edits to the routes.
-            let same_device = (a.driver, a.channels) == device;
-            if same_device {
-                (a.prefs.inputs, a.prefs.outputs) = layout;
-            }
-            if let Some(bytes) = snapshot {
-                if same_device && a.encode(false).unwrap() == bytes {
-                    return true;
-                }
-                a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
-            }
+    match load_session_file(a, &path, snapshot.as_deref()) {
+        Ok(false) if auto => {
+            a.note = asio_link_host::tr!(PROFILE_CHANGED_AUTO_START_CANCELLED).into();
         }
+        Ok(_) => return auto,
         Err(e) => {
             if auto {
                 a.clear_document()
             }
-            a.note = format!("{} · {e}", path.display());
+            a.note = e;
         }
     }
     false
@@ -453,6 +462,9 @@ fn standalone_auto_start_distinguishes_an_unreadable_index_from_a_missing_one() 
     }
 }
 
+#[cfg(test)]
+const ASYMMETRIC_LAYOUTS: [(usize, usize); 4] = [(2, 32), (32, 2), (0, 32), (32, 0)];
+
 #[test]
 fn recent_alp_preserves_device_layout_without_automatic_start() {
     let path = std::env::temp_dir().join(format!("{:?}.alp", GUID::new().unwrap()));
@@ -477,7 +489,7 @@ fn recent_alp_preserves_device_layout_without_automatic_start() {
         assert!(!a.dirty());
         (a.prefs.inputs, a.prefs.outputs)
     };
-    for pair in [(2, 32), (32, 2)] {
+    for pair in ASYMMETRIC_LAYOUTS {
         assert_eq!(open(saved.driver, pair, false), pair);
         assert_eq!(open(saved.driver, pair, true), pair);
     }
@@ -495,8 +507,7 @@ fn standalone_auto_start_preserves_asymmetric_alp_channels() {
     session.map(2, 0, false);
     session.save_copy(&path).unwrap();
     let saved = session.encode(false).unwrap();
-    let layouts = [(2, 32), (32, 2)];
-    let restored = layouts.map(|(inputs, outputs)| {
+    let restored = ASYMMETRIC_LAYOUTS.map(|(inputs, outputs)| {
         let mut a = App::new();
         a.driver = session.driver;
         a.channels = session.channels;
@@ -513,7 +524,7 @@ fn standalone_auto_start_preserves_asymmetric_alp_channels() {
         (a.prefs.inputs, a.prefs.outputs)
     });
     fs::remove_file(path).unwrap();
-    assert_eq!(restored, layouts);
+    assert_eq!(restored, ASYMMETRIC_LAYOUTS);
 }
 
 #[test]

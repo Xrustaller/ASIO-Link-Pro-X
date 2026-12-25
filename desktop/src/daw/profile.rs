@@ -63,43 +63,35 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
     a.channels = inputs.max(outputs);
     a.prefs = cfg;
     a.clear_document();
-    let path = match path {
-        Ok(path) => path,
-        Err(e) => {
+    let restored = match path {
+        Ok(Some(path)) => profiles::load_session_file(a, &path, Some(profile)),
+        Ok(None) => {
             a.restore_tool(profile);
-            a.note = asio_link_host::local_format!(FMT_DAW_PROFILE, e = e);
-            return Restoration::Review;
+            Ok(true)
         }
+        Err(e) => Err(asio_link_host::local_format!(FMT_DAW_PROFILE, e = e)),
     };
-    if let Some(path) = path {
-        if let Err(e) = a.load(&path) {
-            // A removable or damaged profile must not replace the last
-            // known mix with an empty graph when the user retries Start.
+    match restored {
+        Ok(true) => {}
+        Err(e) => {
+            // A broken link or profile must not replace the last known mix
+            // with an empty graph when the user retries Start.
             a.restore_tool(profile);
-            a.note = format!("{} · {e}", path.display());
+            a.note = e;
             return Restoration::Review;
         }
-        // The routing payload excludes the ALP driver and channel header.
-        // Never offer another device's routes or driver as the DAW's own.
-        if a.driver != Some(id) {
-            a.clear_document();
-            a.driver = Some(id);
-            a.channels = inputs.max(outputs);
-            (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
-            a.restore_tool(profile);
+        Ok(false) => {
+            // Keep edits for review only if they belong to the same device.
+            if a.driver != Some(id) {
+                a.clear_document();
+                a.driver = Some(id);
+                a.channels = inputs.max(outputs);
+                (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
+                a.restore_tool(profile);
+            }
             a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
             return Restoration::Review;
         }
-        let same_width = a.channels == inputs.max(outputs);
-        if same_width {
-            (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
-        }
-        if !same_width || a.encode(false).as_deref().ok() != Some(profile) {
-            a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
-            return Restoration::Review;
-        }
-    } else {
-        a.restore_tool(profile);
     }
     if a.drivers.iter().any(|entry| entry.id == id) {
         Restoration::Ready
