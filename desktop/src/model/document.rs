@@ -161,9 +161,12 @@ impl App {
         }
     }
     pub fn dirty(&self) -> bool {
-        self.saved_session
-            .is_some_and(|s| self.driver != Some(s.id) || self.channels != s.channels)
-            || !self.matches_saved()
+        self.saved_session.is_some_and(|s| {
+            // DAW startup clears the recent ALP driver before asking for a device.
+            // Only a concrete replacement changes the driver in that session.
+            let picking_driver = self.daw.is_some() && self.driver.is_none();
+            self.channels != s.channels || (!picking_driver && self.driver != Some(s.id))
+        }) || !self.matches_saved()
     }
 
     fn matches_saved(&self) -> bool {

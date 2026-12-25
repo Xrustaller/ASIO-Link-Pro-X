@@ -60,6 +60,77 @@ fn only_wait_for_a_missing_driver_with_a_valid_saved_session() {
     fs::remove_dir(dir).unwrap();
 }
 
+fn recent_alp_before_driver_choice() -> (App, PathBuf, GUID) {
+    let (mut a, dir) = test_session();
+    let id = GUID::new().unwrap();
+    a.drivers.push(asio_link_host::catalog::Entry {
+        id,
+        name: "DAW".into(),
+    });
+    a.driver = Some(id);
+    a.create_profile(&dir.join("daw.oas")).unwrap();
+    a.map(2, 0, false);
+    a.save_current().unwrap();
+    save(&a, true).unwrap();
+
+    // DAW startup opens the most recent profile before clearing its driver.
+    let recent = dir.join("recent.alp");
+    a.clear_document();
+    a.driver = Some(GUID::new().unwrap());
+    a.channels = 32;
+    a.save_copy(&recent).unwrap();
+    a.load(&recent).unwrap();
+    assert!(!restore_selected(&mut a, None));
+    assert_eq!(a.driver, None);
+    assert!(a.routes.is_empty());
+    (a, dir, id)
+}
+
+#[test]
+fn first_driver_choice_restores_daw_routes_after_clearing_alp_driver() {
+    let (mut a, dir, id) = recent_alp_before_driver_choice();
+    assert!(apply_choice(&mut a, id, false));
+    assert_eq!(a.path, Some(dir.join("daw.oas")));
+    assert_eq!(a.driver, Some(id));
+    assert!(!a.routes.is_empty());
+    assert!(!a.dirty());
+    assert!(!a.prefs.wdm);
+
+    // Clearing the driver must not bypass review of a missing DAW profile.
+    a.load(&dir.join("recent.alp")).unwrap();
+    assert!(!restore_selected(&mut a, None));
+    fs::remove_file(dir.join("daw.oas")).unwrap();
+    assert!(!apply_choice(&mut a, id, true));
+    remove_test_session(dir);
+}
+
+#[test]
+fn first_driver_choice_preserves_unsaved_alp_routes_and_width() {
+    let (mut a, dir, id) = recent_alp_before_driver_choice();
+    let recent = dir.join("recent.alp");
+    a.map(2, 0, false);
+    let edited = a.encode(false).unwrap();
+    assert!(apply_choice(&mut a, id, false));
+    assert_eq!(a.path.as_ref(), Some(&recent));
+    assert_eq!(a.encode(false).unwrap(), edited);
+
+    a.load(&recent).unwrap();
+    assert!(!restore_selected(&mut a, None));
+    a.channels = 64;
+    assert!(apply_choice(&mut a, id, false));
+    assert_eq!(a.path, Some(recent));
+    assert_eq!(a.channels, 64);
+    assert!(a.routes.is_empty());
+    remove_test_session(dir);
+}
+
+fn remove_test_session(dir: PathBuf) {
+    for item in fs::read_dir(&dir).unwrap() {
+        fs::remove_file(item.unwrap().path()).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
 #[test]
 fn restores_profile_by_driver() {
     let (mut a, dir) = test_session();
@@ -137,8 +208,5 @@ fn restores_profile_by_driver() {
     assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
     assert!(!apply_choice(&mut a, ids[0], false));
     assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
-    for item in fs::read_dir(&dir).unwrap() {
-        fs::remove_file(item.unwrap().path()).unwrap();
-    }
-    fs::remove_dir(dir).unwrap();
+    remove_test_session(dir);
 }
