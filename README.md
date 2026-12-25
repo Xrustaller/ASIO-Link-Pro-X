@@ -1,6 +1,6 @@
-# ASIO Link Pro X v0.8.0
+# ASIO Link Pro X v0.8.1
 
-[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.0/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.8.0) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
+[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.8.1) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
 
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -73,7 +73,7 @@ Each **HOST IN** channel carries the sum of its sources. Give a source its own H
 
 If the saved ASIO device is still starting up when the DAW opens, X retries for a limited time. It also responds to driver resets and changes in buffer size or sample rate.
 
-The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.0/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. Windows audio routing requires **ASIOVADPRO**. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
+The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. Windows audio routing requires **ASIOVADPRO**. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
 
 ## Screenshots
 
@@ -90,7 +90,7 @@ The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/
 <summary>Settings and About</summary>
 
 ![ASIO driver, engine mode, startup settings and monitoring](docs/settings.png)
-![About ASIO Link Pro X v0.8.0](docs/about.png)
+![About ASIO Link Pro X v0.8.1](docs/about.png)
 
 </details>
 

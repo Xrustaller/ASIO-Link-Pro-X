@@ -1,6 +1,6 @@
-# ASIO Link Pro X v0.8.0
+# ASIO Link Pro X v0.8.1
 
-[**English**](README.md) · [Скачать для Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.0/ASIO-Link-Pro-X-x64-Setup.exe) · [Что нового](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.8.0) · [Сборка](BUILD.ru.md) · [Сообщить об ошибке](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Поддержать проект](https://dalink.to/xrustaller)
+[**English**](README.md) · [Скачать для Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64-Setup.exe) · [Что нового](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.8.1) · [Сборка](BUILD.ru.md) · [Сообщить об ошибке](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Поддержать проект](https://dalink.to/xrustaller)
 
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![Лицензия MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -73,7 +73,7 @@
 
 Если при запуске DAW звуковая карта ещё не готова, X некоторое время повторяет подключение к сохранённому драйверу. Программа также реагирует на сброс драйвера, смену буфера и частоты дискретизации.
 
-Установщик x64 регистрирует ASIO DLL. [Портативная версия](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.0/ASIO-Link-Pro-X-x64.zip) работает самостоятельно без регистрации. В архиве нет драйверов WDM. Для маршрутизации звука Windows нужен **ASIOVADPRO**. В установщике по умолчанию выбран драйвер **2016 года (2.4.3.1)**. Также доступна версия **2017 года (2.4.4.2)**, которую Windows может заблокировать с кодом 52.
+Установщик x64 регистрирует ASIO DLL. [Портативная версия](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64.zip) работает самостоятельно без регистрации. В архиве нет драйверов WDM. Для маршрутизации звука Windows нужен **ASIOVADPRO**. В установщике по умолчанию выбран драйвер **2016 года (2.4.3.1)**. Также доступна версия **2017 года (2.4.4.2)**, которую Windows может заблокировать с кодом 52.
 
 ## Скриншоты
 
@@ -90,7 +90,7 @@
 <summary>Настройки и сведения о программе</summary>
 
 ![Драйвер ASIO, режим движка, параметры запуска и мониторинг](docs/settings-ru.png)
-![О программе ASIO Link Pro X v0.8.0](docs/about-ru.png)
+![О программе ASIO Link Pro X v0.8.1](docs/about-ru.png)
 
 </details>
 
