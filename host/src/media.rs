@@ -284,7 +284,7 @@ impl Ports {
             m.record(&self.out, self.f);
         }
         for x in &mut self.out {
-            *x = x.clamp(-1., 1.)
+            *x = asio_link_core::pcm::limit(*x);
         }
         o.push(&self.out);
     }
@@ -523,9 +523,11 @@ fn network_peaks_before_clipping() {
     ports.secondary = Some(Box::new(second));
     for level in [0.5, 0.75] {
         let mut meter = bridge::Meter::default();
-        ports.send(&[0.; 2048], &[level; 2048], Some(&mut meter));
+        let mut driver = [level; 2048];
+        driver[1] = f64::NAN;
+        ports.send(&[0.; 2048], &driver, Some(&mut meter));
         for reader in [&rx, &rx2] {
-            assert_eq!(reader.ready.try_recv().unwrap()[0], 1.);
+            assert_eq!(&reader.ready.try_recv().unwrap()[..3], &[1., 0., 1.]);
         }
         assert_eq!(
             [meter.0[0], ports.aux_peaks[3].0[0]],

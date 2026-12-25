@@ -137,7 +137,9 @@ impl Channel {
     }
 }
 
-pub(crate) fn limit(x: f64) -> f64 {
+/// Bound an output sample to full scale and replace NaN with silence.
+#[inline]
+pub fn limit(x: f64) -> f64 {
     if x.is_nan() {
         0.
     } else {

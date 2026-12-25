@@ -1,5 +1,57 @@
 use super::*;
 
+#[test]
+fn rate_conversion_cannot_reverse_a_full_scale_transition() {
+    let mut block = [0.; 16 * 256];
+    block[..128].fill(1.);
+    block[128..256].fill(-1.);
+    let mut filtered = vec![];
+    let mut data = vec![];
+    let mut reader = BlockReader::default();
+    for bits in [24, 16, 32] {
+        let c = codec(bits).unwrap();
+        let mut bank = resample::Bank::new(48000, 44100, bits, 256, false, false).unwrap();
+        let mut frames = 0;
+        for seq in 0..16 {
+            bank.process(&block, &mut filtered).unwrap();
+            let f = filtered.len() / 16;
+            if f == 0 {
+                continue;
+            }
+            packet(&mut data, &filtered, c, f, 0, seq).unwrap();
+            let audio = reader.read(&mut &data[..], c, 16).unwrap();
+            for (&raw, &decoded) in filtered[..f].iter().zip(audio) {
+                assert!(
+                    (raw.clamp(-1., 1.) - decoded).abs() < 0.00004,
+                    "PCM{bits} {raw} encoded as {decoded}"
+                );
+            }
+            frames += f;
+        }
+        assert!(frames > 256);
+    }
+}
+
+#[test]
+fn resampled_peaks_keep_their_polarity_on_the_wire() {
+    let mut samples = [0.; 16 * 5];
+    samples[..5].copy_from_slice(&[1.125, -1.125, 0.25, f64::NAN, -0.5]);
+    let mut packet_bytes = vec![];
+    let mut reader = BlockReader::default();
+    for bits in [16, 24, 32] {
+        let c = codec(bits).unwrap();
+        packet(&mut packet_bytes, &samples, c, 5, 0, 0).unwrap();
+        let decoded = reader.read(&mut &packet_bytes[..], c, 16).unwrap();
+        for (&actual, expected) in decoded.iter().zip([1., -1., 0.25, 0., -0.5]) {
+            assert!(
+                (actual - expected).abs() < 0.00004,
+                "PCM{bits} {actual} vs {expected}"
+            );
+        }
+        assert!(decoded[5..].iter().all(|&x| x == 0.));
+    }
+}
+
 struct Fragmented<'a> {
     wire: &'a [u8],
     max: usize,

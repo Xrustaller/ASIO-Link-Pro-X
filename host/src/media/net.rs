@@ -86,8 +86,8 @@ fn packet(
         }
         let start = b.len();
         b.resize(start + bytes, 0);
-        c.encode(lane, &mut b[start..], 256, None)
-            .map_err(|_| bad())?
+        // The resampling filter can overshoot even for full-scale input.
+        c.encode_device(lane, &mut b[start..]).map_err(|_| bad())?;
     }
     Ok(())
 }
