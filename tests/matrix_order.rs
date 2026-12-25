@@ -1,5 +1,53 @@
 use asio_link_core::matrix::{transfer, Matrix};
 
+#[test]
+fn unity_routes_copy_only_available_channels_and_clear_the_rest() {
+    let samples = [-0.0, f64::from_bits(0x7ff8_0000_0000_0042), -1.5, 0.25, 0.0];
+    let f = samples.len();
+    for n in [0, 1, 3, 64] {
+        let matrix = Matrix::new((0..n).rev().map(|i| (i, i, 1.)).collect()).unwrap();
+        assert!(matrix.is_identity(n));
+        assert!(!matrix.is_identity(n + 1));
+        for (inputs, outputs) in [(0, 4), (4, 0), (1, 3), (3, 1), (64, 64), (64, 65)] {
+            let input = samples.repeat(inputs);
+            let mut out = vec![1.; f * outputs];
+            matrix.render(f, &input, &mut out).unwrap();
+            let copied = n.min(inputs).min(outputs) * f;
+            for (i, sample) in out.iter().enumerate() {
+                let expected = if i < copied { input[i] } else { 0. };
+                assert_eq!(sample.to_bits(), expected.to_bits());
+            }
+        }
+        assert!(matrix.render(0, &[], &mut []).is_err());
+        assert!(matrix.render(f, &[1.], &mut []).is_err());
+        assert!(matrix.render(f, &[], &mut [1.]).is_err());
+    }
+}
+
+#[test]
+fn unity_shortcut_excludes_gaps_duplicates_gain_and_metered_rendering() {
+    for (routes, expected) in [
+        (vec![(0, 0, 1.), (2, 2, 1.)], [1., 0., 3.]),
+        (vec![(0, 0, 1.), (0, 0, 1.)], [2., 0., 0.]),
+        (vec![(0, 0, 1.), (1, 1, 0.5)], [1., 1., 0.]),
+        (vec![(0, 0, 1.), (2, 1, 1.)], [1., 3., 0.]),
+    ] {
+        let matrix = Matrix::new(routes).unwrap();
+        assert!(!matrix.is_identity(2));
+        let mut out = [9.; 3];
+        matrix.render(1, &[1., 2., 3.], &mut out).unwrap();
+        assert_eq!(out, expected);
+    }
+    let matrix = Matrix::new(vec![(0, 0, 1.)]).unwrap();
+    let mut peaks = [0; 2];
+    let mut out = [9.; 2];
+    matrix
+        .render_metered(1, &[0.5, 0.25], &mut out, &mut peaks)
+        .unwrap();
+    assert_eq!(out, [0.5, 0.]);
+    assert!(peaks[0] > peaks[1] && peaks[1] > 0);
+}
+
 // Independent destination-first traversal used before routes were sorted.
 // Include silent cells, duplicates, missing destinations and custom widths.
 #[test]

@@ -45,6 +45,8 @@ pub fn transfer(
 
 pub struct Matrix {
     idle_gain: f64,
+    // All routes form a contiguous unity prefix, possibly empty.
+    identity: bool,
     // Stable destination order preserves the original sum order, including duplicates.
     connections: Vec<(usize, usize, f64)>,
 }
@@ -60,19 +62,19 @@ impl Matrix {
             return Err("Non-finite gain");
         }
         connections.sort_by_key(|&(_, dst, _)| dst);
+        let identity = connections
+            .iter()
+            .enumerate()
+            .all(|(i, &route)| route == (i, i, 1.));
         Ok(Self {
             connections,
             idle_gain,
+            identity,
         })
     }
     /// Exactly one unity connection per channel, with no other routes.
     pub fn is_identity(&self, channels: usize) -> bool {
-        self.connections.len() == channels
-            && self
-                .connections
-                .iter()
-                .enumerate()
-                .all(|(i, &route)| route == (i, i, 1.))
+        self.identity && self.connections.len() == channels
     }
     pub fn is_empty(&self) -> bool {
         self.connections.is_empty()
@@ -160,6 +162,15 @@ impl Matrix {
         let outputs = output.len() / frames;
         if meters.as_ref().is_some_and(|m| m.len() != inputs) {
             return Err("Meter count mismatch");
+        }
+        if self.identity
+            && meters.is_none()
+            && outputs <= self.connections.len()
+            && outputs <= inputs
+        {
+            // A complete set of planar unity routes is one contiguous copy.
+            output.copy_from_slice(&input[..output.len()]);
+            return Ok(());
         }
         let mut routes = self.connections.iter().peekable();
         let mut seen = 0u64;

@@ -25,7 +25,13 @@ fn median_ns(mut f: impl FnMut()) -> u128 {
 #[test]
 #[ignore = "local timing, no audio devices"]
 fn routing() {
-    for (n, f, fan) in [(32, 256, 1), (64, 64, 1), (64, 256, 4), (64, 64, 16)] {
+    for (n, f, fan) in [
+        (32, 64, 1),
+        (32, 256, 1),
+        (64, 64, 1),
+        (64, 256, 4),
+        (64, 64, 16),
+    ] {
         let routes = (0..n)
             .flat_map(|i| (0..fan).map(move |j| (i, (i + j) % n, 1. / fan as f64)))
             .collect();
