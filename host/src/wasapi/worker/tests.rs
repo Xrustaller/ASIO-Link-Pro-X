@@ -104,6 +104,44 @@ fn rack(cfg: &Config) -> Box<Rack> {
 }
 
 #[test]
+fn callback_peaks_match_pcm_across_mono_stereo_and_unaligned_blocks() {
+    for channels in [1, 2] {
+        for frames in [1, 7, 32, 63, 64, 257, 512] {
+            let mut port = Port::new(&endpoint("monitor", channels), RATE, frames);
+            let shared = Arc::get_mut(&mut port.shared).unwrap();
+            shared.queue.base = frames;
+            shared.online.store(true, Release);
+            let mut held = [0.125, 0.25];
+            let mut incoming = held;
+            let mut outgoing = held;
+            let mut samples = vec![0.; frames * 2];
+            let mut actual = samples.clone();
+            for block in 0..5 {
+                for (i, x) in samples.iter_mut().enumerate() {
+                    *x = match (block + i) % 29 {
+                        0 => f64::NAN,
+                        1 => f64::INFINITY,
+                        2 => f64::MAX,
+                        3 => -0.,
+                        _ => ((block + i) as f64 * 0.29).sin() * 1.7,
+                    };
+                }
+                port.send(&samples, &mut outgoing);
+                port.receive(&mut actual, &mut incoming);
+                for (i, (&x, &y)) in samples.iter().zip(&actual).enumerate() {
+                    let ch = i / frames;
+                    let expected = if ch < channels { finite(x as f32) } else { 0. };
+                    assert_eq!(y.to_bits(), f64::from(expected).to_bits());
+                    held[ch] = f32::max(held[ch], expected.abs());
+                }
+                assert_eq!(incoming, held);
+                assert_eq!(outgoing, held);
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_monitor_and_daw_return_mix_across_different_device_rates() {
     let mut cfg = Config::default();
     cfg.inputs[2] = Some(endpoint("microphone", 2));

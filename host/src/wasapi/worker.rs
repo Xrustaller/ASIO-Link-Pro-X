@@ -104,8 +104,7 @@ impl Port {
             && shared.queue.pop(f, |i, [l, r]| {
                 lane[i] = f64::from(l);
                 lane[f + i] = f64::from(r);
-                peak[0] = peak[0].max(l.abs());
-                peak[1] = peak[1].max(r.abs());
+                include(&mut peak, l, r);
             })
         {
             *peaks = peak;
@@ -132,8 +131,7 @@ impl Port {
             } else {
                 0.
             };
-            peak[0] = peak[0].max(l.abs());
-            peak[1] = peak[1].max(r.abs());
+            include(&mut peak, l, r);
             [l, r]
         }) {
             *peaks = peak;
@@ -192,6 +190,17 @@ fn run_session(
         run(&mut stream)
     }))
     .unwrap_or_else(|_| Err("Windows audio worker stopped unexpectedly".into()))
+}
+
+// Queue samples are finite and peaks start at zero. An ordered comparison
+// lets the compiler reduce both peaks in the copy loop.
+fn include(peak: &mut [f32; 2], l: f32, r: f32) {
+    if l.abs() > peak[0] {
+        peak[0] = l.abs();
+    }
+    if r.abs() > peak[1] {
+        peak[1] = r.abs();
+    }
 }
 
 fn finite(value: f32) -> f32 {
