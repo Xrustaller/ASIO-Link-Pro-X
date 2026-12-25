@@ -21,13 +21,35 @@ impl Live {
     // Until the host accepts the format and the invitation is published,
     // dropping the policy must still restore the original Windows formats.
     pub(crate) fn confirm_start(&mut self, a: &App, persist: bool) -> Result<(), String> {
-        self.set_windows(&a.windows)?;
         daw::publish(a, self, persist)?;
         if let Some(policy) = &mut self.policy {
             policy.commit();
         }
         self.started = true;
+        // WASAPI is optional. Its setup must not delay the DAW invitation or
+        // unwind an already running ASIO session during a format change.
+        self.start_windows(&a.windows, Instant::now());
         Ok(())
+    }
+
+    fn start_windows(&mut self, cfg: &asio_link_host::wasapi::Config, now: Instant) {
+        if let Err(e) = self.set_windows(cfg) {
+            self.warnings.windows = Some(format!("{} · {e}", asio_link_host::tr!(WASAPI_ERROR)));
+            self.windows_retry_at = Some(now + Duration::from_secs(1));
+        }
+    }
+
+    pub(super) fn retry_windows(&mut self, cfg: &asio_link_host::wasapi::Config, now: Instant) {
+        // Only retry a failed initial rack install. The individual endpoint
+        // workers handle their own reconnects. Never cache an old selection.
+        if self.windows_retry_at.is_some_and(|at| now >= at)
+            && self.started
+            && !self.pending
+            && !self.rejected
+            && self.requested_driver().is_none()
+        {
+            self.start_windows(cfg, now);
+        }
     }
 }
 pub unsafe fn toggle(win: HWND) {
@@ -269,4 +291,56 @@ unsafe fn open_device(
         ));
     }
     Ok(l)
+}
+
+#[cfg(test)]
+pub(super) fn invalid_windows_selection() -> asio_link_host::wasapi::Config {
+    // Rejected by the host's config validator, before creating any workers.
+    let mut cfg = asio_link_host::wasapi::Config::default();
+    cfg.inputs[0] = Some(asio_link_host::wasapi::Endpoint {
+        id: String::new(),
+        name: "Offline probe".into(),
+        channels: 1,
+        rate: 44_100,
+    });
+    cfg
+}
+
+#[test]
+#[ignore = "isolated ASIO owner with an invalid Windows routing config"]
+fn failed_windows_setup_keeps_asio_running_and_retries_current_selection() {
+    let mut a = App::new();
+    a.profile = daw::direct(32).main;
+    a.windows = invalid_windows_selection();
+    let mut live = Live::prepared_probe(a.profile.clone());
+    live.warnings.policy.push("WDM".into());
+    live.confirm_start(&a, false).unwrap();
+    assert!(live.started && !live.rejected && !live.windows_active);
+    assert!(live.warnings.windows.is_some());
+    assert_eq!(live.pulse(0)[0], 1.);
+    assert!(live.tick(&a.profile));
+
+    let due = live.windows_retry_at.unwrap();
+    live.retry_windows(&a.windows, due - Duration::from_millis(1));
+    assert_eq!(live.windows_retry_at, Some(due));
+    live.retry_windows(&a.windows, due);
+    let next = live.windows_retry_at.unwrap();
+    assert!(next > due);
+    assert_eq!(live.pulse(1)[1], 1.);
+    assert!(live.tick(&a.profile));
+    assert_eq!(live.activity.blocks, 2);
+
+    // Changes made while the rack was unavailable replace the failed config.
+    live.retry_windows(&Default::default(), next);
+    assert!(live.windows_retry_at.is_none());
+    assert!(live.warnings.windows.is_none());
+    assert_eq!(live.warnings.iter().next().unwrap(), "WDM");
+
+    // A user clearing the last device must cancel even an overdue retry.
+    live.start_windows(&a.windows, next);
+    let stale = live.windows_retry_at.unwrap();
+    live.set_windows(&Default::default()).unwrap();
+    live.retry_windows(&a.windows, stale);
+    assert!(live.windows_retry_at.is_none() && live.warnings.windows.is_none());
+    assert_eq!(live.pulse(0)[0], 1.);
 }

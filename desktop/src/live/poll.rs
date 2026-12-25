@@ -164,6 +164,9 @@ pub unsafe fn tick(win: HWND, id: usize) {
     let event = app(|a| {
         let live = a.live.as_mut()?;
         if live.tick(&a.profile) {
+            if !a.switching {
+                live.retry_windows(&a.windows, Instant::now());
+            }
             // Opening hardware and publishing an invitation do not prove
             // that the DAW accepted the new format and returned audio.
             if live.awaiting_return && live.activity.daw_progress.is_some_and(|(_, done)| done > 0)
@@ -250,9 +253,11 @@ fn format_change_tracks_the_settings_used_to_open_the_driver() {
     a.driver = Some(DriverId::new().unwrap());
     a.channels = 32;
     a.profile = daw::direct(32).main;
+    a.windows = startup::invalid_windows_selection();
     let mut l = Live::prepared_probe(a.profile.clone());
     l.awaiting_return = true; // do not persist a test session
     l.confirm_start(&a, false).unwrap();
+    assert!(l.primary.is_some() && l.warnings.windows.is_some());
     a.live = Some(l);
     a.prefs.strict = true;
     a.prefs.allow32 = true;
@@ -295,6 +300,7 @@ fn format_change_tracks_the_settings_used_to_open_the_driver() {
     app(|a| {
         let l = a.live.as_ref().unwrap();
         assert!(l.started && l.awaiting_return);
+        assert!(l.primary.is_some() && l.warnings.windows.is_some());
         assert_eq!(l.initial_flags, a.prefs.flags());
     });
     // The DAW can ask for a different format between selecting another

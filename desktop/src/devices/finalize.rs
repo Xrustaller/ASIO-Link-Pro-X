@@ -10,13 +10,17 @@ pub const FINISH_TIMER: usize = 78;
 #[derive(Default)]
 pub(crate) struct WdmWarnings {
     pub policy: Vec<String>,
+    pub windows: Option<String>,
     // Friendly names can change or be shared by multiple Windows outputs.
     outputs: std::collections::BTreeMap<String, String>,
 }
 
 impl WdmWarnings {
     pub fn iter(&self) -> impl Iterator<Item = &String> {
-        self.outputs.values().chain(&self.policy)
+        self.windows
+            .iter()
+            .chain(self.outputs.values())
+            .chain(&self.policy)
     }
 
     fn observe(&mut self, id: &str, result: Result<(), String>) {

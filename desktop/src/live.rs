@@ -84,6 +84,7 @@ pub struct Live {
     pub(crate) windows_status: asio_link_host::wasapi::Status,
     pub(crate) windows_dirty: bool,
     windows_active: bool,
+    windows_retry_at: Option<Instant>,
     driver_choice: Option<DriverChoice>,
     pub awaiting_return: bool,
     #[cfg(test)]
@@ -129,6 +130,7 @@ impl Live {
             windows_status: Default::default(),
             windows_dirty: false,
             windows_active: false,
+            windows_retry_at: None,
             driver_choice: None,
             awaiting_return: false,
             #[cfg(test)]
@@ -277,15 +279,17 @@ impl Live {
         cfg: &asio_link_host::wasapi::Config,
     ) -> Result<(), String> {
         let enabled = cfg.inputs.iter().chain(&cfg.outputs).any(Option::is_some);
-        if !self.windows_active && !enabled {
-            return Ok(());
+        if self.windows_active || enabled {
+            self.stream().set_windows(cfg)?;
         }
-        self.stream().set_windows(cfg)?;
         self.windows_applied(enabled);
         Ok(())
     }
 
     fn windows_applied(&mut self, enabled: bool) {
+        // A successful profile change or a manual clear supersedes startup.
+        self.windows_retry_at = None;
+        self.warnings.windows = None;
         self.windows_status = Default::default();
         self.windows_dirty = true;
         self.windows_active = enabled;

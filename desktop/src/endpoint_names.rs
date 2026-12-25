@@ -1,9 +1,11 @@
 //! Read Windows endpoint aliases without opening a stream. Render and capture
 //! share Wave numbers, but Windows stores their user labels independently.
 use super::*;
+use asio_link_host::wasapi::{Config, Endpoint};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::mpsc::{channel, Receiver, TryRecvError},
+    thread::{Builder, JoinHandle},
 };
 use windows::Win32::System::{
     Registry::*,
@@ -96,6 +98,9 @@ impl Watch {
 }
 
 type Scan = (Names, Option<Watch>);
+type WindowsScan = (Vec<Endpoint>, Option<Watch>);
+const WINDOWS_POLL_MS: u32 = 50;
+const WINDOWS_IDLE_MS: u32 = 1500;
 
 // Keep names transient. A rename or temporarily unavailable endpoint must
 // neither mark the profile dirty nor change a slot's routing identity.
@@ -103,15 +108,13 @@ type Scan = (Names, Option<Watch>);
 pub(crate) struct WindowsNames {
     active: bool,
     watch: Option<Watch>,
-    ports: Vec<asio_link_host::wasapi::Endpoint>,
-    scanning: bool,
+    ports: Vec<Endpoint>,
+    worker: Option<JoinHandle<()>>,
+    pending: Option<Receiver<WindowsScan>>,
 }
 
 impl WindowsNames {
-    pub fn lookup<'a>(
-        &'a self,
-        saved: &'a asio_link_host::wasapi::Endpoint,
-    ) -> &'a asio_link_host::wasapi::Endpoint {
+    pub fn lookup<'a>(&'a self, saved: &'a Endpoint) -> &'a Endpoint {
         self.ports
             .iter()
             .find(|p| p.id == saved.id)
@@ -119,6 +122,9 @@ impl WindowsNames {
     }
 
     pub fn invalidate(&mut self) {
+        // Closing the receiver also discards a reply already in flight.
+        // Retain the thread handle so rapid edits cannot stack MMDevice calls.
+        self.pending = None;
         self.watch = None;
         self.ports.clear();
     }
@@ -140,78 +146,168 @@ impl WindowsNames {
             _key: owner,
         })
     }
+
+    fn scan(directions: [bool; 2]) -> Option<WindowsScan> {
+        // Arm before enumerating. A notification during either direction
+        // invalidates the entire snapshot, even after the worker has exited.
+        let watch = unsafe { Self::subscribe() };
+        let mut list = Vec::new();
+        for (enabled, input) in directions.into_iter().zip([true, false]) {
+            if enabled {
+                list.extend(asio_link_host::wasapi::list(input).ok()?);
+            }
+        }
+        Some((list, watch))
+    }
+
+    fn tick(
+        &mut self,
+        cfg: &Config,
+        scan: impl FnOnce([bool; 2]) -> Option<WindowsScan> + Send + 'static,
+    ) -> (bool, u32) {
+        if self.worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            return (false, WINDOWS_POLL_MS);
+        }
+        self.worker = None;
+        if let Some(rx) = self.pending.take() {
+            let Ok((list, watch)) = rx.try_recv() else {
+                // Failed enumeration: retain the previous names and retry.
+                return (false, WINDOWS_IDLE_MS);
+            };
+            if watch.as_ref().is_none_or(Watch::unchanged) {
+                let mut ports = Vec::new();
+                for saved in cfg.inputs.iter().chain(&cfg.outputs).flatten() {
+                    if let Some(current) = list.iter().find(|p| p.id == saved.id) {
+                        let mut port = current.clone();
+                        port.channels = saved.channels;
+                        ports.push(port);
+                    }
+                }
+                self.watch = watch;
+                let changed = self.ports != ports;
+                self.ports = ports;
+                return (changed, WINDOWS_IDLE_MS);
+            }
+        }
+        if self.watch.as_ref().is_some_and(Watch::unchanged) {
+            return (false, WINDOWS_IDLE_MS);
+        }
+        self.watch = None;
+        let directions = [&cfg.inputs, &cfg.outputs].map(|slots| slots.iter().any(Option::is_some));
+        if !directions.contains(&true) {
+            return (false, WINDOWS_IDLE_MS);
+        }
+        let (tx, rx) = channel();
+        let job = Builder::new().name("WASAPI labels".into()).spawn(move || {
+            if let Some(result) = scan(directions) {
+                let _ = tx.send(result);
+            }
+        });
+        if let Ok(job) = job {
+            self.worker = Some(job);
+            self.pending = Some(rx);
+            (false, WINDOWS_POLL_MS)
+        } else {
+            (false, WINDOWS_IDLE_MS)
+        }
+    }
 }
 
 pub(crate) unsafe fn sync_windows_timer(win: HWND) {
     app(|a| {
-        let enabled = a
-            .windows
-            .inputs
-            .iter()
-            .chain(&a.windows.outputs)
-            .any(Option::is_some);
+        let enabled = a.has_windows();
         let names = &mut a.windows_names;
         if enabled != names.active {
             if enabled {
                 names.active = SetTimer(Some(win), WINDOWS_TIMER, 150, None) != 0;
             } else {
                 let _ = KillTimer(Some(win), WINDOWS_TIMER);
-                *names = WindowsNames::default();
+                names.active = false;
+                names.invalidate();
             }
         }
     })
 }
 
 pub(crate) unsafe fn refresh_windows(win: HWND) -> bool {
-    if !IsWindowVisible(win).as_bool() || IsIconic(win).as_bool() {
-        return false;
-    }
-    let request = app(|a| {
-        let names = &mut a.windows_names;
-        if !names.active || names.scanning || names.watch.as_ref().is_some_and(Watch::unchanged) {
-            return None;
-        }
-        names.scanning = true;
-        names.watch = WindowsNames::subscribe();
-        Some([
-            a.windows.inputs.iter().any(Option::is_some),
-            a.windows.outputs.iter().any(Option::is_some),
-        ])
-    });
-    let Some(directions) = request else {
-        return false;
-    };
-    let _ = SetTimer(Some(win), WINDOWS_TIMER, 1500, None);
-    // Enumerate outside STATE. MMDevice may pump messages on this thread.
-    let mut list = Vec::new();
-    let mut failed = false;
-    for (enabled, input) in directions.into_iter().zip([true, false]) {
-        if enabled {
-            match asio_link_host::wasapi::list(input) {
-                Ok(mut choices) => list.append(&mut choices),
-                Err(_) => failed = true,
-            }
-        }
-    }
+    let visible = IsWindowVisible(win).as_bool() && !IsIconic(win).as_bool();
     app(|a| {
         let names = &mut a.windows_names;
-        names.scanning = false;
-        if failed {
-            names.watch = None;
+        if !names.active {
+            return false;
         }
-        let mut ports = vec![];
-        for saved in a.windows.inputs.iter().chain(&a.windows.outputs).flatten() {
-            if let Some(current) = list.iter().find(|p| p.id == saved.id) {
-                let mut port = current.clone();
-                port.channels = saved.channels;
-                ports.push(port);
-            }
-        }
-        let changed = names.ports != ports;
-        names.ports = ports;
+        let (changed, delay) = if visible {
+            names.tick(&a.windows, WindowsNames::scan)
+        } else {
+            (false, WINDOWS_IDLE_MS)
+        };
+        let _ = SetTimer(Some(win), WINDOWS_TIMER, delay, None);
         changed
     })
 }
+
+#[test]
+fn windows_alias_scan_is_bounded_and_discards_invalidated_results() {
+    use std::time::{Duration, Instant};
+
+    fn wait(names: &WindowsNames) {
+        let start = Instant::now();
+        while !names.worker.as_ref().unwrap().is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let endpoint = |name: &str| Endpoint {
+        id: "mic".into(),
+        name: name.into(),
+        rate: 48000,
+        channels: 2,
+    };
+    let mut cfg = Config::default();
+    cfg.inputs[2] = Some(Endpoint {
+        channels: 1,
+        ..endpoint("Saved")
+    });
+    let saved = cfg.inputs[2].as_ref().unwrap();
+    let mut names = WindowsNames::default();
+    let (started, ready) = channel();
+    let (resume, gate) = channel();
+    let stale = endpoint("Stale");
+    let first = names.tick(&cfg, move |directions| {
+        started.send(directions).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        Some((vec![stale], None))
+    });
+    assert_eq!(first, (false, WINDOWS_POLL_MS));
+    assert_eq!(
+        ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+        [true, false]
+    );
+    let job = names.worker.as_ref().unwrap().thread().id();
+    assert_ne!(job, std::thread::current().id());
+    names.invalidate();
+    for _ in 0..3 {
+        assert_eq!(names.tick(&cfg, |_| None), (false, WINDOWS_POLL_MS));
+        assert_eq!(names.worker.as_ref().unwrap().thread().id(), job);
+    }
+    resume.send(()).unwrap();
+    wait(&names);
+    let fresh = endpoint("Renamed");
+    let next = names.tick(&cfg, move |_| Some((vec![fresh], None)));
+    assert_eq!(next, (false, WINDOWS_POLL_MS));
+    assert_eq!(names.lookup(saved), saved);
+    wait(&names);
+    assert_eq!(names.tick(&cfg, |_| None), (true, WINDOWS_IDLE_MS));
+    assert_eq!(names.lookup(saved).name, "Renamed");
+    assert_eq!(names.lookup(saved).channels, 1);
+    // Missing watch: poll again. A failed scan must not erase a good name.
+    assert_eq!(names.tick(&cfg, |_| None), (false, WINDOWS_POLL_MS));
+    wait(&names);
+    assert_eq!(names.tick(&cfg, |_| None), (false, WINDOWS_IDLE_MS));
+    assert_eq!(names.lookup(saved).name, "Renamed");
+}
+
 fn scan(group: u32) -> Scan {
     let mut names = Names::default();
     let direction = if group == 2 { "Render" } else { "Capture" };
