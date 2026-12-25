@@ -1,4 +1,5 @@
 use super::*;
+use asio_link_core::oas::Document;
 
 const UNITY_GAIN: i32 = 256;
 
@@ -51,6 +52,26 @@ impl App {
             self.refresh()
         }
     }
+    fn apply_undo(&mut self, doc: &Document) -> Result<(), String> {
+        // A live auxiliary tab is a preview. Compare the canonical main rack
+        // and all other records before using the knob's live delay operation.
+        let start = self.delay_offset(4, 0);
+        let end = start + 8;
+        if let Some(live) = self.live.as_mut().filter(|l| l.jobs[1].is_some()) {
+            let current = self.profile.bytes();
+            let previous = doc.main.bytes();
+            if self.rack == 4
+                && current[start..end] != previous[start..end]
+                && current[..start] == previous[..start]
+                && current[end..] == previous[end..]
+                && self.extra == doc.extra
+            {
+                let delay = f64::from_le_bytes(previous[start..end].try_into().unwrap());
+                return live.network_delay(delay).map_err(|e| e.to_string());
+            }
+        }
+        self.apply_document(&doc.main, &doc.extra)
+    }
     pub fn undo(&mut self) {
         if self.live.is_none() {
             if let Some((rack, bytes)) = self.undo.pop_back() {
@@ -64,11 +85,11 @@ impl App {
         let Some((_, bytes)) = self.undo.back() else {
             return;
         };
-        let Ok(doc) = asio_link_core::oas::Document::parse(bytes.clone()) else {
+        let Ok(doc) = Document::parse(bytes.clone()) else {
             self.note = asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE).into();
             return;
         };
-        if let Err(message) = self.apply_document(&doc.main, &doc.extra) {
+        if let Err(message) = self.apply_undo(&doc) {
             self.note = message;
             return;
         }

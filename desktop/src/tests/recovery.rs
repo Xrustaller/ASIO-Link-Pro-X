@@ -1,8 +1,84 @@
 use super::*;
 
 #[inline(never)]
+fn live_network_delay_undo() {
+    use crate::model::SIZE;
+    use live::Network::Input;
+    let mut a = App::new();
+    a.prefs.net2 = true;
+    a.show_pair(8).unwrap();
+    a.network(4, "127.0.0.2", 0, 0, 35.);
+    a.show_pair(4).unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    a.network(4, "127.0.0.1:0", 0, 0, 10.);
+    let mut original = a.encode(false).unwrap();
+    // A legacy profile can store NETWORK IN before DRIVER IN.
+    original.as_chunks_mut::<{ SIZE }>().0.swap(0, 3);
+    a.restore_tool(&original);
+    a.undo.clear();
+    let mut l = live::Live::simulated(a.profile.clone());
+    l.start_network(false, Input(addr, 10., false)).unwrap();
+    a.live = Some(l);
+    let input = |a: &App| a.live.as_ref().unwrap().network_settings()[0];
+
+    a.parameter(3, Some(0), 12.);
+    let before_turn = a.encode(false).unwrap();
+    a.knob = Some(Knob {
+        group: 4,
+        pair: Some(0),
+        initial: a.delay(4, 0),
+        y: 0,
+    });
+    assert!(a.turn(24));
+    a.finish_turn(false);
+    assert_eq!(input(&a), Some(Input(addr, 18., false)));
+    a.show_pair(8).unwrap();
+    let turned = a.encode(false).unwrap();
+    let base = a.block(4);
+    // The delay exception must not admit changes to a route, the active
+    // stream's settings, the second network rack or the hardware outputs.
+    for field in [
+        base + 16,
+        base + 0x8010,
+        base + 0x8011,
+        base + 0x8012,
+        base + 0x80a8,
+        base + SIZE - 1,
+        PROFILE_SIZE + 0x80a0,
+        original.len() - 1,
+    ] {
+        a.undo.back_mut().unwrap().1[field] ^= 1;
+        a.undo();
+        assert_eq!(a.undo.len(), 2);
+        assert_eq!(input(&a), Some(Input(addr, 18., false)));
+        assert!(!a.note.is_empty() && a.encode(false).unwrap() == turned);
+        a.undo.back_mut().unwrap().1[field] ^= 1;
+    }
+    // The receiver rejects invalid delays. Keep the current patch and history.
+    let ms = base + 0x80a0..base + 0x80a8;
+    a.undo.back_mut().unwrap().1[ms.clone()].copy_from_slice(&251f64.to_le_bytes());
+    a.undo();
+    assert_eq!(a.undo.len(), 2);
+    assert_eq!(input(&a), Some(Input(addr, 18., false)));
+    assert!(!a.note.is_empty() && a.encode(false).unwrap() == turned);
+    a.undo.back_mut().unwrap().1[ms].copy_from_slice(&10f64.to_le_bytes());
+
+    a.undo();
+    assert_eq!(a.delay(4, 0), 10., "{}", a.note);
+    assert_eq!(input(&a), Some(Input(addr, 10., false)));
+    assert_eq!(a.tab(), 8);
+    assert!(a.note.is_empty() && a.encode(false).unwrap() == before_turn);
+    a.undo();
+    assert!(a.undo.is_empty() && a.encode(false).unwrap() == original);
+    assert_eq!(a.tab(), 8);
+    assert_eq!(input(&a), Some(Input(addr, 10., false)));
+    devices::finish(a.live.as_mut().unwrap(), 1).unwrap();
+}
+
+#[inline(never)]
 pub(super) unsafe fn reset_notifications(win: HWND) {
     use asio_link_host::Standalone;
+    live_network_delay_undo();
     let take = || {
         let id = Standalone::RESET_MESSAGE;
         let mut msg = MSG::default();
