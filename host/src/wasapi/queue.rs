@@ -1,7 +1,7 @@
 //! One producer, one consumer. A frame always crosses the thread boundary
 //! as one word, including for mono devices (the right lane is zero).
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -12,7 +12,9 @@ pub(super) struct Queue {
     // also revokes priming, so a late reader cannot restore the old state.
     read: AtomicUsize,
     large_packet: AtomicUsize,
-    pub target: usize,
+    pub base: usize,
+    extra: AtomicUsize,
+    starved: AtomicBool,
     pub drops: AtomicU64,
 }
 
@@ -28,18 +30,41 @@ impl Queue {
             write: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
             large_packet: AtomicUsize::new(0),
-            target,
+            base: target,
+            extra: AtomicUsize::new(0),
+            starved: AtomicBool::new(false),
             drops: AtomicU64::new(0),
         }
     }
 
-    /// The worker is either the producer or consumer. Invalidate reservations
-    /// held by the other side without waiting for a callback to complete.
     pub fn reset(&self) {
+        self.extra.store(0, Relaxed);
+        self.starved.store(false, Relaxed);
+        self.discard();
+    }
+
+    /// Invalidate outstanding reservations without waiting for a callback.
+    /// A gap in the same session preserves the target and starvation signal.
+    pub fn discard(&self) {
         let skip = 2 * self.data.len();
         let base = self.write.fetch_add(skip, AcqRel).wrapping_add(skip);
         self.large_packet.store(0, Relaxed);
         self.read.store(base << 1, Release);
+    }
+
+    pub fn target(&self) -> usize {
+        self.base + self.extra.load(Relaxed)
+    }
+
+    // Only the endpoint thread adjusts the reserve. An active reader keeps
+    // its cursor and acquires the new depth gradually via clock correction.
+    pub fn set_extra(&self, frames: usize) {
+        self.extra
+            .store(frames.min(self.capacity() / 2 - self.base), Relaxed);
+    }
+
+    pub fn take_starvation(&self) -> bool {
+        self.starved.load(Relaxed) && self.starved.swap(false, AcqRel)
     }
 
     pub fn capacity(&self) -> usize {
@@ -65,8 +90,20 @@ impl Queue {
         self.read.load(Acquire) & 1 != 0
     }
 
-    pub fn push(&self, n: usize, mut frame: impl FnMut(usize) -> [f32; 2]) -> bool {
-        let start = self.write.load(Relaxed);
+    pub fn push(&self, n: usize, frame: impl FnMut(usize) -> [f32; 2]) -> bool {
+        self.push_at(self.writer(), n, frame)
+    }
+
+    pub fn writer(&self) -> usize {
+        self.write.load(Acquire)
+    }
+
+    pub fn push_at(
+        &self,
+        start: usize,
+        n: usize,
+        mut frame: impl FnMut(usize) -> [f32; 2],
+    ) -> bool {
         let read = self.read.load(Acquire);
         let used = Self::distance(start, read);
         if used > self.capacity() {
@@ -93,7 +130,7 @@ impl Queue {
                 Err(_) => {}
             }
         }
-        if n > self.target {
+        if n > self.base {
             self.large_packet.fetch_max(n, Relaxed);
         }
         let mask = self.data.len() - 1;
@@ -109,26 +146,31 @@ impl Queue {
 
     pub fn pop(&self, n: usize, mut take: impl FnMut(usize, [f32; 2])) -> bool {
         let start = self.read.load(Acquire);
-        let available = Self::distance(self.write.load(Acquire), start);
+        let end = self.write.load(Acquire);
+        let available = Self::distance(end, start);
         if available > self.data.len() {
             return false; // Endpoint is resetting.
         }
-        if start & 1 == 0 && available < self.target.max(n) {
+        let target = self.target().max(n);
+        if start & 1 == 0 && available < target {
             return false;
         }
         if available < n {
+            // Drop only the incomplete tail observed before the gap. A newer
+            // write may already be filling the next uninterrupted block.
             if self
                 .read
-                .compare_exchange(start, start & !1, Release, Relaxed)
+                .compare_exchange(start, end << 1, Release, Relaxed)
                 .is_ok()
             {
                 self.drops.fetch_add(1, Relaxed);
+                self.starved.store(true, Release);
             }
             return false;
         }
         // A long device period is not a stall. Never trim a single burst
         // just because the other side uses a much smaller ASIO block.
-        let target = self.target.max(n).max(self.large_packet.load(Relaxed));
+        let target = target.max(self.large_packet.load(Relaxed));
         let skip = if available > 3 * target {
             available - target
         } else {

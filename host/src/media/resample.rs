@@ -4,6 +4,7 @@ use std::{ffi::c_void, io, ptr::NonNull};
 extern "C" {
     fn network_new(bits: i32, from: f64, to: f64, frames: i32, fixed: bool) -> *mut c_void;
     fn network_delete(p: *mut c_void);
+    fn network_clear(p: *mut c_void);
     fn network_delay(p: *mut c_void) -> i32;
     fn network_tune(p: *mut c_void, rate: f64) -> bool;
     fn network_process(p: *mut c_void, data: *mut f64, n: i32, out: *mut *mut f64) -> i32;
@@ -85,6 +86,13 @@ impl Bank {
         b.tune(b.nominal)?;
         Ok(b)
     }
+    pub(crate) fn clear(&mut self) -> io::Result<()> {
+        for lane in &self.lanes {
+            unsafe { network_clear(lane.0.as_ptr()) };
+        }
+        self.tune(self.nominal)
+    }
+
     pub fn tune(&mut self, rate: f64) -> io::Result<()> {
         if !(self.nominal * 0.998..=self.nominal * 1.002).contains(&rate) {
             return Err(bad());

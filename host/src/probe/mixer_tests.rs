@@ -35,7 +35,17 @@ fn with_stereo<const KIND: i32, R>(
     wdm: bool,
     run: impl FnOnce(&Standalone, &Device) -> R,
 ) -> R {
-    let (table, device) = simulated_device(48000, F);
+    with_stereo_frames::<KIND, _>(width, usage, wdm, F, run)
+}
+
+fn with_stereo_frames<const KIND: i32, R>(
+    width: usize,
+    usage: BufferUse,
+    wdm: bool,
+    frames: usize,
+    run: impl FnOnce(&Standalone, &Device) -> R,
+) -> R {
+    let (table, device) = simulated_device(48000, frames);
     let mut table = Box::new(*table);
     table[9] = stereo as Ptr;
     table[18] = kind::<KIND> as Ptr;
@@ -59,14 +69,14 @@ fn with_stereo<const KIND: i32, R>(
         d.table = table.as_ptr();
         for channel in &mut d.samples {
             for samples in channel {
-                samples.get_mut().resize(F * 2, 0.);
+                samples.get_mut().resize(frames * 2, 0.);
             }
         }
         let mut bridge = Bridge::new(device.get().cast(), profile, width).unwrap();
         if wdm {
             bridge.bind_link(
                 LegacyDeviceLayout::SixteenStereo,
-                vad::Link::attach(Box::new(MemoryPort(48000, F))).unwrap(),
+                vad::Link::attach(Box::new(MemoryPort(48000, frames))).unwrap(),
             );
         }
         let stream = Standalone::open_with(bridge, null_mut(), usage).unwrap();
@@ -460,6 +470,108 @@ fn windows_roundtrip(embedded: bool, wdm: bool) {
         stream.set_mix(&routes(N), &Default::default()).unwrap();
         assert_eq!(stream.windows_status(), Default::default());
     });
+}
+
+// No WASAPI events arrive while ASIO and the DAW continue to exchange
+// changing PCM. Force both starvation and overflow, unplug, then reconnect.
+#[test]
+#[ignore = "owns the process-wide simulated ASIO callback"]
+fn windows_stall_cannot_interrupt_the_daw() {
+    use crate::wasapi::{install_test_rack, WINDOWS_IN, WINDOWS_OUT};
+    const FRAMES: usize = 64;
+    const BLOCKS: usize = 512;
+    let codec = Channel {
+        format: Format::I24,
+        stride: 3,
+    };
+    for embedded in [false, true] {
+        with_stereo_frames::<17, _>(2, BufferUse::Mixer, false, FRAMES, |stream, device| {
+            let routes_to_windows = [WINDOWS_IN, WINDOWS_OUT].map(|group| Route {
+                group,
+                bank: 0,
+                row: 0,
+                column: 0,
+                level: 256,
+            });
+            let rack = install_test_rack(stream, routes_to_windows.into(), FRAMES, [0.; 2]);
+            let key = stream.add_daw(500).unwrap();
+            let mut daw = multi::Remote::reserve(key, 2, FRAMES, 48000., &routes(2)).unwrap();
+            let render = |_: multi::Block, input: &[f64], out: &mut [f64]| {
+                out.copy_from_slice(input);
+            };
+            if embedded {
+                assert!(daw.bind_embedded(move |b, input, out| {
+                    render(b, input, out);
+                    true
+                }));
+            }
+            daw.enable().unwrap();
+            std::thread::scope(|scope| {
+                if !embedded {
+                    scope.spawn(move || {
+                        for _ in 0..BLOCKS {
+                            assert!(daw.process(render).unwrap());
+                        }
+                    });
+                }
+                for block in 0..BLOCKS {
+                    if block == 192 {
+                        let status = stream.windows_status();
+                        assert!(status.inputs[0].drops > 0 && status.outputs[0].drops > 0);
+                        rack.online(false);
+                    } else if block == 384 {
+                        assert!(!stream.windows_status().inputs[0].online);
+                        rack.online(true);
+                    }
+                    let h = block % 2;
+                    let expected: [[f64; FRAMES]; 2] = std::array::from_fn(|lane| {
+                        std::array::from_fn(|n| {
+                            let code = (1 + block * FRAMES + n) as f64 / 65536.;
+                            if lane == 0 {
+                                code
+                            } else {
+                                -code
+                            }
+                        })
+                    });
+                    // Simulated device owns two buffer halves, each allocated
+                    // for at least FRAMES f32 samples. I24 uses three bytes.
+                    unsafe {
+                        for (i, samples) in expected.iter().enumerate() {
+                            let ptr = (*device.samples[i][h].get()).as_mut_ptr();
+                            let bytes = std::slice::from_raw_parts_mut(ptr.cast(), FRAMES * 3);
+                            codec.encode_device(samples, bytes).unwrap();
+                        }
+                        ((*device.callback).switch)(h as i32, 1);
+                        for (i, samples) in expected.iter().enumerate() {
+                            let ptr = (*device.samples[N + i][h].get()).as_ptr();
+                            let bytes = std::slice::from_raw_parts(ptr.cast(), FRAMES * 3);
+                            let mut actual = [0.; FRAMES];
+                            codec.decode(bytes, &mut actual, 256, false, None).unwrap();
+                            assert!(
+                                actual
+                                    .iter()
+                                    .zip(samples)
+                                    .all(|(a, b)| (a - b).abs() < 3. / 8388608.),
+                                "embedded={embedded}, block {block}, lane {i}: {} vs {}",
+                                actual[0],
+                                samples[0]
+                            );
+                        }
+                    }
+                    if block >= 384 {
+                        let output = rack.output().unwrap();
+                        assert!((output[0] as f64 - expected[0][0]).abs() < 3. / 8388608.);
+                    }
+                }
+            });
+            assert_eq!(stream.rate(), 48000.);
+            assert_eq!(stream.frames() as usize, FRAMES);
+            let final_report = stream.poll().unwrap();
+            assert_eq!(final_report.blocks, BLOCKS as u64);
+            assert_eq!(final_report.timing.missed, 0);
+        });
+    }
 }
 
 pub(super) fn compare_paths() {

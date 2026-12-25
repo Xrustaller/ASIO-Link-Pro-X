@@ -1,5 +1,7 @@
 use super::{io, queue::Queue, Endpoint, PortStatus};
 use crate::media::resample::Bank;
+mod reserve;
+use reserve::Reserve;
 #[cfg(test)]
 pub(super) mod tests;
 use std::{
@@ -77,9 +79,9 @@ impl Port {
             .name(name.into())
             .spawn(move || {
                 while !shared.stop.load(Acquire) {
-                    let mut stream = Stream::new(&shared, input);
-                    let result = io::run(&id, input, &shared.stop, &mut stream);
-                    drop(stream);
+                    let result = run_session(&shared, input, |stream| {
+                        io::run(&id, input, &shared.stop, stream)
+                    });
                     if shared.stop.load(Acquire) {
                         break;
                     }
@@ -114,22 +116,28 @@ impl Port {
 
     pub fn send(&self, lane: &[f64], peaks: &mut [f32; 2]) {
         let shared = &self.shared;
+        // Reserve the writer generation before reading the session flags.
+        // A reconnect cannot accept samples prepared for an older session.
+        let start = shared.queue.writer();
         if !shared.online.load(Acquire) {
             return;
         }
         let stereo = shared.channels.load(Relaxed) == 2;
         let f = lane.len() / 2;
-        shared.queue.push(f, |i| {
+        let mut peak = *peaks;
+        if shared.queue.push_at(start, f, |i| {
             let l = finite(lane[i] as f32);
             let r = if stereo {
                 finite(lane[f + i] as f32)
             } else {
                 0.
             };
-            peaks[0] = peaks[0].max(l.abs());
-            peaks[1] = peaks[1].max(r.abs());
+            peak[0] = peak[0].max(l.abs());
+            peak[1] = peak[1].max(r.abs());
             [l, r]
-        });
+        }) {
+            *peaks = peak;
+        }
     }
 
     pub fn failure(&self) -> Option<String> {
@@ -172,6 +180,20 @@ impl Port {
     }
 }
 
+// Isolate a Rust worker failure to one endpoint. Dropping the stream
+// marks it offline before the reconnect delay. No graph lock or ASIO reset.
+fn run_session(
+    shared: &Shared,
+    input: bool,
+    run: impl FnOnce(&mut Stream<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut stream = Stream::new(shared, input);
+        run(&mut stream)
+    }))
+    .unwrap_or_else(|_| Err("Windows audio worker stopped unexpectedly".into()))
+}
+
 fn finite(value: f32) -> f32 {
     if value.is_finite() {
         value
@@ -192,6 +214,8 @@ struct Stream<'a> {
     converted: Vec<f64>,
     offset: usize,
     error: f64,
+    reserve: Reserve,
+    cold: bool,
 }
 
 impl Drop for Stream<'_> {
@@ -213,6 +237,8 @@ impl<'a> Stream<'a> {
             converted: Vec::new(),
             offset: 0,
             error: 0.,
+            reserve: Reserve::default(),
+            cold: true,
         }
     }
 
@@ -225,6 +251,50 @@ impl<'a> Stream<'a> {
             .map_err(|e| e.to_string())
     }
 
+    fn publish_latency(&self) {
+        let s = self.shared;
+        let reserve = (s.queue.target() as u64 * 1000).div_ceil(s.rate as u64);
+        let filter = self.bank.as_ref().map_or(0, |b| b.delay_ms);
+        let ms = self
+            .device_latency_ms
+            .saturating_add(filter)
+            .saturating_add(reserve as u32);
+        s.latency_ms.store(ms, Relaxed);
+    }
+
+    fn clear_filter(&mut self) -> Result<(), String> {
+        self.source.clear();
+        self.converted.clear();
+        self.offset = 0;
+        self.error = 0.;
+        self.cold = true;
+        self.bank
+            .as_mut()
+            .ok_or("Windows audio not initialized")?
+            .clear()
+            .map_err(|e| e.to_string())
+    }
+
+    fn observe_packet(&mut self, frames: usize) -> Result<usize, String> {
+        let q = &self.shared.queue;
+        let hz = self.shared.rate as usize;
+        let n = (frames * hz).div_ceil(self.rate as usize);
+        if n > q.capacity() {
+            return Err("WASAPI packet exceeds the audio buffer".into());
+        }
+        let starved = q.take_starvation();
+        // A stalled render worker can return to a queue already replaced
+        // by the ASIO producer. Its old converter tail is no longer valid.
+        let replaced = !self.input && !self.cold && !q.primed();
+        if (starved || replaced) && !self.source.is_empty() {
+            self.clear_filter()?;
+        }
+        if self.reserve.observe(q, hz, n, starved) {
+            self.publish_latency();
+        }
+        Ok(n)
+    }
+
     fn tune(&mut self, frames: usize) -> Result<(), String> {
         let q = &self.shared.queue;
         if !q.primed() {
@@ -234,7 +304,7 @@ impl<'a> Stream<'a> {
         // Sample queue depth on the full side of each device transfer. Smooth
         // packet jitter over half a second. Reducing the destination rate puts
         // fewer frames into a capture queue or pulls more from a render queue.
-        let skew = (q.fill() as f64 - q.target as f64) / self.shared.rate as f64;
+        let skew = (q.fill() as f64 - q.target() as f64) / self.shared.rate as f64;
         let weight = (2. * frames as f64 / self.rate as f64).min(1.);
         self.error += weight * (skew - self.error);
         let nominal = if self.input {
@@ -274,15 +344,13 @@ impl io::Stream for Stream<'_> {
         self.device_latency_ms = latency_ms;
         self.offset = 0;
         self.error = 0.;
-        let reserve = (s.queue.target as u64 * 1000).div_ceil(s.rate as u64);
-        let latency = latency_ms
-            .saturating_add(bank.delay_ms)
-            .saturating_add(reserve as u32);
+        self.cold = true;
+        self.reserve = Reserve::default();
         self.bank = Some(bank);
         s.queue.reset();
         s.channels.store(channels, Relaxed);
         s.device_rate.store(rate, Relaxed);
-        s.latency_ms.store(latency, Relaxed);
+        self.publish_latency();
         if let Ok(mut failure) = s.failure.lock() {
             *failure = None;
         }
@@ -294,15 +362,20 @@ impl io::Stream for Stream<'_> {
         // Drop queued samples and converter history together. Keep the WASAPI
         // session and all other slots running.
         self.shared.queue.drops.fetch_add(1, Relaxed);
-        self.opened(self.rate, self.channels, self.device_latency_ms)
+        self.shared.queue.discard();
+        self.clear_filter()
     }
 
     fn capture(&mut self, data: &[f32]) -> Result<(), String> {
         let c = self.channels;
+        if c == 0 || !data.len().is_multiple_of(c) {
+            return Err("Invalid Windows capture buffer".into());
+        }
         let frames = data.len() / c;
         if frames == 0 {
             return Ok(());
         }
+        self.observe_packet(frames)?;
         self.source.resize(frames * c, 0.);
         for (i, frame) in data.chunks_exact(c).enumerate() {
             self.source[i] = f64::from(finite(frame[0]));
@@ -329,7 +402,33 @@ impl io::Stream for Stream<'_> {
 
     fn render(&mut self, data: &mut [f32]) -> Result<(), String> {
         let c = self.channels;
+        if c == 0 || !data.len().is_multiple_of(c) {
+            return Err("Invalid Windows render buffer".into());
+        }
         let frames = data.len() / c;
+        if frames == 0 {
+            return Ok(());
+        }
+        let packet = self.observe_packet(frames)?;
+        if self.cold {
+            // The very first resampling pass consumes extra input. Never
+            // begin with part of a packet followed by a hole in the audio.
+            let q = &self.shared.queue;
+            let rate = self.shared.rate as usize;
+            let delay = self
+                .bank
+                .as_ref()
+                .ok_or("Windows audio not initialized")?
+                .delay_ms;
+            let startup = (delay as usize + 1) * rate.div_ceil(1000);
+            let block = q.base - rate / 50;
+            let minimum = packet + startup + block + 4 * rate.div_ceil(1000);
+            if q.fill() < minimum.max(q.target()).min(q.capacity() - block) {
+                data.fill(0.);
+                return Ok(());
+            }
+            self.cold = false;
+        }
         self.tune(frames)?;
         let mut done = 0;
         // A variable-rate filter can return zero or more than one device

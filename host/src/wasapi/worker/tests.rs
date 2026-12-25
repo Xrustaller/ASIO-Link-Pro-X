@@ -4,15 +4,28 @@ use super::*;
 use crate::wasapi::{io::Stream as _, Config, Devices, Rack, SLOTS, WINDOWS_IN, WINDOWS_OUT};
 use asio_link_core::oas::Route;
 
+mod stability;
+
 const RATE: u32 = 48_000;
 const FRAMES: usize = 480;
 
 pub(crate) struct TestRack {
+    source: Arc<Port>,
     sink: Arc<Port>,
     frames: usize,
 }
 
 impl TestRack {
+    pub(crate) fn online(&self, online: bool) {
+        for port in [&self.source, &self.sink] {
+            port.shared.online.store(false, Release);
+            if online {
+                port.shared.queue.reset();
+                port.shared.online.store(true, Release);
+            }
+        }
+    }
+
     pub(crate) fn output(&self) -> Option<[f32; 2]> {
         let mut first = None;
         self.sink.shared.queue.pop(self.frames, |i, frame| {
@@ -40,7 +53,7 @@ pub(crate) fn install_test_rack(
     let rack = Rack::prepare(&cfg, Devices::default(), frames, |e, source| {
         let mut port = Port::new(e, RATE, frames);
         let shared = Arc::get_mut(&mut port.shared).unwrap();
-        shared.queue.target = frames;
+        shared.queue.base = frames;
         if source {
             assert!(shared
                 .queue
@@ -51,11 +64,16 @@ pub(crate) fn install_test_rack(
     })
     .unwrap()
     .unwrap();
+    let source = rack.devices.inputs[0].as_ref().unwrap().clone();
     let sink = rack.devices.outputs[0].as_ref().unwrap().clone();
     stream.windows_monitor.replace(rack.devices.clone());
     let old = crate::wasapi::with_client(|client| client.windows.replace(rack)).unwrap();
     drop(old);
-    TestRack { sink, frames }
+    TestRack {
+        source,
+        sink,
+        frames,
+    }
 }
 
 fn endpoint(id: &str, channels: usize) -> Endpoint {
@@ -246,7 +264,7 @@ fn every_slot_is_independent_and_missing_banks_are_skipped() {
         let mic = &rack.devices.inputs[i].as_ref().unwrap().shared;
         mic.online.store(true, Release);
         mic.queue
-            .push(mic.queue.target, |_| [(i + 1) as f32 * 0.125, 0.]);
+            .push(mic.queue.base, |_| [(i + 1) as f32 * 0.125, 0.]);
         let sink = &rack.devices.outputs[i].as_ref().unwrap().shared;
         sink.online.store(true, Release);
     }
@@ -356,7 +374,7 @@ fn route_edits_and_renames_keep_workers_and_queued_frames() {
     let device = first.devices.inputs[0].as_ref().unwrap().clone();
     device.shared.online.store(true, Release);
     let q = &device.shared.queue;
-    q.push(q.target, |_| [0.25, 0.5]);
+    q.push(q.base, |_| [0.25, 0.5]);
     let mut host = [0.; FRAMES];
     first.receive(&mut host, &mut []);
     assert_eq!(host, [0.; FRAMES]); // No automatic routes.
@@ -410,8 +428,8 @@ fn invalid_device_or_route_is_rejected_before_starting_any_worker() {
 fn queue_overflow_and_starvation_reprime_without_corrupting_stereo() {
     let q = Queue::new(48000, FRAMES);
     assert!(!q.push(usize::MAX, |_| panic!()));
-    assert!(q.push(q.target, |i| [i as f32, -(i as f32)]));
-    assert!(q.pop(q.target, |i, p| assert_eq!(p, [i as f32, -(i as f32)])));
+    assert!(q.push(q.base, |i| [i as f32, -(i as f32)]));
+    assert!(q.pop(q.base, |i, p| assert_eq!(p, [i as f32, -(i as f32)])));
     assert!(!q.pop(FRAMES, |_, _| panic!()));
     assert!(!q.primed());
     assert_eq!(q.drops.load(Relaxed), 2);
@@ -424,8 +442,8 @@ fn queue_overflow_and_starvation_reprime_without_corrupting_stereo() {
 #[test]
 fn overflow_replaces_stale_audio_and_invalidates_an_inflight_read() {
     let q = Queue::new(RATE, 64);
-    assert!(q.push(q.target, |_| [0.; 2]));
-    assert!(q.pop(q.target, |_, _| {}));
+    assert!(q.push(q.base, |_| [0.; 2]));
+    assert!(q.pop(q.base, |_, _| {}));
     assert!(q.primed());
     assert!(q.push(q.capacity(), |_| [-1., -1.]));
     // Interleave a producer overflow exactly between the first sample
@@ -438,8 +456,8 @@ fn overflow_replaces_stale_audio_and_invalidates_an_inflight_read() {
     assert_eq!(q.fill(), 64);
     assert!(!q.primed());
     assert!(!q.pop(64, |_, _| panic!()));
-    assert!(q.push(q.target - 64, |_| [0.75, 1.]));
-    assert!(q.pop(q.target, |i, pair| {
+    assert!(q.push(q.base - 64, |_| [0.75, 1.]));
+    assert!(q.pop(q.base, |i, pair| {
         assert_eq!(pair, if i < 64 { [0.25, 0.5] } else { [0.75, 1.] });
     }));
     assert_eq!(q.drops.load(Relaxed), 1);
@@ -449,7 +467,7 @@ fn overflow_replaces_stale_audio_and_invalidates_an_inflight_read() {
 fn reconnect_during_overflow_cannot_publish_the_old_packet() {
     let q = Queue::new(RATE, 64);
     assert!(q.push(q.capacity(), |_| [-1.; 2]));
-    assert!(!q.push(q.target, |i| {
+    assert!(!q.push(q.base, |i| {
         if i == 0 {
             q.reset();
         }
@@ -457,8 +475,8 @@ fn reconnect_during_overflow_cannot_publish_the_old_packet() {
     }));
     assert_eq!(q.fill(), 0);
     assert!(!q.primed());
-    assert!(q.push(q.target, |_| [0.125; 2]));
-    assert!(q.pop(q.target, |_, pair| assert_eq!(pair, [0.125; 2])));
+    assert!(q.push(q.base, |_| [0.125; 2]));
+    assert!(q.pop(q.base, |_, pair| assert_eq!(pair, [0.125; 2])));
 }
 
 #[test]
@@ -466,7 +484,7 @@ fn long_device_period_and_small_asio_blocks_work_in_both_directions() {
     let capture = Queue::new(RATE, 64);
     let render = Queue::new(RATE, 64);
     assert!(capture.capacity() >= 7200);
-    assert_eq!(capture.target, 1024);
+    assert_eq!(capture.base, 1024);
     // A paused consumer must receive the most recent 100 ms packet.
     for i in 0..10 {
         assert!(capture.push(4800, |_| [i as f32, -(i as f32)]));
@@ -597,10 +615,6 @@ fn independent_device_clocks_stabilize_capture_and_render_queues() {
     assert!(render.error < -0.0005, "{}", render.error);
     for q in [&source.shared.queue, &sink.shared.queue] {
         assert_eq!(q.drops.load(Relaxed), 0);
-        assert!(
-            q.fill().abs_diff(q.target - FRAMES) < FRAMES,
-            "{}",
-            q.fill()
-        );
+        assert!(q.fill().abs_diff(q.base - FRAMES) < FRAMES, "{}", q.fill());
     }
 }
