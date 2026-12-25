@@ -249,14 +249,16 @@ pub fn finish(l: &mut Live, i: usize) -> Result<(), String> {
     complete(&mut job)
 }
 fn complete(job: &mut Job) -> Result<(), String> {
-    job.finish().map_err(|e| e.to_string())?;
-    if job.lost() > 0 {
-        return Err(asio_link_host::local_format!(
-            FMT_DROPPED_BLOCKS,
-            job.lost()
-        ));
+    let result = job.finish().map_err(|e| e.to_string());
+    let lost = job.lost();
+    if lost == 0 {
+        return result;
     }
-    Ok(())
+    let warning = asio_link_host::local_format!(FMT_DROPPED_BLOCKS, lost);
+    Err(match result {
+        Ok(()) => warning,
+        Err(error) => format!("{error} · {warning}"),
+    })
 }
 
 #[test]

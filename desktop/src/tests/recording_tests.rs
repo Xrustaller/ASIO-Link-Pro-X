@@ -150,8 +150,57 @@ pub(super) unsafe fn slow_recording(win: HWND) {
         });
         std::fs::remove_file(path).unwrap();
     }
+    dropped_blocks_and_failed_sync(win);
     app(|a| a.live = None);
 }
+
+unsafe fn dropped_blocks_and_failed_sync(win: HWND) {
+    use asio_link_host::probe::RecordingIo::{Sync, Write};
+    use std::{sync::mpsc::sync_channel, time::Duration};
+    let path = std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
+    let (release, gate) = sync_channel(1);
+    // Hold the first write until the callback has exhausted the recorder's
+    // pool (at most 256 blocks). No disk timing or sleeps are involved.
+    const SENT: u64 = 260;
+    let lost = app(|a| {
+        let l = a.live.as_mut().unwrap();
+        let mut first = true;
+        l.jobs[0] = Some(
+            l.mock()
+                .record_with(&path, move |stage| match stage {
+                    Write if first => {
+                        first = false;
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    }
+                    Write => Ok(()),
+                    Sync => Err(std::io::Error::other("failure Sync")),
+                })
+                .unwrap(),
+        );
+        for _ in 0..SENT {
+            l.pulse(64);
+        }
+        l.jobs[0].as_ref().unwrap().lost()
+    });
+    assert!(lost > 0 && lost < SENT);
+    assert_eq!(app(|a| recording(a)), Recording::Drops);
+    action(win, Action::Record);
+    release.send(()).unwrap();
+    wait_flac(win);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let samples = u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff;
+    assert_eq!(samples, (SENT - lost) * 256);
+    let warning = asio_link_host::local_format!(FMT_DROPPED_BLOCKS, lost);
+    app(|a| {
+        assert_eq!(recording(a), Recording::Idle);
+        assert!(a.note.contains("failure Sync"), "{}", a.note);
+        assert!(a.note.contains(&warning), "{} missing {warning}", a.note);
+        a.note.clear();
+    });
+}
+
 #[inline(never)]
 pub(super) unsafe fn recording_stall(win: HWND) {
     let dir = std::env::var_os("ASIO_ONSET_DIR");
