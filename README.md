@@ -60,7 +60,17 @@ Each **HOST IN** channel carries the sum of its sources. Give a source its own H
 
 ### Windows devices on the WASAPI branch
 
-In the main mixer, open **Tools → Windows audio devices…**. Choose an empty Microphone or Playback slot, then select a device. It appears in **WINDOWS IN** or **WINDOWS OUT** with no connections. Your default Windows device stays the same.
+Open **Menu (F4) → Routing tabs → Windows audio devices…**. Select microphones and playback devices, then click **OK**. The **WASAPI** tab opens at the bottom of the mixer with **WINDOWS IN** and **WINDOWS OUT**. New devices start with no connections. Your default Windows device stays the same.
+
+Switching to NETWORK or LOOPER keeps the audio running. Colored marks beneath HOST channels indicate connections on other tabs. To hide WASAPI, clear all devices in the selection dialog.
+
+<details>
+<summary>Device selection and WASAPI routing with sample devices</summary>
+
+![Four capture and four playback slots in settings](docs/windows-devices.png)
+![WINDOWS IN and WINDOWS OUT on the WASAPI tab](docs/wasapi.png)
+
+</details>
 
 | Goal | Connect these channels |
 | --- | --- |
@@ -68,7 +78,7 @@ In the main mixer, open **Tools → Windows audio devices…**. Choose an empty 
 | Hear the DAW return through Windows headphones | **HOST OUT 1/2 → WINDOWS OUT 01 (1/2)** |
 | Monitor that microphone directly in both ears | Connect **HOST IN 1** to channels **1** and **2** of **WINDOWS OUT 01**. Turn off monitoring for that track in the DAW to avoid hearing it twice. |
 
-Save your profile. Windows device assignments and their routes are stored locally for your Windows account, separately from OAS and ALP files. Use **Save As** to copy them to another profile. If a device disconnects, the mixer waits for it to return. Replacing it through the menu prompts you to remove only that device’s connections.
+Save your profile. Windows device assignments and their routes are stored locally for your Windows account, separately from OAS and ALP files. Use **Save As** to copy them to another profile. If a device disconnects, the mixer waits for it to return. Replacing it in settings prompts you to remove only that device’s connections.
 
 ## Controls and diagnostics
 
@@ -76,7 +86,7 @@ Save your profile. Windows device assignments and their routes are stored locall
 - **Profiles** — Ctrl+N creates a profile when no ASIO session is open. Ctrl+O opens a profile, Ctrl+S saves it and Ctrl+Shift+S saves it under a new name. Ctrl+Z undoes up to 20 changes. The first in-place save that extends an older profile creates a `.bak` copy.
 - **Recording** — click **●** to choose a FLAC file. Click **■** to stop.
 - **Tools** — test routes while stopped, open the ASIO control panel, manage clients or run WDM diagnostics. **Menu → Monitoring** shows processing times, period overruns and missed client blocks.
-- **Routing tabs** — enable NETWORK, LOOPER and NETWORK 2 separately. Hiding all three gives the main mixer more room. Showing a tab does not start its stream.
+- **Routing tabs** — enable NETWORK, LOOPER and NETWORK 2 separately. WASAPI appears when you select a Windows device. When no tabs are visible, the main mixer fills the window.
 - **System tray** — **×** hides the mixer. Right-click the tray icon for status and **Open**. **Exit** is available in standalone mode.
 - **Updates** — check GitHub manually or at startup under **Menu → Updates**. Installation is manual.
 
@@ -86,7 +96,7 @@ Save your profile. Windows device assignments and their routes are stored locall
 
 If the saved ASIO device is still starting up when the DAW opens, X retries for a limited time. It also responds to driver resets and changes in buffer size or sample rate.
 
-The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. Windows audio routing requires **ASIOVADPRO**. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
+The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.1/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. **ASIOVADPRO** provides the virtual SPEAKERS IN and MIX OUT channels. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
 
 ## Screenshots
 
@@ -94,8 +104,8 @@ The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/
 <summary>64 channels, LOOPER and the expanded mixer</summary>
 
 ![64 ASIO inputs and outputs in a single view](docs/channels64.png)
-![LOOPER routing with all three tabs visible](docs/looper.png)
-![Main mixer with all three routing tabs hidden](docs/mixer.png)
+![LOOPER routing with NETWORK and NETWORK 2 visible](docs/looper.png)
+![Main mixer with routing tabs hidden](docs/mixer.png)
 
 </details>
 
