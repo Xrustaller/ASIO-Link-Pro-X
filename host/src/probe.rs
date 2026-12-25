@@ -473,7 +473,59 @@ fn check_network_resets(stream: &Standalone) {
 }
 
 #[cfg(test)]
+fn check_recording_output_count() {
+    for (inputs, outputs) in [(8, 2), (0, 1), (2, 12), (64, 0)] {
+        let (_table, device) = simulated_device(48000, F);
+        let cfg = ToolConfig {
+            inputs,
+            outputs,
+            ..Default::default()
+        };
+        let mut stream = unsafe {
+            let bridge = Bridge::new(
+                device.get().cast(),
+                Profile::disconnected(),
+                inputs.max(outputs),
+            )
+            .unwrap();
+            Standalone::prepare(bridge, null_mut(), cfg).unwrap()
+        };
+        stream.begin().unwrap();
+        stream.test_signal(true, false).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
+        let job = stream.record(&path);
+        if outputs == 0 {
+            assert!(job.is_err() && !path.exists(), "recording without HOST OUT");
+            continue;
+        }
+        let mut job = job.unwrap();
+        unsafe { ((*(*device.get()).callback).switch)(0, 1) };
+        stream.stop_record();
+        job.finish().unwrap();
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let info = u64::from_be_bytes(data[18..26].try_into().unwrap());
+        let channels = outputs.min(8);
+        assert_eq!(
+            ((info >> 41) & 7) as usize + 1,
+            channels,
+            "IN {inputs} OUT {outputs}"
+        );
+        assert_eq!(info & 0xfffffffff, F as u64);
+        // The fixed-block frame must carry the same channels as STREAMINFO.
+        assert_eq!(usize::from(data[45] >> 4) + 1, channels);
+        for ch in 0..channels {
+            let start = 50 + ch * (1 + F * 3);
+            assert_eq!(data[start], 2); // verbatim 24-bit tone
+            assert_ne!(&data[start + 4..start + 7], &[0; 3]);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn check_tool() {
+    check_recording_output_count();
     mixer_tests::compare_paths();
     check_fixed_buffer_without_preference();
     check_disconnected_clients();

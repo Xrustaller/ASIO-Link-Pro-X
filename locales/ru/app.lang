@@ -208,6 +208,7 @@ NO_ASIO_BLOCKS_REASON=нет блоков ASIO
 NO_DRIVER_SELECTED=Не выбран драйвер
 NO_DRIVER_SELECTED_HEADER=Драйвер не выбран
 NO_HOST=Нет хоста
+NO_HOST_OUTPUTS_TO_RECORD=Для записи нужен хотя бы один канал ASIO HOST OUT
 NO_OTHER_ACTIVE_ASIOVADPRO_OUTPUTS=Нет других активных выходов ASIOVADPRO.
 NO_PROFILE=Без профиля
 NO_WDM_STREAM=Нет потока WDM

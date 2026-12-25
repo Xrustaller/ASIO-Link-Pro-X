@@ -80,8 +80,14 @@ pub(crate) fn control(op: impl FnOnce(&mut Live) -> Result<(), String>) -> Resul
     });
     result
 }
+pub(crate) fn record_enabled(a: &App) -> bool {
+    !a.saving_flac()
+        && a.live
+            .as_ref()
+            .is_some_and(|l| l.jobs[0].is_some() || a.count(7) > 0)
+}
 unsafe fn record(win: HWND) -> Result<(), String> {
-    if app(|a| a.saving_flac()) {
+    if !app(|a| record_enabled(a)) {
         return Ok(());
     }
     if app(|a| a.live.as_ref().is_some_and(|s| s.jobs[0].is_some())) {

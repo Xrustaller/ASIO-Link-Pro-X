@@ -208,6 +208,7 @@ NO_ASIO_BLOCKS_REASON=no ASIO blocks
 NO_DRIVER_SELECTED=No driver selected
 NO_DRIVER_SELECTED_HEADER=No driver selected
 NO_HOST=No host
+NO_HOST_OUTPUTS_TO_RECORD=Recording requires at least one ASIO HOST OUT channel
 NO_OTHER_ACTIVE_ASIOVADPRO_OUTPUTS=No other active ASIOVADPRO outputs.
 NO_PROFILE=No profile
 NO_WDM_STREAM=No WDM stream

@@ -425,6 +425,7 @@ unsafe fn draw_controls(d: &mut Canvas, l: Layout, a: &App, recorder: Recording)
             Flow if a.flow => (0x173833, 0x34615a, MINT, 1),
             Record if recorder == Recording::Saving => (0x1a2533, 0x303f51, 0xffc460, 1),
             Record if recorder != Recording::Idle => (0xe12337, 0xff4352, 0xffffff, 1),
+            Record if !enabled && a.count(7) == 0 => (0x141d29, 0x283545, 0x65768b, 1),
             Record => (0x1a2533, 0x303f51, 0xff3848, 1),
             Audio if crate::live::daw_running(a) => (0x111923, 0x111923, MINT, 1),
             Audio if !enabled => (0x1a2533, 0x303f51, 0x65768b, 1),

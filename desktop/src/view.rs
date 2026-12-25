@@ -242,6 +242,7 @@ fn hint(act: Action, a: &App) -> String {
         Flow if a.flow => tr!(HIDE_CONNECTIONS),
         Flow => tr!(SHOW_CONNECTIONS),
         Record => match recording(a) {
+            Recording::Idle if a.count(7) == 0 => tr!(NO_HOST_OUTPUTS_TO_RECORD),
             Recording::Idle => tr!(RECORD_UP_TO_8_HOST_OUT),
             Recording::Saving => tr!(SAVING_FLAC),
             Recording::Active => tr!(STOP_FLAC_RECORDING),

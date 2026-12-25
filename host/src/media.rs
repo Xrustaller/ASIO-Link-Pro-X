@@ -431,7 +431,12 @@ impl Standalone {
         mut before: impl FnMut(probe::RecordingIo) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Job> {
         let f = self.frames() as usize;
-        let n = self.width().min(8);
+        // The graph width also includes HOST IN. Only the configured HOST
+        // OUT channels belong in the file, regardless of hardware routing.
+        let n = self.buffers.iter().filter(|b| b.input == 0).count().min(8);
+        if n == 0 {
+            return Err(io::Error::other(crate::tr!(NO_HOST_OUTPUTS_TO_RECORD)));
+        }
         let rate = self.rate() as u32;
         if !(16..=65535).contains(&f) || rate == 0 || rate > 655350 {
             return Err(io::Error::other(crate::tr!(INVALID_FLAC_FORMAT)));
