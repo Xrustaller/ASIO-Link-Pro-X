@@ -563,6 +563,7 @@ fn wdm_delay_retry_uses_the_current_profile() {
 }
 
 const TIMER: usize = 71;
+const SERVICE_INTERVAL_MS: u32 = 80;
 // Only call when discarding or replacing the owner. Temporary moves for
 // control-panel calls must not count as ending a session.
 pub(crate) fn detach(a: &mut App) -> Option<Live> {

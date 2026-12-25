@@ -259,7 +259,7 @@ unsafe fn open_device(
         })?;
     }
 
-    if SetTimer(Some(win), TIMER, 80, None) == 0 {
+    if SetTimer(Some(win), TIMER, SERVICE_INTERVAL_MS, None) == 0 {
         return Err(LaunchError::permanent(
             asio_link_host::tr!(ASIO_MONITORING_FAILED).into(),
         ));

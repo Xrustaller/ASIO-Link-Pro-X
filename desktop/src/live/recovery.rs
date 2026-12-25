@@ -13,16 +13,29 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     let mut warnings = Vec::new();
     let recording = old.jobs[0].is_some();
     let mut network = old.network;
-    // TCP reads can time out before the ASIO watchdog fires. Resume only
-    // endpoints that were still connected when the audio blocks stopped.
-    let stalled = old.activity.reset_reason == Some(ResetReason::Stalled);
+    // A format reset takes precedence over a stall in the host report.
+    // TCP can already have timed out before the watchdog fires. Require at
+    // least one missed service interval to distinguish a running device
+    // from a pause, and never retry failed jobs on a manual driver switch.
+    let interrupted_since = match (target, old.activity.reset_reason) {
+        (None, Some(ResetReason::Stalled)) => Some(old.last_hardware),
+        (None, Some(ResetReason::Buffer | ResetReason::Rate | ResetReason::Driver))
+            if old.expecting_blocks() =>
+        {
+            Some(old.last_hardware + Duration::from_millis(SERVICE_INTERVAL_MS.into()))
+        }
+        _ => None,
+    };
     // Snapshot both directions before closing either end of a local pair.
     let mut interrupted = [false; 5];
     for (i, spec) in network.iter_mut().enumerate() {
         let slot = i + 1;
         match &old.jobs[slot] {
             Some(job) if job.status() != 3 => {}
-            Some(job) if stalled && spec.is_some() && job.disconnected_since(old.last_hardware) => {
+            Some(job)
+                if spec.is_some()
+                    && interrupted_since.is_some_and(|since| job.disconnected_since(since)) =>
+            {
                 interrupted[slot] = true;
             }
             _ => *spec = None,

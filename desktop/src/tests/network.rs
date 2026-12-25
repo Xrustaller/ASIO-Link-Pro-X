@@ -7,7 +7,7 @@ pub(super) unsafe fn network_stall(win: HWND) {
     };
     use std::{
         net::{SocketAddr, TcpListener},
-        time::Duration,
+        time::{Duration, Instant},
     };
     fn address() -> std::net::SocketAddrV4 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -30,22 +30,37 @@ pub(super) unsafe fn network_stall(win: HWND) {
         }
         p
     }
+    fn verify_route(l: &mut Live, source: usize, destination: usize) {
+        l.pulse(source);
+        assert!(
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                let data = l.mock().silence().unwrap();
+                assert_eq!(data[17 - destination], 0.);
+                data[destination] > 0.99
+            }),
+            "no TCP return on channel {destination}"
+        );
+    }
     fn verify(l: &mut Live, cross: bool) {
         for (source, destination) in if cross {
             vec![(64, 9)]
         } else {
             vec![(64, 8), (65, 9)]
         } {
-            l.pulse(source);
+            verify_route(l, source, destination);
+        }
+    }
+    fn wait_status(l: &Live, slot: usize, expected: u8) {
+        let job = l.jobs[slot].as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while job.status() != expected {
             assert!(
-                (0..100).any(|_| {
-                    std::thread::sleep(Duration::from_millis(5));
-                    let data = l.mock().silence().unwrap();
-                    assert_eq!(data[17 - destination], 0.);
-                    data[destination] > 0.99
-                }),
-                "no TCP return on channel {destination}"
+                Instant::now() < deadline,
+                "TCP slot {slot}: {}",
+                job.status()
             );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     // Feed the real receiver part of a handshake or a PCM packet. A peer
@@ -54,7 +69,6 @@ pub(super) unsafe fn network_stall(win: HWND) {
         use std::{
             io::{Read, Write},
             net::TcpStream,
-            time::Instant,
         };
         let mut l = Live::simulated(profile(0, 8));
         let capture = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -125,6 +139,70 @@ pub(super) unsafe fn network_stall(win: HWND) {
             ));
         }
         app(|a| a.live = None);
+    }
+    // A driver format change can arrive after TCP has timed out, either
+    // before the ASIO watchdog fires or together with the stall report.
+    for (second, prior_loss) in [(false, true), (false, false), (true, false)] {
+        let addr = address();
+        let slot = if second { 3 } else { 1 };
+        let (hz, frames) = if second { (44100, 256) } else { (48000, 128) };
+        let (original, settings) = app(|a| {
+            let old = std::mem::replace(&mut a.profile, profile(0, 8));
+            let mut l = Live::simulated(a.profile.clone());
+            if second {
+                let aux = profile(1, 9);
+                l.stream().secondary(Some(&aux)).unwrap();
+                l.secondary_profile = Some(aux);
+            }
+            l.start_network(second, Input(addr, 12.5, false)).unwrap();
+            l.start_network(false, Output(addr, hz, 24)).unwrap();
+            wait_status(&l, slot, 1);
+            l.mock().silence().unwrap();
+            let settings = l.network_settings();
+            a.live = Some(l);
+            a.note.clear();
+            (old, settings)
+        });
+        live::tick(win, 71);
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            if prior_loss {
+                devices::finish(l, 2).unwrap();
+            }
+            wait_status(l, slot, 3);
+            if prior_loss {
+                // ASIO progressed after the peer closed. Do not reconnect it.
+                l.mock().silence().unwrap();
+            }
+        });
+        if prior_loss {
+            live::tick(win, 71);
+        }
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            if second {
+                l.simulate_missing_blocks();
+                l.mock().request_rate(hz);
+            } else {
+                assert!(l.mock().request_buffer_size(frames));
+            }
+        });
+        live::tick(win, 71);
+        app(|a| {
+            let l = a.live.as_mut().unwrap();
+            assert_eq!(l.stream().rate() as u32, hz);
+            assert_eq!(l.stream().frames() as usize, frames);
+            if prior_loss {
+                assert_eq!(l.network_settings(), [None; 4]);
+                assert!(l.jobs[1..].iter().all(Option::is_none));
+            } else {
+                assert_eq!(l.network_settings(), settings, "{}", a.note);
+                verify_route(l, 64, if second { 9 } else { 8 });
+                assert!(a.note.is_empty(), "{}", a.note);
+            }
+            a.live = None;
+            a.profile = original;
+        });
     }
     for cross in [false, true] {
         let (original, settings) = app(|a| {
