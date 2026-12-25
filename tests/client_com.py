@@ -241,9 +241,14 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
             assert call(device,3,P)(None)==1
             next_stage()
             wait_for(lambda:len(received)==2*i+2)
-            assert call(device,8)()==0 and call(device,20)()==0
+            assert call(device,8)()==0
+            if i==3:
+                next_stage()
+            assert call(device,20)()==0
             if i==2:
                 assert call(device,14,c.c_double)(48000)==-997
+                check_retired()
+            if i==3:
                 check_retired()
             assert received==[1.,0.]*(i+1),received
             assert not messages and not rates,(messages,rates)

@@ -388,6 +388,11 @@ fn idle_driver_reinit() {
             continue;
         }
         if step == 3 {
+            // The host can also disappear between stop and disposeBuffers.
+            wait_marker(&mut child);
+            drop(ticket);
+            drop(probe);
+            std::fs::remove_file(&marker).unwrap();
             break;
         }
         // CLAIM=3 alone cannot distinguish stop() from disposeBuffers().

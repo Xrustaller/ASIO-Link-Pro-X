@@ -81,7 +81,7 @@ impl Device {
         self.active.lock().unwrap().clear();
         let mut w = self.work.lock().unwrap();
         w.buffers = None;
-        if w.remote.release_driver() {
+        if w.remote.release_driver() || w.remote.is_closed() {
             self.awaiting_driver.store(true, SeqCst);
         }
     }
