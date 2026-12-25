@@ -379,6 +379,28 @@ fn check_daw_queries(stream: &Standalone) {
 }
 
 #[cfg(test)]
+fn check_disconnected_clients() {
+    let mut probe = Probe::new(Profile::empty()).unwrap();
+    for paused in [false, true] {
+        let key = probe.stream().add_peer(0).unwrap();
+        let mut client = multi::Remote::open(key, N, F, 48000., &Profile::empty()).unwrap();
+        if paused {
+            client.pause();
+        }
+        client.simulate_crash();
+        probe.silence().unwrap();
+        let misses = probe.stream().poll().unwrap().timing.missed;
+        assert_eq!(probe.stream().peer_status(key), Some(2));
+        probe.silence().unwrap();
+        assert_eq!(probe.stream().poll().unwrap().timing.missed, misses);
+        let replacement = multi::Remote::open(key, N, F, 48000., &Profile::empty()).unwrap();
+        assert_eq!(probe.stream().peer_status(key), Some(1));
+        drop(replacement);
+        probe.stream().remove_peer(key).unwrap();
+    }
+}
+
+#[cfg(test)]
 fn check_peer_routes_after_restart() {
     let mut probe = Probe::new(Profile::empty()).unwrap();
     let stream = probe.stream();
@@ -435,6 +457,7 @@ fn check_fixed_buffer_without_preference() {
 pub(crate) fn check_tool() {
     mixer_tests::compare_paths();
     check_fixed_buffer_without_preference();
+    check_disconnected_clients();
     check_peer_routes_after_restart();
     {
         let mut probe = Probe::new(Profile::empty()).unwrap();

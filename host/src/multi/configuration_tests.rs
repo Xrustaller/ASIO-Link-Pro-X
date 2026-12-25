@@ -1103,6 +1103,38 @@ fn crashed_client_releases_exclusive_ownership() {
     assert_eq!(peer.state(), 3);
     drop(connect());
     assert_eq!(peer.state(), 2);
+
+    // The host can also reap a dead peer before its replacement starts.
+    let now = Instant::now();
+    let due = |peer: &mut Peer, t| Peer::owner_check_due(std::slice::from_mut(peer), t);
+    for (i, mode) in ["running", "paused"].into_iter().enumerate() {
+        child(mode);
+        peer.publish(&[0.5; 128], None, Callback::default(), None);
+        assert_eq!(
+            peer.collect(Instant::now(), &mut out, None, None),
+            mode == "running"
+        );
+        let t = now + Duration::from_secs(i as u64);
+        assert_eq!(due(&mut peer, t), Some(key));
+        let owner = ClientOwner::acquire(key).unwrap();
+        owner.disconnect_if_abandoned(&mut peer);
+        assert_eq!(peer.state(), 2);
+        // A crash must stop consuming the callback budget and counting misses.
+        peer.publish(&[0.5; 128], None, Callback::default(), None);
+        assert!(!peer.collect(Instant::now(), &mut out, None, None));
+        drop(owner);
+    }
+    // A replacement may win the race between selecting a key and probing it.
+    child("paused");
+    let t = now + Duration::from_secs(2);
+    assert_eq!(due(&mut peer, t), Some(key));
+    let mut active = connect();
+    assert!(matches!(ClientOwner::acquire(key), Err(Error::Busy)));
+    assert_eq!(peer.state(), 1);
+    active.pause();
+    assert_eq!(due(&mut peer, t), None);
+    assert!(matches!(ClientOwner::acquire(key), Err(Error::Busy)));
+    assert_eq!(peer.state(), 3);
 }
 
 #[test]

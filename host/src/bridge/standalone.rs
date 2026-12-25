@@ -457,7 +457,18 @@ impl Standalone {
         // The UI can build its masks while the next block is being rendered.
         let blocks = g.processed;
         let (_, rows, aux_peaks) = self.meter_feed.take();
+        // Probe at most one stalled or paused secondary per service poll.
+        // Acquire the named event only after the audio graph is unlocked.
+        let check = multi::Peer::owner_check_due(&mut client.peers, Instant::now());
         drop(guard);
+        if let Some(key) = check {
+            if let Ok(owner) = multi::ClientOwner::acquire(key) {
+                let _ = self.with_peer(key, |peer| {
+                    owner.disconnect_if_abandoned(peer);
+                    Ok(())
+                });
+            }
+        }
         let reset_reason = match reset {
             0 => fault,
             CLOCK_RESET => Some(ResetReason::Clock),

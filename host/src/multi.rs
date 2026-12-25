@@ -320,6 +320,7 @@ pub(crate) struct Peer {
     pending: bool,
     skipped: bool,
     missed_last_return: bool,
+    last_owner_check: Option<Instant>,
     busy_checks: u8,
     input_misses: u8,
     speakers_silent: bool,
@@ -346,6 +347,7 @@ impl Peer {
             pending: false,
             skipped: false,
             missed_last_return: false,
+            last_owner_check: None,
             busy_checks: 0,
             input_misses: 0,
             speakers_silent: false,
@@ -704,7 +706,7 @@ impl Drop for Peer {
 pub struct Remote {
     key: Key,
     local: bool,
-    owner: Option<OwnedHandle>,
+    owner: Option<ClientOwner>,
     pipe: Pipe,
     passthrough: bool,
     silent_capture_sent: bool,
@@ -728,6 +730,8 @@ pub struct Block {
     pub timestamp: u64,
     pub position: u64,
 }
+mod owner;
+pub(crate) use owner::ClientOwner;
 mod remote;
 
 #[cfg(test)]
