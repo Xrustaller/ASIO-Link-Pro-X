@@ -1,8 +1,7 @@
 use super::*;
 // Recreate buffers on the controlling thread only. Hold the old DAW callback
 // until the next invitation is published, even when hardware callbacks stop.
-// Keep WASAPI streams alive. Only resume already enabled network endpoints,
-// using the approved address rather than re-reading potentially edited profiles.
+// Keep WASAPI streams alive across the restart.
 pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     meters::stop(win);
     let _ = KillTimer(Some(win), TIMER);
@@ -12,45 +11,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
     });
     let mut warnings = Vec::new();
     let recording = old.jobs[0].is_some();
-    let mut network = old.network;
-    // A format reset takes precedence over a stall in the host report.
-    // TCP can already have timed out before the watchdog fires. Require at
-    // least one missed service interval to distinguish a running device
-    // from a pause, and never retry failed jobs on a manual driver switch.
-    let interrupted_since = match (target, old.activity.reset_reason) {
-        (None, Some(ResetReason::Stalled)) => Some(old.last_hardware),
-        (None, Some(ResetReason::Buffer | ResetReason::Rate | ResetReason::Driver))
-            if old.expecting_blocks() =>
-        {
-            Some(old.last_hardware + Duration::from_millis(SERVICE_INTERVAL_MS.into()))
-        }
-        _ => None,
-    };
-    // Snapshot both directions before closing either end of a local pair.
-    let mut interrupted = [false; 5];
-    for (i, spec) in network.iter_mut().enumerate() {
-        let slot = i + 1;
-        match &old.jobs[slot] {
-            Some(job) if job.status() != 3 => {}
-            Some(job)
-                if spec.is_some()
-                    && interrupted_since.is_some_and(|since| job.disconnected_since(since)) =>
-            {
-                interrupted[slot] = true;
-            }
-            _ => *spec = None,
-        }
-    }
-    if let Err(e) = devices::stop_record(win, &mut old) {
-        warnings.push(e);
-    }
-    for (i, retry) in interrupted.into_iter().enumerate().skip(1) {
-        if let Err(e) = devices::finish(&mut old, i) {
-            if !retry {
-                warnings.push(e);
-            }
-        }
-    }
+    let network = MediaRecovery::stop(win, &mut old, target.is_some(), &mut warnings);
     let Live {
         clients,
         secondary_profile,
@@ -165,40 +126,12 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         (None, previous) => build(previous, false),
         _ => Err(asio_link_host::tr!(NO_DRIVER_SELECTED).into()),
     };
-    let result = result.map(|mut next| {
-        next.loop_profile = loop_profile;
-        next.wave = wave;
-        if let Some(p) = secondary_profile.filter(|_| network[2..].iter().any(Option::is_some)) {
-            match next.stream().secondary(Some(&p)) {
-                Ok(()) => next.secondary_profile = Some(p),
-                Err(e) => warnings.push(format!("NETWORK 2 · {e:?}")),
-            }
-        }
-        // Bind both listeners before connecting local senders.
-        for i in [0, 2, 1, 3] {
-            if let Some(spec) = network[i] {
-                if let Err(e) = next.start_network(i >= 2, spec) {
-                    warnings.push(format!("NETWORK {} · {e}", i / 2 + 1));
-                }
-            }
-        }
-        for ticket in clients {
-            let input = deferred
-                .as_ref()
-                .is_some_and(|old| old.to_input(ticket.key));
-            if let Some((exe, data)) = ticket.into_client() {
-                let result = asio_link_core::oas::Document::parse(data)
-                    .map_err(str::to_owned)
-                    .and_then(|profile| next.invite_client(&exe, profile, input));
-                if let Err(e) = result {
-                    warnings.push(e);
-                }
-            }
-        }
-        next
-    });
     match result {
         Ok(mut next) => {
+            next.loop_profile = loop_profile;
+            next.wave = wave;
+            network.resume(&mut next, secondary_profile, &mut warnings);
+            next.restore_clients(clients, deferred.as_ref(), &mut warnings);
             if recording {
                 warnings.insert(
                     0,
@@ -259,4 +192,100 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         }
     }
     drop(deferred);
+}
+
+// A failed endpoint may be retried only if its disconnect coincided with
+// this hardware reset. Retain the approved address, never a new profile value.
+struct MediaRecovery {
+    endpoints: [Option<Network>; 4],
+}
+
+impl MediaRecovery {
+    unsafe fn stop(win: HWND, live: &mut Live, manual: bool, warnings: &mut Vec<String>) -> Self {
+        let mut network = live.network;
+        // A format reset takes precedence over a stall in the host report.
+        // TCP can already have timed out before the watchdog fires. Require at
+        // least one missed service interval to distinguish a running device
+        // from a pause, and never retry failed jobs on a manual driver switch.
+        let interrupted_since = match (manual, live.activity.reset_reason) {
+            (false, Some(ResetReason::Stalled)) => Some(live.last_hardware),
+            (false, Some(ResetReason::Buffer | ResetReason::Rate | ResetReason::Driver))
+                if live.expecting_blocks() =>
+            {
+                Some(live.last_hardware + Duration::from_millis(SERVICE_INTERVAL_MS.into()))
+            }
+            _ => None,
+        };
+        // Snapshot both directions before closing either end of a local pair.
+        let mut interrupted = [false; 4];
+        for (i, spec) in network.iter_mut().enumerate() {
+            let slot = i + 1;
+            match &live.jobs[slot] {
+                Some(job) if job.status() != 3 => {}
+                Some(job)
+                    if spec.is_some()
+                        && interrupted_since.is_some_and(|since| job.disconnected_since(since)) =>
+                {
+                    interrupted[i] = true;
+                }
+                _ => *spec = None,
+            }
+        }
+        if let Err(e) = devices::stop_record(win, live) {
+            warnings.push(e);
+        }
+        for (i, retry) in interrupted.into_iter().enumerate() {
+            if let Err(e) = devices::finish(live, i + 1) {
+                if !retry {
+                    warnings.push(e);
+                }
+            }
+        }
+        Self { endpoints: network }
+    }
+
+    fn resume(
+        self,
+        next: &mut Live,
+        secondary_profile: Option<Profile>,
+        warnings: &mut Vec<String>,
+    ) {
+        if let Some(p) =
+            secondary_profile.filter(|_| self.endpoints[2..].iter().any(Option::is_some))
+        {
+            match next.stream().secondary(Some(&p)) {
+                Ok(()) => next.secondary_profile = Some(p),
+                Err(e) => warnings.push(format!("NETWORK 2 · {e:?}")),
+            }
+        }
+        // Bind both listeners before connecting local senders.
+        for i in [0, 2, 1, 3] {
+            if let Some(spec) = self.endpoints[i] {
+                if let Err(e) = next.start_network(i >= 2, spec) {
+                    warnings.push(format!("NETWORK {} · {e}", i / 2 + 1));
+                }
+            }
+        }
+    }
+}
+
+impl Live {
+    fn restore_clients(
+        &mut self,
+        clients: Vec<asio_link_host::invite::Ticket>,
+        deferred: Option<&asio_link_host::DawReset>,
+        warnings: &mut Vec<String>,
+    ) {
+        for ticket in clients {
+            let input = deferred.is_some_and(|old| old.to_input(ticket.key));
+            if let Some((exe, data)) = ticket.into_client() {
+                let result = asio_link_core::oas::Document::parse(data)
+                    .map_err(str::to_owned)
+                    .and_then(|profile| self.invite_client(&exe, profile, input));
+                if let Err(e) = result {
+                    warnings.push(e);
+                }
+            }
+        }
+    }
 }
