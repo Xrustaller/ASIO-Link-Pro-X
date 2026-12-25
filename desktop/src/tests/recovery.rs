@@ -338,9 +338,9 @@ fn idle_driver_reinit() {
     };
     let mut probe = Probe::new(daw::direct(32).main).unwrap();
     let mut previous: Option<DawReset> = None;
-    for step in 0..3 {
+    for step in 0..4 {
         let stream = probe.stream();
-        let key = stream.add_daw(500).unwrap();
+        let key = stream.add_daw_configured(500, step == 2, false).unwrap();
         let invite = Invite {
             key,
             rate: stream.rate(),
@@ -371,6 +371,23 @@ fn idle_driver_reinit() {
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(probe.silence().unwrap()[32 + 7], 0.);
         if step == 2 {
+            // Accept a DAW request, then miss its reopen deadline. The
+            // revised ticket arrives only after the client observes failure.
+            loop {
+                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+                if let Some(format) = probe.stream().change_request(key, true) {
+                    assert_eq!(format, (48000, 512));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(ticket);
+            probe.request_rate(48000);
+            probe = probe.reopen(daw::direct(32).main).unwrap();
+            wait_marker(&mut child);
+            continue;
+        }
+        if step == 3 {
             break;
         }
         // CLAIM=3 alone cannot distinguish stop() from disposeBuffers().

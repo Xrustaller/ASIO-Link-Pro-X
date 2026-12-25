@@ -347,6 +347,9 @@ unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
             return -997;
         }
     }
+    // The host accepted the change and is retiring this mapping. Only a
+    // replacement (including a rollback) makes its format usable again.
+    d.awaiting_driver.store(true, SeqCst);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));

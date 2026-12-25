@@ -216,7 +216,11 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
         def next_stage():
             signal_ready()
             wait_for(lambda:not marker.exists())
-        for i,(hz,frames) in enumerate([(48000,256),(48000,512),(44100,512)]):
+        def check_retired():
+            assert call(device,13,P)(c.byref(rate))!=0, "retired sample rate still available"
+            assert call(device,11,P,P,P,P)(*[c.byref(x) for x in sizes])!=0
+            assert call(device,19,P,I,I,P)(lanes,2,512,callbacks)!=0
+        for i,(hz,frames) in enumerate([(48000,256),(48000,512),(44100,512),(48000,512)]):
             if i==2:
                 next_stage()
                 assert call(device,3,P)(None)==0
@@ -238,6 +242,9 @@ if sys.argv[1] in ('daw','negotiate','hardware','idle','switch','resume','first'
             next_stage()
             wait_for(lambda:len(received)==2*i+2)
             assert call(device,8)()==0 and call(device,20)()==0
+            if i==2:
+                assert call(device,14,c.c_double)(48000)==-997
+                check_retired()
             assert received==[1.,0.]*(i+1),received
             assert not messages and not rates,(messages,rates)
         assert call(device,2)()==0 and call(factory,2)()==0
