@@ -1,140 +1,101 @@
-# ASIO Link Pro X v0.7.0
+# ASIO Link Pro X v0.8.0
+
+[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.0/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.8.0) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
 
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Русский](README.ru.md) · [Releases](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
+**ASIO Link Pro X** is a native audio patchbay for Windows 10 and 11 x64. Route sound between Windows apps, your ASIO interface and a DAW. You can process a microphone in REAPER, send the result to a voice chat app and choose a different mix for your headphones.
 
-**ASIO Link Pro X** is an independent Rust port of ASIO Link Pro for Windows 10 and 11 x64. Route audio between your ASIO interface, Windows applications and a DAW using a native Win32 patchbay.
+> [!NOTE]
+> **Beta.** Bugs are possible. New profiles start with no connections.
 
-> [!WARNING]
-> **Beta software. Bugs are possible.** Back up your profiles and lower the monitoring volume before first use.
+![Selected connection from ASIO HOST OUT 08 to the second channel of ASIOVADPRO MIX OUT 03](docs/routing.png)
 
-**Xrustaller** developed the Rust port with assistance from **GPT-6.3 Astra**. The original ASIO Link Pro was developed by John Shield / O Deus Audio.
+*The white cable is selected. The status bar identifies both ends of the connection.*
 
-![ASIO HOST OUT 08 connected to channel 2 of ASIOVADPRO MIX OUT 03](docs/routing.png)
+## What you can do
 
-*The white line marks the selected route. The status bar shows its source, destination and channel. New profiles start with no connections.*
-
-## Features
-
-- Up to 64 ASIO inputs and 64 outputs, with independent channel counts.
-- ASIOVADPRO virtual devices in 16 × 2 and 4 × 8 layouts. Hover over a channel to see its Windows device name.
-- OAS routing profiles and ALP sessions. The app remembers the last profile and restores DAW settings for the selected driver.
-- Fixed-scale level meters, FLAC recording, multiple ASIO clients, LOOPER and two independent network connections.
-- Native Win32 interface in English and Russian.
-
-## Getting started
-
-1. Download the [x64 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases) to register the ASIO DLL for your DAW. The ZIP lets you run the application without registration.
-
-   On first installation, Setup suggests the Windows display language or English if unavailable. The app uses the language you select in Setup until you change it in **Menu → Language**. Upgrades preserve your in-app choice.
-
-2. **In a DAW**, select **ASIO Link Pro X** in the DAW’s audio settings. On first use, select your interface’s ASIO driver and click **OK**. Setup continues automatically. The DAW controls when ASIO starts and stops, and the app remembers the driver for that DAW.
-3. **In standalone mode**, open **Menu** (**F4**), select the driver and channel counts, and click **Apply**. Then select **Start**.
-4. Windows audio routing requires ASIOVADPRO. If it is not installed, clear **Enable ASIOVADPRO** before confirming the driver selection.
-5. Use the profile menu to create or open a profile. Drag from a channel to add a connection. Drag the cable itself to move one end. Double-click a cable to remove it. Drag a latency knob up or down to adjust the delay.
-
-## Main window
-
-| Control | What it does |
+| Feature | How it works |
 | --- | --- |
-| **Menu** (F4) | Select the driver, sample rate, buffer size, channel counts and engine mode. The right column contains startup options, language, audio tests and updates. |
-| **Tools** | Test routes while ASIO is stopped. While running, open the driver control panel or view ASIO clients. WDM diagnostics are available with ASIOVADPRO enabled. |
-| **● / ■** | Click the red circle to record FLAC. Click the square on the red button to stop recording. |
-| **DAW** | The host controls the audio session. Release the driver in the DAW to stop ASIO. |
+| ASIO routing | Set up to 64 inputs and 64 outputs independently. Connect one source to several destinations or mix several sources into one channel. The audio interface determines the physical channel count. |
+| Windows audio | ASIOVADPRO exposes 16 stereo devices or 4 eight-channel devices per direction. Hover over a channel to see its current Windows name. |
+| Monitoring | Fixed-scale meters show signal level. A dark green line holds the peak for 0.7 seconds and falls over 0.9 seconds. Hover for the last peak in dBFS. A red border indicates overload. On Windows audio channels, a cross indicates an unavailable stream or a sample rate mismatch. |
+| Recording | Record up to eight channels from **ASIO HOST OUT**, starting at channel 1, as 24-bit FLAC at the session sample rate. Physical output routing does not affect the recording. |
+| Multiple ASIO clients | Connect additional ASIO applications to the primary session and assign their routes. They disconnect when that session ends. |
+| LOOPER | Return **LOOPER OUT** to **LOOPER IN** one ASIO block later. Check the return path to avoid feedback. |
+| NETWORK / NETWORK 2 | Each of the two independent network pairs can send and receive up to 16 channels over TCP. Use a trusted network. Audio is unencrypted. |
 
-With 64 inputs and outputs selected, all channels fit in a single view. Labels retain a minimum font size in compact windows. The audio interface driver determines the channel counts for **ASIO DRIVER IN** and **ASIO DRIVER OUT**.
+## How X differs from ASIO Link Pro 2.4.4.2
 
-### Hardware outputs
+| | Original | ASIO Link Pro X |
+| --- | --- | --- |
+| Physical outputs | **ASIO DRIVER OUT MIX** combines the DAW return and hardware output mix. | Separate **ASIO HOST OUT** and **ASIO DRIVER OUT** rows. Send the DAW return or a direct input mix to any physical output, independently of Windows MIX. |
+| DAW engine | The ASIO driver runs inside the host process. | The engine runs inside the DAW by default. A separate process is also available. |
+| Floating-point overload | In a test with a virtual ASIO device the signal was clipped at ±1 before it reached the DAW. | Floating-point peaks above 0 dBFS reach the DAW. The final physical ASIO output is clipped at ±1. The meters show the peak before clipping. |
+| Profiles | Eight named OAS slots. | A list of profile files, the last selection and per-DAW driver settings. Older OAS files get 1:1 hardware routes. X also supports ALP sessions and stores custom hardware routes in the profile. |
+| Controls | Separate ASIO Link Pro Tool and mixer windows. | The main window includes Start and **Menu** (F4). Switch between English and Russian under **Menu → Language**. |
 
-**ASIO HOST OUT** shows DAW returns and any signals routed into the output mix. To hear the DAW in a new profile, connect **ASIO HOST OUT 1/2** to **ASIO DRIVER OUT 1/2**. For direct monitoring, connect **ASIO HOST IN** to **ASIO DRIVER OUT**. If the DAW also returns the same signal, the two paths add together.
+## Routing examples
 
-If **SPEAKERS IN** and **DRIVER IN** feed the same **HOST IN** channel, dragging **SPEAKERS IN** to **DRIVER OUT** sends that channel’s entire mix to the hardware output. Both inputs stay connected to the DAW. To monitor only one source, give it a separate HOST channel.
+**With a DAW**, select **ASIO Link Pro X** as the ASIO driver. On first use, choose the interface driver and click **OK**. The DAW controls start and stop. **Without a DAW**, select the interface and channel counts in **Menu**, click **Apply**, then **Start**.
 
-**ASIOVADPRO MIX OUT** works independently of the hardware outputs. For example, in the 16 × 2 layout you can route **ASIO HOST IN 15/16** to channels **1/2** of **ASIOVADPRO MIX OUT 03** with the speakers disconnected.
-
-<details>
-<summary>Route SPEAKERS IN 08 to MIX OUT 03 without playing through the audio interface</summary>
-
-![SPEAKERS IN 08 routed through ASIO HOST IN 15 and 16 to MIX OUT 03, with no connections to ASIO DRIVER OUT](docs/mix03.png)
-
-</details>
-
-Older OAS profiles and ALP sessions open with 1:1 hardware connections. Files retain their original format until you edit those connections. On the first in-place save in the extended format, the app keeps a backup alongside the file (for example, `PATCH.OAS.bak`). The new routes are stored in the profile itself. To use an older version of the app, restore a copy of the backup with the `.bak` suffix removed.
-
-<details>
-<summary>64 inputs and 64 outputs under DAW control</summary>
-
-![Demo profile with 64 ASIO inputs and outputs](docs/channels64.png)
-
-</details>
-
-## DAW engine modes
-
-By default, the engine and patchbay run inside your DAW. To use a separate process, clear **Menu → ASIO driver and engine → Run engine inside DAW** and restart the DAW. Updates preserve your saved choice. Standalone operation stays separate. Both modes use the same profiles and routing.
-
-In embedded mode the primary DAW receives the mix directly on the ASIO thread. A slow DAW callback delays the entire block. In a separate process, independent routes can keep working if the DAW stalls. Invited clients use buffered communication in both modes and disconnect when the primary session ends.
-
-In embedded mode a driver crash can also close the DAW. Stop recordings and save edits before quitting. Close the DAW before updating the DLL.
-
-## ASIOVADPRO and upgrades
-
-To keep your current driver and channel layout, leave **Reinstall the ASIOVADPRO driver** unchecked. To switch between **16 × 2** and **4 × 8**, select this option and choose the new layout. Setup recreates the virtual devices and checks their channel counts.
-
-The [v0.7.0 installer](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.7.0) includes both ASIOVADPRO versions. **2016 (2.4.3.1)** is the default. Both versions support 16 stereo devices or 4 eight-channel devices. If Windows blocks **2017 (2.4.4.2)** with **Code 52**, run setup again, select **Reinstall the ASIOVADPRO driver** and choose **2016**.
-
-**Reset ASIO Link Pro X settings** is optional. It backs up preferences under `%LOCALAPPDATA%\AsioLinkRust\Backup-…` and resets startup settings and DAW selections. Profile files and recordings are kept.
-
-## Mixer and monitoring
-
-- A dark green line holds each channel’s peak for 0.7 seconds, then falls smoothly over 0.9 seconds. Hover over the channel to see the last peak in dBFS, even after the line disappears.
-- **ASIO DRIVER OUT** clips the final sum at 0 dBFS before sending it to the audio interface. The meters and overload counter use the peak before clipping. A red border marks peaks above 0 dBFS.
-- A cross marks an unavailable stream or a format mismatch. For Windows audio issues, open **Tools → WDM diagnostics**.
-- In **Menu → Monitoring**, check processing times, period overruns and missed client blocks. If you hear crackling with a small buffer, try a larger buffer in the ASIO control panel.
-- Enable **NETWORK**, **LOOPER** and **NETWORK 2** separately under **Menu → Routing tabs**. Turn all three off to expand the main mixer. Stop ASIO to edit LOOPER and NETWORK 2 routes.
-
-<details>
-<summary>LOOPER routing example</summary>
-
-![LOOPER connections and all three tabs](docs/looper.png)
-
-</details>
-
-<details>
-<summary>Mixer with all three tabs disabled</summary>
-
-![Expanded mixer without the lower panel](docs/mixer.png)
-
-</details>
-
-## Menu and updates
-
-**×** hides the main window in the system tray. Click the tray icon to restore it. Double-click the title bar to maximize or restore the window. To quit in standalone mode, choose **Menu → Exit**. When a DAW controls ASIO, **Close menu** leaves the session running.
-
-By default, the app checks GitHub for updates at startup. Under **Menu → Updates**, you can clear **Check for updates at startup** or run a manual check. You install updates manually.
-
-<details>
-<summary>Menu · F4</summary>
-
-![ASIO Link Pro X settings](docs/settings.png)
-
-</details>
-
-<details>
-<summary>About</summary>
-
-![About ASIO Link Pro X](docs/about.png)
-
-</details>
-
-## Keyboard shortcuts
-
-| Action | Shortcut |
+| Goal | Connect these channels |
 | --- | --- |
-| Menu and language | F4 |
-| New / open profile | Ctrl+N / Ctrl+O |
-| Save / save as | Ctrl+S / Ctrl+Shift+S |
-| Undo (up to 20 changes) | Ctrl+Z |
+| Hear the DAW on speakers or headphones | **HOST OUT 1/2 → DRIVER OUT 1/2** |
+| Record a microphone in the DAW | **DRIVER IN 1 → HOST IN 1** |
+| Monitor that input directly | **HOST IN 1 → DRIVER OUT 1** and **DRIVER OUT 2** |
+| Send a processed stereo mix to a Windows app | **HOST OUT 1/2 → MIX OUT 03 (1/2)**. Select **Mix 03** as the app’s recording device. |
+| Pass Windows audio to another app without playing it on the interface | **SPEAKERS IN 08 (1/2) → HOST IN 15/16 → MIX OUT 03 (1/2)** in the 16 × 2 layout. |
 
-[Build and release guide](BUILD.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+Each **HOST IN** channel carries the sum of its sources. Give a source its own HOST channel to monitor it alone. Direct monitoring and the DAW return add together if both feed the same output.
+
+<details>
+<summary>Windows playback to Mix 03 with silent hardware outputs</summary>
+
+![Speakers 08 feeds HOST IN 15 and 16 and Mix 03. DRIVER OUT is disconnected.](docs/mix03.png)
+
+</details>
+
+## Controls and diagnostics
+
+- **Connections** — drag from a channel to add a cable, drag a cable to move one end, or double-click the line to remove it. Drag a latency knob up or down to change its value.
+- **Profiles** — Ctrl+N creates a profile when no ASIO session is open. Ctrl+O opens a profile, Ctrl+S saves it and Ctrl+Shift+S saves it under a new name. Ctrl+Z undoes up to 20 changes. The first in-place save that extends an older profile creates a `.bak` copy.
+- **Recording** — click **●** to choose a FLAC file. Click **■** to stop.
+- **Tools** — test routes while stopped, open the ASIO control panel, manage clients or run WDM diagnostics. **Menu → Monitoring** shows processing times, period overruns and missed client blocks.
+- **Routing tabs** — enable NETWORK, LOOPER and NETWORK 2 separately. Hiding all three gives the main mixer more room. Showing a tab does not start its stream.
+- **System tray** — **×** hides the mixer. Right-click the tray icon for status and **Open**. **Exit** is available in standalone mode.
+- **Updates** — check GitHub manually or at startup under **Menu → Updates**. Installation is manual.
+
+## Engine and driver options
+
+**Inside the DAW** uses a direct ASIO callback. A slow callback delays the block, and a driver crash can close the DAW. **Separate process** lets independent routes continue if the DAW stalls, with extra communication between processes. **Menu → ASIO driver and engine → Run engine inside DAW** takes effect after a DAW restart.
+
+If the saved ASIO device is still starting up when the DAW opens, X retries for a limited time. It also responds to driver resets and changes in buffer size or sample rate.
+
+The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.8.0/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. Windows audio routing requires **ASIOVADPRO**. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
+
+## Screenshots
+
+<details>
+<summary>64 channels, LOOPER and the expanded mixer</summary>
+
+![64 ASIO inputs and outputs in a single view](docs/channels64.png)
+![LOOPER routing with all three tabs visible](docs/looper.png)
+![Main mixer with all three routing tabs hidden](docs/mixer.png)
+
+</details>
+
+<details>
+<summary>Settings and About</summary>
+
+![ASIO driver, engine mode, startup settings and monitoring](docs/settings.png)
+![About ASIO Link Pro X v0.8.0](docs/about.png)
+
+</details>
+
+## Credits and license
+
+**Xrustaller** developed this independent Rust port with assistance from **GPT-6.3 Astra**. John Shield / O Deus Audio developed the original ASIO Link Pro.
+
+[Build guide](BUILD.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)
