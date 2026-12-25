@@ -132,7 +132,12 @@ fn empty_profile() -> asio_link_core::oas::Profile {
 
 // Synthetic driver reply. Every active endpoint exposes interleaved PCM16.
 fn pcm_reply(packet: &mut [u8], devices: usize, active: usize) -> Option<usize> {
+    pcm_reply_bits(packet, devices, active, 16)
+}
+
+fn pcm_reply_bits(packet: &mut [u8], devices: usize, active: usize, bits: u8) -> Option<usize> {
     let channels = 32 / devices;
+    let stride = channels * usize::from(bits / 8);
     for i in 0..devices {
         let running = u8::from(i < active);
         packet[0x188 + 4 * i] = running;
@@ -143,9 +148,9 @@ fn pcm_reply(packet: &mut [u8], devices: usize, active: usize) -> Option<usize> 
             fmt[0] = 1;
             fmt[2] = channels as u8;
             fmt[4..8].copy_from_slice(&48000u32.to_le_bytes());
-            fmt[8..12].copy_from_slice(&(96000 * channels as u32).to_le_bytes());
-            fmt[12] = (2 * channels) as u8;
-            fmt[14] = 16;
+            fmt[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
+            fmt[12] = stride as u8;
+            fmt[14] = bits;
         }
     }
     Some(RESPONSE)
@@ -433,6 +438,57 @@ fn measure_wdm_activity() {
                 }
                 times.sort_unstable();
                 println!("WDM {devices} {frames} {active} {}", times[4]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "offline duplex timing with changing PCM16, PCM24 and PCM32 packets"]
+fn measure_wdm_formats() {
+    use std::{hint::black_box, time::Instant};
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        for frames in [64, 256] {
+            let n = 32 * frames;
+            let mut host = vec![0.; n];
+            let mut driver = vec![0.; n];
+            let signal: Vec<_> = (0..n + 128)
+                .map(|i| (i % 251) as f64 / 100. - 1.25)
+                .collect();
+            let bytes: Vec<_> = (0..4 * n + 128).map(|i| (i * 37) as u8).collect();
+            for bits in [16, 24, 32] {
+                let mut bus = Bus::new(layout, &empty_profile(), frames, 48000, 32).unwrap();
+                bus.use_native_packets();
+                bus.shared_speakers(true);
+                let mut times = [0; 9];
+                for t in &mut times {
+                    let start = Instant::now();
+                    for block in 0..128 {
+                        bus.read(&mut host, &mut driver, block as u64, |b| {
+                            b[HEADER..HEADER + 4 * n].copy_from_slice(&bytes[block..block + 4 * n]);
+                            pcm_reply_bits(b, devices, devices, bits)
+                        })
+                        .unwrap();
+                        bus.write_shared(
+                            &host,
+                            &driver,
+                            Some(&signal[block..block + n]),
+                            block as u64,
+                            |b| pcm_reply_bits(black_box(b), devices, devices, bits),
+                        )
+                        .unwrap();
+                        black_box(&bus);
+                    }
+                    *t = start.elapsed().as_nanos() / 128;
+                }
+                assert!(bus.capture_peaks().iter().all(|&x| x > 0.));
+                assert_eq!(bus.monitor().invalid_formats, 0);
+                times.sort_unstable();
+                println!("PCM{bits} {devices} {frames} {} ns/duplex", times[4]);
             }
         }
     }

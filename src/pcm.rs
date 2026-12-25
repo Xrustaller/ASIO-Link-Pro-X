@@ -75,8 +75,8 @@ impl Channel {
         meter: Option<&mut i64>,
     ) -> Result<(), &'static str> {
         self.check(bytes.len(), dst.len())?;
-        // Contiguous ASIO lanes, unity gain. Keep strided WDM, mixing and
-        // metered decoding on the general path.
+        // Contiguous ASIO lanes, unity gain. Keep the contiguous
+        // loop independent of the interleaved WDM path below.
         if self.stride == 4 && level == 256 && !add && meter.is_none() {
             let (words, _) = bytes.as_chunks::<4>();
             match self.format {
@@ -95,6 +95,18 @@ impl Channel {
                 _ => {}
             }
         }
+        if level == 256
+            && !add
+            && meter.is_none()
+            && self.stride.is_multiple_of(self.format.width())
+        {
+            match self.format {
+                Format::I16 => return self.decode_pcm::<2>(bytes, dst),
+                Format::I24 => return self.decode_pcm::<3>(bytes, dst),
+                Format::I32 => return self.decode_pcm::<4>(bytes, dst),
+                Format::F32 | Format::F64 => {}
+            }
+        }
         let mut peak = Peak::new(meter);
         for (chunk, out) in bytes.chunks(self.stride).zip(dst) {
             let value = self.format.sample(chunk) * (level as f64 / 256.);
@@ -103,6 +115,30 @@ impl Channel {
         }
         Ok(())
     }
+
+    // The WDM stride is a whole number of PCM words. Choose the word width
+    // once per channel and step over the other channels without touching them.
+    // The last frame may end just after this channel's word.
+    #[inline(always)]
+    fn decode_pcm<const W: usize>(self, bytes: &[u8], dst: &mut [f64]) -> Result<(), &'static str> {
+        debug_assert_eq!(W, self.format.width());
+        let (words, _) = bytes.as_chunks::<W>();
+        for (word, out) in words.iter().step_by(self.stride / W).zip(dst) {
+            *out = self.format.sample(word);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn encode_pcm<const W: usize>(self, src: &[f64], bytes: &mut [u8]) -> Result<(), &'static str> {
+        debug_assert_eq!(W, self.format.width());
+        let (words, _) = bytes.as_chunks_mut::<W>();
+        for (word, &x) in words.iter_mut().step_by(self.stride / W).zip(src) {
+            self.format.put(word, x);
+        }
+        Ok(())
+    }
+
     /// Limit the final physical output after all sends have been summed.
     /// Returns true if this lane exceeded full scale.
     pub fn encode_device(self, src: &[f64], bytes: &mut [u8]) -> Result<bool, &'static str> {
@@ -127,6 +163,14 @@ impl Channel {
         meter: Option<&mut i64>,
     ) -> Result<(), &'static str> {
         self.check(bytes.len(), src.len())?;
+        if level == 256 && meter.is_none() && self.stride.is_multiple_of(self.format.width()) {
+            match self.format {
+                Format::I16 => return self.encode_pcm::<2>(src, bytes),
+                Format::I24 => return self.encode_pcm::<3>(src, bytes),
+                Format::I32 => return self.encode_pcm::<4>(src, bytes),
+                Format::F32 | Format::F64 => {}
+            }
+        }
         let mut peak = Peak::new(meter);
         for (&input, chunk) in src.iter().zip(bytes.chunks_mut(self.stride)) {
             let value = input * (level as f64 / 256.);
@@ -196,6 +240,64 @@ impl Drop for Peak<'_> {
             } else {
                 v as i64
             };
+        }
+    }
+}
+
+#[test]
+fn interleaved_pcm_matches_metered_conversion_and_preserves_neighbors() {
+    let values = [
+        -1.,
+        -0.,
+        0.,
+        0.125,
+        -0.5,
+        1.,
+        1.25,
+        -2.,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1. / 32767.,
+        f64::from_bits(1),
+    ];
+    for format in [Format::I16, Format::I24, Format::I32] {
+        let w = format.width();
+        for stride in [w, 2 * w, 3 * w, 8 * w, 2 * w + 1] {
+            let channel = Channel { format, stride };
+            for n in [0, 1, 7, 64, 127, 256, 511] {
+                let src: Vec<_> = values.into_iter().cycle().take(n).collect();
+                let size = if n == 0 { 0 } else { (n - 1) * stride + w };
+                let mut expected = vec![0x5a; size + stride];
+                let mut actual = expected.clone();
+                // A meter forces the general conversion, even at unity gain.
+                let mut peak = 0;
+                channel
+                    .encode(&src, &mut expected, 256, Some(&mut peak))
+                    .unwrap();
+                channel
+                    .encode(&src, &mut actual[..size], 256, None)
+                    .unwrap();
+                assert_eq!(actual, expected);
+
+                for (i, b) in actual.iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(37) ^ (i >> 3)) as u8;
+                }
+                let mut a = vec![1.; n];
+                let mut b = a.clone();
+                channel
+                    .decode(&actual[..size], &mut a, 256, false, None)
+                    .unwrap();
+                channel
+                    .decode(&actual, &mut b, 256, false, Some(&mut peak))
+                    .unwrap();
+                assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+                if size > 0 {
+                    let short = &mut actual[..size - 1];
+                    assert!(channel.encode(&src, short, 256, None).is_err());
+                    assert!(channel.decode(short, &mut a, 256, false, None).is_err());
+                }
+            }
         }
     }
 }
