@@ -186,7 +186,13 @@ pub fn startup(a: &mut App, file: Option<OsString>, auto: bool) -> bool {
 fn restore(a: &mut App, file: Option<OsString>, auto: bool, library: io::Result<Library>) -> bool {
     match library {
         Ok(lib) => a.profiles = lib,
-        Err(e) => a.note = asio_link_host::local_format!(FMT_PROFILE_LIST, e = e),
+        Err(e) => {
+            a.note = asio_link_host::local_format!(FMT_PROFILE_LIST, e = e);
+            // An explicit file can still be opened without the recent list.
+            if file.is_none() {
+                return false;
+            }
+        }
     }
     if let Some(path) = file {
         match a.load(&PathBuf::from(path)) {
@@ -284,7 +290,20 @@ pub fn remember_recording(path: &Path) {
     }
 }
 pub fn client_path(file: &Path) -> Option<PathBuf> {
-    paths(&fs::read(file).ok()?).ok()?.into_iter().next()
+    saved_path(file).ok().flatten()
+}
+/// A session without a link uses its embedded routes. An unreadable link
+/// must not silently turn a file-backed session into an embedded one.
+pub(crate) fn saved_path(file: &Path) -> io::Result<Option<PathBuf>> {
+    let bytes = match fs::read(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut entries = paths(&bytes)?;
+    if entries.len() != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(entries.pop())
 }
 pub fn save_client(file: &Path, path: &Path) -> io::Result<()> {
     fs::create_dir_all(file.parent().unwrap())?;
@@ -358,6 +377,17 @@ pub fn roundtrip() {
     fs::remove_file(key).unwrap();
     fs::remove_dir(root.join("Другая папка")).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn standalone_auto_start_distinguishes_an_unreadable_index_from_a_missing_one() {
+    let mut a = App::new();
+    assert!(restore(&mut a, None, true, Ok(Library::default())));
+    for kind in [io::ErrorKind::InvalidData, io::ErrorKind::PermissionDenied] {
+        a.note.clear();
+        assert!(!restore(&mut a, None, true, Err(kind.into())));
+        assert!(!a.note.is_empty());
+    }
 }
 
 #[test]

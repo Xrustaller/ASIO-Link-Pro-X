@@ -132,6 +132,49 @@ fn remove_test_session(dir: PathBuf) {
 }
 
 #[test]
+fn corrupt_profile_link_needs_review_but_an_embedded_session_does_not() {
+    let (mut a, dir) = test_session();
+    let id = GUID::new().unwrap();
+    a.drivers.push(asio_link_host::catalog::Entry {
+        id,
+        name: "Test".into(),
+    });
+    a.driver = Some(id);
+    a.map(2, 0, false);
+    let routes = a.routes.clone();
+    assert!(!routes.is_empty());
+    save(&a, true).unwrap();
+    let link = a.daw.as_ref().unwrap().path(id);
+    assert!(!link.exists());
+    assert_eq!(restore(&mut a, id), Restoration::Ready);
+    assert_eq!(a.routes, routes);
+
+    let path = dir.join("external.oas");
+    a.save_copy(&path).unwrap();
+    profiles::save_client(&link, &path).unwrap();
+    let valid = fs::read(&link).unwrap();
+    assert_eq!(restore(&mut a, id), Restoration::Ready);
+    let duplicate = [valid.as_slice(), &[0, 0], valid.as_slice()].concat();
+    for data in [vec![1], vec![], vec![b'x', 0], duplicate] {
+        fs::write(&link, &data).unwrap();
+        a.note.clear();
+        assert_eq!(restore(&mut a, id), Restoration::Review);
+        assert!(!a.note.is_empty());
+        assert_eq!(a.routes, routes);
+        assert_eq!(a.path, None);
+        assert_eq!(fs::read(&link).unwrap(), data);
+    }
+    fs::remove_file(&link).unwrap();
+    fs::create_dir(&link).unwrap();
+    assert_eq!(restore(&mut a, id), Restoration::Review);
+    fs::remove_dir(&link).unwrap();
+    fs::write(&link, valid).unwrap();
+    assert_eq!(restore(&mut a, id), Restoration::Ready);
+    assert_eq!(a.path, Some(path));
+    remove_test_session(dir);
+}
+
+#[test]
 fn restores_profile_by_driver() {
     let (mut a, dir) = test_session();
     let ids = [GUID::new().unwrap(), GUID::new().unwrap()];

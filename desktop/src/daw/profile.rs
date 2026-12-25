@@ -52,7 +52,7 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
     // A valid snapshot with a changed external profile still needs manual review.
     // Missing or damaged settings must instead return to driver selection.
     a.driver = Some(id);
-    let path = profiles::client_path(&session.path(id));
+    let path = profiles::saved_path(&session.path(id));
     if let Some(shared) = tool::shared() {
         cfg.use_shared(&shared);
     } else {
@@ -63,6 +63,14 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
     a.channels = inputs.max(outputs);
     a.prefs = cfg;
     a.clear_document();
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => {
+            a.restore_tool(profile);
+            a.note = asio_link_host::local_format!(FMT_DAW_PROFILE, e = e);
+            return Restoration::Review;
+        }
+    };
     if let Some(path) = path {
         if let Err(e) = a.load(&path) {
             a.note = format!("{} · {e}", path.display());
