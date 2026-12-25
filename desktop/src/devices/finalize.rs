@@ -211,7 +211,11 @@ pub unsafe fn poll_finalizers(win: HWND) {
         // A COM call may pump window messages. Never borrow STATE across it.
         let busy = app(|a| std::mem::replace(&mut a.switching, true));
         drop(rollback);
-        app(|a| a.switching = busy);
+        if busy {
+            app(|a| a.switching = true);
+        } else {
+            app(App::finish_switch);
+        }
     }
     if let Some(mut job) = job {
         if let Err(e) = complete(&mut job) {

@@ -69,17 +69,16 @@ unsafe fn negotiate(
     };
     let next = build(wanted).or_else(|_| build(prior));
     let running = next.is_ok();
-    app(|a| {
-        a.switching = false;
-        match next {
-            Ok(mut l) => {
-                l.warm = std::mem::take(&mut warm);
-                a.live = Some(*l);
-            }
-            Err(e) => {
-                failed_reopen(a, wdm);
-                a.note = e;
-            }
+    app(|a| match next {
+        Ok(mut l) => {
+            l.warm = std::mem::take(&mut warm);
+            a.live = Some(*l);
+            a.finish_switch();
+        }
+        Err(e) => {
+            a.switching = false;
+            failed_reopen(a, wdm);
+            a.note = e;
         }
     });
     if !running {

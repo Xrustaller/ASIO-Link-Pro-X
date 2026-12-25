@@ -1,5 +1,6 @@
 mod render;
 mod session;
+mod tabs;
 use render::*;
 pub(crate) use render::{capture, preview};
 mod recording_tests;
@@ -683,6 +684,7 @@ fn desktop_roundtrip() {
         recording_stall(win);
         network_stall(win);
         reset_notifications(win);
+        tabs::driver_panel_tab_change_keeps_primary_rack();
         first_block_timeout(win);
         unstable_restarts(win);
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {

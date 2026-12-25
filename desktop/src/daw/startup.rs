@@ -82,7 +82,7 @@ unsafe fn discover(win: HWND, id: GUID, schedule: Schedule) {
         // Re-read the profile before launching. The file may have changed
         // while Windows was registering the saved driver.
         let auto = app(|a| {
-            a.switching = false;
+            a.finish_switch();
             restore_selected(a, Some(id))
         });
         let _ = launch_restored(win, auto, schedule);
@@ -94,7 +94,7 @@ unsafe fn discover(win: HWND, id: GUID, schedule: Schedule) {
 }
 
 unsafe fn select_driver(win: HWND) {
-    app(|a| a.switching = false);
+    app(App::finish_switch);
     let _ = request_driver(win);
 }
 
@@ -152,7 +152,7 @@ pub(crate) unsafe fn poll_startup(win: HWND) -> bool {
         let d = a.daw.as_mut().unwrap();
         let mut pending = d.pending.take().unwrap();
         if WaitForSingleObject(HANDLE(d.owner.as_raw_handle()), 0) != WAIT_TIMEOUT {
-            a.switching = false;
+            a.finish_switch();
             return Action::Normal;
         }
         let elapsed = pending.schedule.since.elapsed();

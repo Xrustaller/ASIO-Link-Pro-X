@@ -76,7 +76,7 @@ pub(crate) fn control(op: impl FnOnce(&mut Live) -> Result<(), String>) -> Resul
     let result = op(&mut l);
     app(|a| {
         a.live = Some(l);
-        a.switching = false;
+        a.finish_switch();
     });
     result
 }

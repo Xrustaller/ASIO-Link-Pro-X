@@ -234,7 +234,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             app(|a| {
                 a.failed_stream = None;
                 a.live = Some(next);
-                a.switching = false;
+                a.finish_switch();
                 a.note = warnings.join(" · ");
                 if switched {
                     a.driver = target;

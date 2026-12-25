@@ -84,6 +84,7 @@ pub struct App {
     /// A failed stream stays marked until the next successful open. Value includes WDM.
     pub failed_stream: Option<bool>,
     pub switching: bool,
+    pending_tab_sync: bool,
     pub flow: bool,
     pub hover: Option<crate::view::Action>,
     pub pressed_reset: Option<crate::view::Action>,
@@ -170,6 +171,7 @@ impl App {
             finalizing: None,
             failed_stream: None,
             switching: false,
+            pending_tab_sync: false,
             flow: true,
             hover: None,
             pressed_reset: None,
@@ -205,8 +207,17 @@ impl App {
     pub fn tab_visible(&self, id: u8) -> bool {
         self.prefs.tabs().any(|(tab, _)| tab == id)
     }
+    pub(crate) fn finish_switch(&mut self) {
+        self.switching = false;
+        if self.pending_tab_sync {
+            self.sync_tabs();
+        }
+    }
     pub fn sync_tabs(&mut self) {
-        if self.tab_visible(self.tab()) {
+        // A driver can pump settings messages while Live is temporarily
+        // detached. Wait until it is known whether to preview or swap racks.
+        self.pending_tab_sync = self.switching;
+        if self.pending_tab_sync || self.tab_visible(self.tab()) {
             return;
         }
         // Never create a rack just because its tab became visible.

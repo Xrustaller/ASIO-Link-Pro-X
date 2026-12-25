@@ -163,7 +163,10 @@ pub(crate) unsafe fn finish_launch(win: HWND, start: bool, result: Result<Live, 
         }
         Err(e) => {
             let _ = KillTimer(Some(win), TIMER);
-            app(|a| a.measure());
+            app(|a| {
+                a.sync_tabs();
+                a.measure();
+            });
             if app(|a| a.daw.is_some()) {
                 daw::needs_setup(win);
                 let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
