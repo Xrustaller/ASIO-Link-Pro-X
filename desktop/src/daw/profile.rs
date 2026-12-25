@@ -77,15 +77,24 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
             return Restoration::Review;
         }
         // The routing payload excludes the ALP driver and channel header.
-        if a.driver != Some(id)
-            || a.channels != inputs.max(outputs)
-            || a.encode(false).as_deref().ok() != Some(profile)
-        {
+        // Never offer another device's routes or driver as the DAW's own.
+        if a.driver != Some(id) {
+            a.clear_document();
+            a.driver = Some(id);
+            a.channels = inputs.max(outputs);
+            (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
+            a.restore_tool(profile);
             a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
             return Restoration::Review;
         }
-        // An unchanged ALP may belong to a DAW with asymmetric I/O.
-        (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
+        let same_width = a.channels == inputs.max(outputs);
+        if same_width {
+            (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
+        }
+        if !same_width || a.encode(false).as_deref().ok() != Some(profile) {
+            a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
+            return Restoration::Review;
+        }
     } else {
         a.restore_tool(profile);
     }

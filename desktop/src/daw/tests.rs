@@ -160,6 +160,37 @@ fn settings_driver_session(ext: &str, inputs: usize, outputs: usize) -> (App, Pa
 }
 
 #[test]
+fn reviewing_a_changed_alp_keeps_the_daw_device_and_asymmetric_layout() {
+    let (mut a, dir, id) = settings_driver_session("alp", 2, 32);
+    let path = dir.join("target.alp");
+    let mut alp = fs::read(&path).unwrap();
+    let foreign = a.driver.unwrap();
+    alp[8..44].copy_from_slice(format!("{foreign:?}").as_bytes());
+    alp[44..48].copy_from_slice(&64u32.to_le_bytes());
+    fs::write(&path, &alp).unwrap();
+    assert!(!restore_selected(&mut a, Some(id)));
+    assert_eq!(a.driver, Some(id));
+    assert_eq!((a.prefs.inputs, a.prefs.outputs, a.channels), (2, 32, 32));
+    assert!(a.path.is_none() && !a.routes.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), alp);
+    assert_eq!(saved_driver(&a), Some(id));
+
+    // Editing the routes of the correct device still requires a review,
+    // without replacing its two hardware input channels with 32.
+    let mut editor = App::new();
+    editor.driver = Some(id);
+    editor.channels = 32;
+    fs::write(&path, editor.encode(true).unwrap()).unwrap();
+    assert!(!restore_selected(&mut a, Some(id)));
+    assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
+    assert_eq!(a.driver, Some(id));
+    assert_eq!((a.prefs.inputs, a.prefs.outputs, a.channels), (2, 32, 32));
+    assert!(a.routes.is_empty());
+    assert!(!a.dirty());
+    remove_test_session(dir);
+}
+
+#[test]
 fn settings_driver_choice_restores_target_format_and_preserves_shared_edits() {
     for (inputs, outputs) in [(2, 32), (32, 2)] {
         let (mut a, dir, id) = settings_driver_session("oas", inputs, outputs);
