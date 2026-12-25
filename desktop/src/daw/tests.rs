@@ -160,6 +160,30 @@ fn settings_driver_session(ext: &str, inputs: usize, outputs: usize) -> (App, Pa
 }
 
 #[test]
+fn unavailable_linked_profile_keeps_the_last_saved_mix_for_review() {
+    let (mut a, dir, id) = settings_driver_session("oas", 2, 32);
+    let path = dir.join("target.oas");
+    let saved = fs::read(&path).unwrap();
+    let link = a.daw.as_ref().unwrap().path(id);
+    fs::remove_file(&path).unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            fs::write(&path, b"incomplete").unwrap();
+        }
+        assert!(!restore_selected(&mut a, Some(id)));
+        assert_eq!(a.driver, Some(id));
+        assert!(a.path.is_none() && !a.dirty());
+        assert!(a.note.contains("target.oas"));
+        assert_eq!(profiles::client_path(&link), Some(path.clone()));
+        assert!(a.encode(false).unwrap() == saved, "saved mix was lost");
+    }
+    fs::write(&path, saved).unwrap();
+    assert!(restore_selected(&mut a, Some(id)));
+    assert_eq!(a.path, Some(path));
+    remove_test_session(dir);
+}
+
+#[test]
 fn reviewing_a_changed_alp_keeps_the_daw_device_and_asymmetric_layout() {
     let (mut a, dir, id) = settings_driver_session("alp", 2, 32);
     let path = dir.join("target.alp");

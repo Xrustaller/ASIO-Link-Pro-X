@@ -73,6 +73,9 @@ pub fn restore(a: &mut App, id: GUID) -> Restoration {
     };
     if let Some(path) = path {
         if let Err(e) = a.load(&path) {
+            // A removable or damaged profile must not replace the last
+            // known mix with an empty graph when the user retries Start.
+            a.restore_tool(profile);
             a.note = format!("{} · {e}", path.display());
             return Restoration::Review;
         }
