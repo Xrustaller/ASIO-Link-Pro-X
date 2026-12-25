@@ -78,7 +78,11 @@ Switching to NETWORK or LOOPER keeps the audio running. Colored marks beneath HO
 | Hear the DAW return through Windows headphones | **HOST OUT 1/2 → WINDOWS OUT 01 (1/2)** |
 | Monitor that microphone directly in both ears | Connect **HOST IN 1** to channels **1** and **2** of **WINDOWS OUT 01**. Turn off monitoring for that track in the DAW to avoid hearing it twice. |
 
-Save your profile. Windows device assignments and their routes are stored locally for your Windows account, separately from OAS and ALP files. Use **Save As** to copy them to another profile. If a device disconnects, the mixer waits for it to return. Replacing it in settings prompts you to remove only that device’s connections.
+Each Windows device follows the ASIO clock independently. If packets arrive late, the mixer can temporarily increase the buffer for that device. The ASIO sample rate and buffer size stay the same.
+
+If a device disconnects, its input goes silent or its output stops accepting audio. ASIO and the other devices keep running. The mixer reconnects automatically and discards audio left over from the previous session.
+
+Save your profile. Windows device assignments and their routes are stored locally for your Windows account, separately from OAS and ALP files. Use **Save As** to copy them to another profile. Replacing a device in settings prompts you to remove only that device’s connections.
 
 ## Controls and diagnostics
 
