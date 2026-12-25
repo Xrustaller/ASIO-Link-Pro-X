@@ -416,7 +416,7 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             assert_eq!(daw::saved_driver(a), Some(id));
             a.live = None;
             a.driver = None;
-            assert!(daw::restore(a, id));
+            assert_eq!(daw::restore(a, id), daw::Restoration::Ready);
         });
         DestroyWindow(win).unwrap();
         return;

@@ -70,7 +70,7 @@ pub fn saved_driver(a: &App) -> Option<GUID> {
 fn restore_selected(a: &mut App, selected: Option<GUID>) -> bool {
     a.driver = None;
     if let Some(id) = selected.filter(|id| a.drivers.iter().any(|d| d.id == *id)) {
-        return restore(a, id);
+        return restore(a, id) == Restoration::Ready;
     }
     false
 }
@@ -86,10 +86,19 @@ fn saved_snapshot(data: &[u8], id: GUID) -> Option<tool::Snapshot<'_>> {
     let snapshot = tool::Prefs::decode(data)?;
     (snapshot.prefs.auto && snapshot.driver == Some(id)).then_some(snapshot)
 }
-pub fn restore(a: &mut App, id: GUID) -> bool {
-    let Some(session) = &a.daw else { return false };
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Restoration {
+    Missing,
+    Review,
+    Ready,
+}
+
+pub fn restore(a: &mut App, id: GUID) -> Restoration {
+    let Some(session) = &a.daw else {
+        return Restoration::Missing;
+    };
     let Ok(data) = fs::read(session.snapshot(id)) else {
-        return false;
+        return Restoration::Missing;
     };
     let Some(tool::Snapshot {
         prefs: mut cfg,
@@ -97,7 +106,7 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
         ..
     }) = saved_snapshot(&data, id)
     else {
-        return false;
+        return Restoration::Missing;
     };
     // A valid snapshot with a changed external profile still needs manual review.
     // Missing or damaged settings must instead return to driver selection.
@@ -116,7 +125,7 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
     if let Some(path) = path {
         if let Err(e) = a.load(&path) {
             a.note = format!("{} · {e}", path.display());
-            return false;
+            return Restoration::Review;
         }
         // The routing payload excludes the ALP driver and channel header.
         if a.driver != Some(id)
@@ -124,14 +133,18 @@ pub fn restore(a: &mut App, id: GUID) -> bool {
             || a.encode(false).as_deref().ok() != Some(profile)
         {
             a.note = asio_link_host::tr!(PROFILE_CHANGED_CLICK_START).into();
-            return false;
+            return Restoration::Review;
         }
         // An unchanged ALP may belong to a DAW with asymmetric I/O.
         (a.prefs.inputs, a.prefs.outputs) = (inputs, outputs);
     } else {
         a.restore_tool(profile);
     }
-    a.drivers.iter().any(|entry| entry.id == id)
+    if a.drivers.iter().any(|entry| entry.id == id) {
+        Restoration::Ready
+    } else {
+        Restoration::Missing
+    }
 }
 fn save(a: &App, wdm: bool) -> io::Result<()> {
     let (Some(d), Some(id)) = (&a.daw, a.driver) else {
@@ -333,15 +346,21 @@ pub unsafe fn first_choice(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
         let _ = request_driver(win);
         return;
     }
-    app(|a| {
-        if !a.dirty() {
-            restore(a, id);
-        }
-        a.driver = Some(id);
-        a.prefs.wdm = wdm;
-    });
-    launch_primary(win);
+    if app(|a| apply_choice(a, id, wdm)) {
+        launch_primary(win);
+    } else {
+        needs_setup(win);
+    }
     tool::setup_finished();
+}
+
+// Choosing the interface authorizes a first start, but does not confirm
+// replacing a missing or externally modified profile with the loaded mix.
+fn apply_choice(a: &mut App, id: GUID, wdm: bool) -> bool {
+    let launch = a.dirty() || restore(a, id) != Restoration::Review;
+    a.driver = Some(id);
+    a.prefs.wdm = wdm;
+    launch
 }
 fn refresh_catalog(id: GUID) -> bool {
     #[cfg(not(test))]
@@ -502,16 +521,16 @@ fn restores_profile_by_driver() {
         assert_eq!(a.driver, Some(id));
     }
     for (i, id) in ids.into_iter().enumerate() {
-        assert!(restore(&mut a, id));
+        assert_eq!(restore(&mut a, id), Restoration::Ready);
         assert_eq!(a.prefs.wdm, i == 0);
         assert_eq!(a.routes.is_empty(), i == 1);
         assert_eq!(a.path, Some(dir.join(format!("{i}.oas"))));
     }
-    assert!(restore(&mut a, ids[0]));
+    assert_eq!(restore(&mut a, ids[0]), Restoration::Ready);
     let saved = a.delay(2, 0);
     a.parameter(2, Some(0), 11.);
     save(&a, true).unwrap();
-    assert!(restore(&mut a, ids[0]));
+    assert_eq!(restore(&mut a, ids[0]), Restoration::Ready);
     assert_eq!(a.delay(2, 0), saved);
     fs::copy(dir.join("1.oas"), dir.join("0.oas")).unwrap();
     assert!(!restore_selected(&mut a, Some(ids[0])));
@@ -520,8 +539,13 @@ fn restores_profile_by_driver() {
         "changed profile must still require review"
     );
     fs::remove_file(dir.join("1.oas")).unwrap();
-    assert!(!restore(&mut a, ids[1]));
+    let original = fs::read(a.daw.as_ref().unwrap().snapshot(ids[1])).unwrap();
+    assert!(!apply_choice(&mut a, ids[1], true));
+    assert_eq!(a.driver, Some(ids[1]));
+    let link = a.daw.as_ref().unwrap().path(ids[1]);
+    assert_eq!(profiles::client_path(&link), Some(dir.join("1.oas")));
     let snapshot = a.daw.as_ref().unwrap().snapshot(ids[1]);
+    assert_eq!(fs::read(&snapshot).unwrap(), original);
     fs::write(&snapshot, b"bad").unwrap();
     assert!(!restore_selected(&mut a, Some(ids[1])));
     assert_eq!(a.driver, None);
@@ -545,6 +569,8 @@ fn restores_profile_by_driver() {
     assert!(!restore_selected(&mut a, Some(ids[0])), "changed ALP width");
     assert_eq!(a.driver, Some(ids[0]));
     assert_eq!(a.channels, 64);
+    assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
+    assert!(!apply_choice(&mut a, ids[0], false));
     assert_eq!(a.note, asio_link_host::tr!(PROFILE_CHANGED_CLICK_START));
     for item in fs::read_dir(&dir).unwrap() {
         fs::remove_file(item.unwrap().path()).unwrap();
