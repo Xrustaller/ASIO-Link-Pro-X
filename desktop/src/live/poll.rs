@@ -1,6 +1,9 @@
 use super::*;
 #[inline(never)]
-unsafe fn negotiate(win: HWND) -> bool {
+unsafe fn negotiate(
+    win: HWND,
+    mut prepare: impl FnMut(Preset, bool, tool::Prefs) -> Result<Live, String>,
+) -> bool {
     let request = app(|a| {
         if a.switching || a.daw.is_none() {
             return None;
@@ -37,29 +40,26 @@ unsafe fn negotiate(win: HWND) -> bool {
     };
     let awaiting_return = old.awaiting_return;
     let mut warm = std::mem::take(&mut old.warm);
-    let initial = old.initial_flags;
     drop(old);
-    let build = |(hz, frames)| -> Result<Box<Live>, String> {
+    let mut build = |(hz, frames)| -> Result<Box<Live>, String> {
         let mut settings = prefs.clone();
         settings.hz = hz;
         settings.frames = frames;
         let profile = app(|a| a.profile.clone());
-        let mut l = open(
-            win,
+        let mut l = prepare(
             Preset {
                 id,
                 channels,
                 profile,
             },
-            "ASIO",
             wdm,
-            true,
             settings,
         )?;
         if l.stream().rate() != hz as f64 || l.stream().frames() != frames {
             return Err(asio_link_host::tr!(ASIO_FORMAT_UNAVAILABLE).into());
         }
-        l.initial_flags = initial;
+        // The reopened device has applied the current WDM flags, including
+        // when only the old rate and buffer size could be restored.
         l.awaiting_return = awaiting_return;
         app(|a| l.confirm_start(a, true))?;
         Ok(Box::new(l))
@@ -153,7 +153,9 @@ pub unsafe fn tick(win: HWND, id: usize) {
         refresh_state(win);
         return;
     }
-    if negotiate(win) {
+    if negotiate(win, |preset, wdm, settings| {
+        open(win, preset, "ASIO", wdm, true, settings)
+    }) {
         refresh_state(win);
         return;
     }
@@ -232,4 +234,66 @@ unsafe fn refresh_state(win: HWND) {
     if sync_timer(win) {
         refresh::service(win);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "uses the isolated ASIO owner and a mock DAW"]
+fn format_change_tracks_the_settings_used_to_open_the_driver() {
+    use asio_link_host::{invite::Invite, multi::Remote};
+    use std::thread;
+    let mut a = App::new();
+    unsafe { daw::load(&mut a, std::process::id()).unwrap() };
+    a.prefs = tool::Prefs::default();
+    a.driver = Some(DriverId::new().unwrap());
+    a.channels = 32;
+    a.profile = daw::direct(32).main;
+    let mut l = Live::prepared_probe(a.profile.clone());
+    l.awaiting_return = true; // do not persist a test session
+    l.confirm_start(&a, false).unwrap();
+    a.live = Some(l);
+    a.prefs.strict = true;
+    a.prefs.allow32 = true;
+    STATE.with(|state| *state.borrow_mut() = Some(a));
+    let win = unsafe { create_window().unwrap() };
+    let invite = Invite::daw().unwrap();
+    let mut remote = Remote::reserve(
+        invite.key,
+        invite.channels as usize,
+        invite.frames as usize,
+        invite.rate,
+        &invite.profile.main,
+    )
+    .unwrap();
+    remote.pause();
+    let request = thread::spawn(move || remote.request_change(44100, 256));
+    let start = Instant::now();
+    let mut attempted = vec![];
+    let mut prepare = |preset: Preset, wdm: bool, settings: tool::Prefs| {
+        attempted.push((settings.hz, settings.frames));
+        assert!(wdm && settings.strict && settings.allow32);
+        // The new rate is unavailable, so the same device must reopen at 48 kHz.
+        if settings.hz == 44100 {
+            return Err("unsupported rate".to_string());
+        }
+        let mut l = Live::prepared_probe(preset.profile);
+        l.initial_flags = settings.flags();
+        Ok(l)
+    };
+    while !unsafe { negotiate(win, &mut prepare) } {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(request.join().unwrap());
+    assert_eq!(attempted, [(44100, 256), (48000, 256)]);
+    app(|a| {
+        let l = a.live.as_ref().unwrap();
+        assert!(l.started && l.awaiting_return);
+        assert_eq!(l.initial_flags, a.prefs.flags());
+    });
+    unsafe {
+        stop(win);
+        DestroyWindow(win).unwrap();
+    }
+    STATE.with(|state| *state.borrow_mut() = None);
 }

@@ -27,6 +27,7 @@ try {
         'tests::recovery::idle_driver_reinit'
         'devices::tools::wdm_failure_survives_replacement_and_clean_stop'
         'live::wdm_delay_retry_uses_the_current_profile'
+        'live::poll::format_change_tracks_the_settings_used_to_open_the_driver'
         'live::refresh::tests::service_matches_full_frame'
         'live::refresh::tests::stationary_peak_hint_and_falling_marker'
     )
