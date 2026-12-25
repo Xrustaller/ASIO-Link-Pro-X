@@ -194,7 +194,7 @@ fn wdm_failure_survives_replacement_and_clean_stop() {
 #[test]
 fn offline_tools_follow_enabled_tabs() {
     use Command::*;
-    let mut a = App::example();
+    let mut a = App::new();
     a.prefs.network = false;
     a.prefs.looper = false;
     a.prefs.net2 = false;

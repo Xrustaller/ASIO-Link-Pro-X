@@ -169,7 +169,8 @@ pub(super) unsafe fn with_canvas(win: HWND, layout: Layout, check: impl FnOnce(H
 }
 #[test]
 fn compact_channel_hit_targets() {
-    let mut a = App::example();
+    // Hit testing must not claim the process-wide mock ASIO session.
+    let mut a = App::new();
     a.channels = 64;
     let (w, h) = (924, 531);
     let layout = Layout::for_client(w, h, 96);
