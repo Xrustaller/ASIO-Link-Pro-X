@@ -101,6 +101,7 @@ impl CallbackClock {
     }
 }
 
+mod device;
 mod hardware;
 use hardware::HardwareRoutes;
 
@@ -272,13 +273,8 @@ impl Bridge {
             PeerRole::Client { to_input } => peer.to_input = to_input,
         }
         let key = peer.key;
-        let (mut li, mut lo) = (0, 0);
-        let rc = unsafe { call!(self.object,10,i32,*mut i32=>&mut li,*mut i32=>&mut lo) };
-        if rc == 0 {
-            peer.latency(li, lo)
-        } else {
-            peer.latency(-1, -1)
-        }
+        let [input, output] = self.device_latency().unwrap_or([-1, -1]);
+        peer.latency(input, output);
         let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
         let c = guard
             .as_mut()
@@ -571,45 +567,6 @@ pub struct ToolConfig {
     pub strict: bool,
     pub allow32: bool,
 }
-impl ToolConfig {
-    fn buffer(self, min: i32, max: i32, preferred: i32, step: i32, rate: f64) -> Result<i32> {
-        if min < 0 || max < min || self.frames < 0 {
-            return Err(Error::InvalidConfig);
-        }
-        let n = if self.frames != 0 {
-            self.frames.clamp(min, max)
-        } else if preferred == 0 {
-            // Aim for 10 ms without exceeding the driver's supported sizes.
-            let target = ((rate / 100.) as i32).clamp(min, max);
-            match step {
-                _ if min == max => min,
-                -1 => {
-                    let upper = (target as u32).next_power_of_two();
-                    if upper <= max as u32 {
-                        upper as i32
-                    } else {
-                        (upper / 2) as i32
-                    }
-                }
-                2.. => {
-                    let lower = target - (target - min) % step;
-                    if lower < target && max - lower >= step {
-                        lower + step
-                    } else {
-                        lower
-                    }
-                }
-                _ => target,
-            }
-        } else {
-            preferred
-        };
-        if n <= 0 || n < min || n > max {
-            return Err(Error::InvalidConfig);
-        }
-        Ok(n)
-    }
-}
 struct ToolSignal {
     config: ToolConfig,
     rate: f64,
@@ -656,30 +613,6 @@ mod tool_tests {
         meter.record(&[0., -0.75, 0., 0.125], 2);
         meter.record(&[0.25, 0., -0.5, 0.], 2);
         assert_eq!(&meter.0[..3], &[0.75, 0.5, 0.]);
-    }
-    #[test]
-    fn preferred_and_forced_buffer() {
-        let mut c = ToolConfig::default();
-        assert_eq!(c.buffer(64, 1024, 256, -1, 48000.), Ok(256));
-        assert_eq!(c.buffer(64, 1024, 0, 1, 44100.), Ok(441));
-        c.frames = 4;
-        assert_eq!(c.buffer(64, 1024, 256, -1, 48000.), Ok(64));
-        c.frames = 2048;
-        assert_eq!(c.buffer(64, 1024, 256, -1, 48000.), Ok(1024));
-        assert!(c.buffer(512, 64, 256, -1, 48000.).is_err());
-    }
-    #[test]
-    fn short_buffer_and_granularity_without_preference() {
-        let c = ToolConfig::default();
-        assert_eq!(c.buffer(32, 32, 0, 0, 48000.), Ok(32));
-        assert_eq!(c.buffer(32, 1024, 0, -1, 48000.), Ok(512));
-        assert_eq!(c.buffer(32, 400, 0, -1, 48000.), Ok(256));
-        assert_eq!(c.buffer(24, 1024, 0, 64, 48000.), Ok(536));
-        assert_eq!(c.buffer(24, 500, 0, 64, 48000.), Ok(472));
-        assert_eq!(c.buffer(32, 1024, 0, 32, 48000.), Ok(480));
-        assert!(c.buffer(33, 50, 0, -1, 48000.).is_err());
-        assert!(c.buffer(0, 0, 0, 0, 48000.).is_err());
-        assert!(c.buffer(32, 128, 256, -1, 48000.).is_err());
     }
     #[test]
     fn stereo_tone_and_smaller_input() {

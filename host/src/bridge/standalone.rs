@@ -98,23 +98,7 @@ impl Standalone {
         if call!(p,3,i32,Ptr=>window) == 0 {
             return Err(Error::Init);
         }
-        let mut current = 0.;
-        check(13, call!(p,13,i32,*mut f64=>&mut current))?;
-        let requested = config.hz as f64;
-        if requested > 0. && requested != current {
-            check(12, call!(p,12,i32,f64=>requested))?;
-            check(14, call!(p,14,i32,f64=>requested))?;
-            check(13, call!(p,13,i32,*mut f64=>&mut current))?;
-            if current != requested {
-                return Err(Error::InvalidConfig);
-            }
-        }
-        let (mut min, mut max, mut frames, mut step) = (0, 0, 0, 0);
-        check(
-            11,
-            call!(p,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut frames,*mut i32=>&mut step),
-        )?;
-        frames = config.buffer(min, max, frames, step, current)?;
+        let frames = bridge.configure_format(config)?;
         let plan = media::Plan::new(&bridge.settings.lock().map_err(|_| Error::Init)?.profile)?;
         let ports = media::Ports::new(plan, frames as usize, bridge.count)?;
         let mut buffers: Vec<_> = (0..config.inputs + config.outputs)
@@ -140,9 +124,7 @@ impl Standalone {
         let physical = session.physical_channels();
         let pcm_bits;
         let meter_feed = Arc::new(meter_feed::Feed::default());
-        let (mut input, mut output) = (0, 0);
-        let latency = (call!(p,10,i32,*mut i32=>&mut input,*mut i32=>&mut output) == 0)
-            .then_some([input, output]);
+        let latency = bridge.device_latency();
         {
             let mut graph = GRAPH.lock().map_err(|_| Error::Init)?;
             let client = graph
@@ -321,38 +303,6 @@ impl Standalone {
         self.bridge.join_peer(None, PeerRole::Primary(caps))
     }
 
-    fn daw_capabilities(&self, auto_rate: bool, auto_size: bool) -> multi::Capabilities {
-        let [min, max, step] = if auto_size {
-            let (mut min, mut max, mut preferred, mut step) = (0, 0, 0, 0);
-            let p = self.bridge.object;
-            if unsafe {
-                call!(p,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut preferred,*mut i32=>&mut step)
-            } == 0
-                && min > 0
-                && max >= min
-            {
-                [min, max, step]
-            } else {
-                [self.frames, self.frames, 0]
-            }
-        } else {
-            [self.frames, self.frames, 0]
-        };
-        let mut rates = 0;
-        if auto_rate {
-            for (i, &rate) in multi::RATES.iter().enumerate() {
-                if unsafe { call!(self.bridge.object,12,i32,f64=>rate as f64) } == 0 {
-                    rates |= 1 << i
-                }
-            }
-        }
-        multi::Capabilities {
-            min,
-            max,
-            step,
-            rates,
-        }
-    }
     pub fn change_request(&self, key: multi::Key, allowed: bool) -> Option<(u32, i32)> {
         self.with_peer(key, |p| Ok(p.change(allowed)))
             .ok()
@@ -439,10 +389,8 @@ impl Standalone {
         // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
         let notices = NOTICES.swap(0, Ordering::AcqRel);
         if notices & (1 << 6) != 0 {
-            let (mut li, mut lo) = (0, 0);
-            let p = self.bridge.object;
-            if unsafe { call!(p,10,i32,*mut i32=>&mut li,*mut i32=>&mut lo) } == 0 {
-                self.latency.set(Some([li, lo]));
+            if let Some(latency) = self.bridge.device_latency() {
+                self.latency.set(Some(latency));
             }
         }
         let mut guard = GRAPH.try_lock().map_err(|_| {
