@@ -1,11 +1,17 @@
 //! Explicit IASIO client for an existing Rust host. No COM registration.
 use super::*;
 use asio_link_core::oas::Document;
-use asio_link_host::multi::{Block, Key, Remote};
+use asio_link_host::{
+    invite::Invite,
+    multi::{Block, Key, Remote},
+};
 use std::{
     sync::{atomic::AtomicBool, Arc},
     thread::JoinHandle,
 };
+const INVALID_MODE: i32 = Error::InvalidMode as i32;
+const NO_CLOCK: i32 = Error::NoClock as i32;
+
 // Only the IPC worker processes audio. Embedded control notices do not need MMCSS.
 struct AudioTask(windows::Win32::Foundation::HANDLE);
 impl AudioTask {
@@ -76,13 +82,49 @@ pub(super) struct Device {
     active: Mutex<Vec<(bool, usize)>>,
 }
 impl Device {
+    // Format queries also work before init. Once the host retires the pipe,
+    // the cached rate, buffer size, channel layout and clock are all stale.
+    fn ready(&self) -> Option<&Self> {
+        (!self.awaiting_driver.load(SeqCst)).then_some(self)
+    }
+
+    fn retire_format(&self) {
+        self.awaiting_driver.store(true, SeqCst);
+    }
+
+    fn can_configure(&self) -> bool {
+        self.initialized.load(SeqCst) && self.thread.lock().unwrap().is_none()
+    }
+
+    fn idle_for_init(&self) -> bool {
+        // halt holds the thread lock while joining. A callback re-entering
+        // init must never wait on its worker or the work it still owns.
+        self.thread.try_lock().is_ok_and(|worker| worker.is_none())
+            && self.work.lock().unwrap().buffers.is_none()
+    }
+
+    fn confirm_format(&self, secondary: bool, invited: bool) -> bool {
+        // During handoff the previous pipe may still be open. Secondary
+        // clients must confirm their invitation, even on the first init.
+        if (secondary && !invited) || self.work.lock().unwrap().remote.is_closed() {
+            self.retire_format();
+            return false;
+        }
+        if secondary {
+            self.awaiting_driver.store(false, SeqCst);
+            return true;
+        }
+        // A primary that accepted a format change needs a replacement key.
+        self.ready().is_some()
+    }
+
     pub(super) fn release_buffers(&self) {
         self.halt();
         self.active.lock().unwrap().clear();
         let mut w = self.work.lock().unwrap();
         w.buffers = None;
         if w.remote.release_driver() || w.remote.is_closed() {
-            self.awaiting_driver.store(true, SeqCst);
+            self.retire_format();
         }
     }
     pub(super) fn halt(&self) {
@@ -224,23 +266,10 @@ pub(super) unsafe extern "system" fn init(p: This, _: Ptr) -> i32 {
     // Secondary clients reserve a pipe in CreateInstance. Even the first
     // init may follow a format change while no worker is watching for resets.
     let secondary = (*p).desktop && !(*p).primary;
-    // halt holds the thread lock while joining. A callback re-entering init
-    // during stop must not wait on its own thread's completion.
-    let idle_init = (*p).desktop
-        && (secondary || d.initialized.load(SeqCst))
-        && d.thread.try_lock().is_ok_and(|worker| worker.is_none())
-        && d.work.lock().unwrap().buffers.is_none();
-    if idle_init || d.awaiting_driver.load(SeqCst) {
-        let current = refresh(p).is_some();
-        let d = device(p);
-        // The host can keep the previous pipe open during the handoff.
-        // Only a matching or successfully claimed invitation is usable.
-        if (secondary && !current) || d.work.lock().unwrap().remote.is_closed() {
-            d.awaiting_driver.store(true, SeqCst);
-        } else if secondary {
-            d.awaiting_driver.store(false, SeqCst);
-        }
-        if d.awaiting_driver.load(SeqCst) {
+    let check_invite = (*p).desktop && (secondary || d.initialized.load(SeqCst));
+    if (check_invite && d.idle_for_init()) || d.ready().is_none() {
+        let invited = refresh(p).is_some();
+        if !device(p).confirm_format(secondary, invited) {
             return 0;
         }
     }
@@ -251,23 +280,22 @@ unsafe extern "system" fn name(_: This, out: *mut u8) {
     text(out, "ASIO Link Pro X")
 }
 unsafe extern "system" fn channels(p: This, a: *mut i32, b: *mut i32) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
     if a.is_null() || b.is_null() {
         return INVALID;
     }
-    [*a, *b] = device(p).channels;
+    [*a, *b] = d.channels;
     0
 }
 unsafe extern "system" fn size(p: This, a: *mut i32, b: *mut i32, c: *mut i32, d: *mut i32) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
+    let Some(dev) = device(p).ready() else {
+        return INVALID_MODE;
+    };
     if [a, b, c, d].iter().any(|v| v.is_null()) {
         return INVALID;
     }
-    let dev = device(p);
     *a = dev.caps.min;
     *b = dev.caps.max;
     *c = dev.frames;
@@ -275,25 +303,44 @@ unsafe extern "system" fn size(p: This, a: *mut i32, b: *mut i32, c: *mut i32, d
     0
 }
 unsafe extern "system" fn rate(p: This, out: *mut f64) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
     if out.is_null() {
         return INVALID;
     }
-    *out = device(p).rate;
+    *out = d.rate;
     0
 }
 unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
-    if r == device(p).rate || device(p).caps.supports(r) {
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
+    if r == d.rate || d.caps.supports(r) {
         0
     } else {
-        -995
+        NO_CLOCK
     }
 }
+
+// Initial creation and replacement must reserve the same routes. A failed
+// LOOPER setup drops the provisional claim before changing the live device.
+fn reserve(inv: Invite) -> Result<Remote, i32> {
+    let mut remote = Remote::reserve(
+        inv.key,
+        inv.channels as usize,
+        inv.frames as usize,
+        inv.rate,
+        &inv.profile.main,
+    )
+    .map_err(|e| mapped(Err(e)))?;
+    if inv.profile.has_looper() {
+        let aux = inv.profile.auxiliary(false).map_err(|_| INVALID)?;
+        remote.set_looper(&aux).map_err(|e| mapped(Err(e)))?;
+    }
+    Ok(remote)
+}
+
 enum Refresh {
     Current,
     Replaced(f64, i32),
@@ -303,29 +350,20 @@ enum Refresh {
 // None means the invitation was unavailable or could not be claimed.
 unsafe fn refresh(p: This) -> Option<Refresh> {
     let inv = if (*p).primary {
-        asio_link_host::invite::Invite::daw()
+        Invite::daw()
     } else {
-        asio_link_host::invite::Invite::current()
+        Invite::current()
     }
     .ok()?;
     if inv.key == device(p).key {
         return Some(Refresh::Current);
     }
-    let mut next = Remote::reserve(
-        inv.key,
-        inv.channels as usize,
-        inv.frames as usize,
-        inv.rate,
-        &inv.profile.main,
-    )
-    .ok()?;
-    if inv.profile.has_looper() {
-        next.set_looper(&inv.profile.auxiliary(false).ok()?).ok()?;
-    }
+    let (key, rate, frames) = (inv.key, inv.rate, inv.frames);
+    let next = reserve(inv).ok()?;
     let dev = (*p).peer.as_mut().unwrap();
-    dev.key = inv.key;
-    dev.rate = inv.rate;
-    dev.frames = inv.frames as i32;
+    dev.key = key;
+    dev.rate = rate;
+    dev.frames = frames as i32;
     dev.channels = next.widths();
     dev.caps = next.capabilities();
     *dev.clock.latency.lock().unwrap() = next.latency();
@@ -338,65 +376,67 @@ unsafe fn refresh(p: This) -> Option<Refresh> {
 // change mappings underneath buffers held by the client or its audio thread.
 unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
     let d = device(p);
-    if !d.initialized.load(SeqCst) || d.thread.lock().unwrap().is_some() {
-        return -997;
+    if !d.can_configure() {
+        return INVALID_MODE;
     }
     {
         let w = d.work.lock().unwrap();
         if w.buffers.is_some() || !w.remote.request_change(hz as u32, n) {
-            return -997;
+            return INVALID_MODE;
         }
     }
     // The host accepted the change and is retiring this mapping. Only a
     // replacement (including a rollback) makes its format usable again.
-    d.awaiting_driver.store(true, SeqCst);
+    d.retire_format();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let Some(Refresh::Replaced(rate, frames)) = refresh(p) else {
             continue;
         };
-        return if rate == hz && frames == n { 0 } else { -995 };
+        return if rate == hz && frames == n {
+            0
+        } else {
+            NO_CLOCK
+        };
     }
-    -997
+    INVALID_MODE
 }
 unsafe extern "system" fn set_rate(p: This, r: f64) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
-    if r == device(p).rate {
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
+    if r == d.rate {
         return 0;
     }
-    if !device(p).caps.supports(r) {
-        return -995;
+    if !d.caps.supports(r) {
+        return NO_CLOCK;
     }
-    change(p, r, device(p).frames)
+    change(p, r, d.frames)
 }
 unsafe extern "system" fn position(p: This, n: *mut [u32; 2], t: *mut [u32; 2]) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
     if n.is_null() || t.is_null() {
         return INVALID;
     }
-    let (a, b) = *device(p).clock.now.lock().unwrap();
+    let (a, b) = *d.clock.now.lock().unwrap();
     *n = [(a >> 32) as u32, a as u32];
     *t = [(b >> 32) as u32, b as u32];
     0
 }
 unsafe extern "system" fn info(p: This, ch: *mut Info) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
     let Some(c) = ch.as_mut() else { return INVALID };
-    if !(0..device(p).channels[usize::from(c.input != 1)]).contains(&c.index)
-        || !matches!(c.input, 0 | 1)
-    {
+    if !(0..d.channels[usize::from(c.input != 1)]).contains(&c.index) || !matches!(c.input, 0 | 1) {
         return -1000;
     }
     c.kind = 20;
     c.group = 0;
-    c.active = device(p)
+    c.active = d
         .active
         .lock()
         .unwrap()
@@ -419,12 +459,11 @@ unsafe extern "system" fn create(
     f: i32,
     c: *const Callbacks,
 ) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
-    let d = device(p);
-    if !d.initialized.load(SeqCst) || d.thread.lock().unwrap().is_some() {
-        return -997;
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
+    if !d.can_configure() {
+        return INVALID_MODE;
     }
     if b.is_null()
         || c.is_null()
@@ -435,7 +474,7 @@ unsafe extern "system" fn create(
         return INVALID;
     }
     if d.work.lock().unwrap().buffers.is_some() {
-        return -997;
+        return INVALID_MODE;
     }
     let timed = (*c).time;
     let plain = if (*c).buffer.is_null() {
@@ -522,7 +561,11 @@ unsafe extern "system" fn start(p: This) -> i32 {
     let d = device(p);
     let mut thread = d.thread.lock().unwrap();
     if thread.is_some() {
-        return if d.clock.run.load(SeqCst) { 0 } else { -997 };
+        return if d.clock.run.load(SeqCst) {
+            0
+        } else {
+            INVALID_MODE
+        };
     }
     let embedded = (*p).primary && daw::running();
     let work = d.work.clone();
@@ -531,7 +574,7 @@ unsafe extern "system" fn start(p: This) -> i32 {
     let wake = {
         let w = work.lock().unwrap();
         if w.buffers.is_none() {
-            return -997;
+            return INVALID_MODE;
         }
         w.remote.wake_handle()
     };
@@ -616,7 +659,7 @@ unsafe extern "system" fn start(p: This) -> i32 {
         Ok(h) => {
             if started.recv() != Ok(true) {
                 let _ = h.join();
-                return -997;
+                return INVALID_MODE;
             }
             *thread = Some((h, wake));
             0
@@ -624,7 +667,7 @@ unsafe extern "system" fn start(p: This) -> i32 {
         Err(_) => {
             d.clock.run.store(false, SeqCst);
             d.work.lock().unwrap().remote.pause();
-            -997
+            INVALID_MODE
         }
     }
 }
@@ -641,15 +684,15 @@ unsafe extern "system" fn dispose(p: This) -> i32 {
     0
 }
 unsafe extern "system" fn latency(p: This, a: *mut i32, b: *mut i32) -> i32 {
-    if device(p).awaiting_driver.load(SeqCst) {
-        return -997;
-    }
+    let Some(d) = device(p).ready() else {
+        return INVALID_MODE;
+    };
     if a.is_null() || b.is_null() {
         return INVALID;
     }
-    let [li, lo] = *device(p).clock.latency.lock().unwrap();
+    let [li, lo] = *d.clock.latency.lock().unwrap();
     if li < 0 || lo < 0 {
-        return -997;
+        return INVALID_MODE;
     }
     *a = li;
     *b = lo;
@@ -705,19 +748,18 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
     let Ok(profile) = Document::parse(std::slice::from_raw_parts(data, len).to_vec()) else {
         return INVALID;
     };
-    let mut remote =
-        match Remote::reserve(*key, channels as usize, frames as usize, hz, &profile.main) {
-            Ok(r) => r,
-            Err(e) => return mapped(Err(e)),
-        };
-    if profile.has_looper() {
-        let Ok(aux) = profile.auxiliary(false) else {
-            return INVALID;
-        };
-        if let Err(e) = remote.set_looper(&aux) {
-            return mapped(Err(e));
-        }
-    }
+    let key = *key;
+    let inv = Invite {
+        key,
+        channels,
+        frames,
+        rate: hz,
+        profile,
+    };
+    let remote = match reserve(inv) {
+        Ok(remote) => remote,
+        Err(code) => return code,
+    };
     let rc = make(false, &CLASS, out);
     if rc != 0 {
         return rc;
@@ -726,7 +768,7 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
     obj.table = METHODS.0.as_ptr();
     let latency = remote.latency();
     obj.peer = Some(Device {
-        key: *key,
+        key,
         caps: remote.capabilities(),
         channels: remote.widths(),
         frames: frames as i32,
