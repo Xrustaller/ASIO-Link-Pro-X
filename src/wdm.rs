@@ -405,6 +405,9 @@ impl Bus {
             && self.routing.from_host.is_empty()
             && self.routing.from_driver.is_empty()
         {
+            // Idle queries do not establish the format of a future MIX
+            // session. Query again before its first write, as on startup.
+            self.negotiated = false;
             self.failed_frames[1] = 0;
             self.monitor.streams[1].fill(StreamStatus::default());
             self.monitor.mix_mismatched_hz.fill(None);

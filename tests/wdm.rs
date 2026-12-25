@@ -586,6 +586,62 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
 }
 
 #[test]
+fn mix_only_delivers_the_first_pulse_when_routes_resume_after_idle() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let per = 32 / devices;
+        let mut bus = mic_bus_for(false, layout);
+        let mut routes = Routing::prepare(&empty_profile(), 48000).unwrap();
+        for cycle in 0..2 {
+            bus.swap_routing(&mut routes).unwrap();
+            let mut idle_queries = 0;
+            for _ in 0..3 {
+                transfer(&mut bus, Direction::Read, |b| {
+                    idle_queries += 1;
+                    assert_eq!((b[8], b[12], b[16]), (0, 0, 2));
+                    pcm_reply(b, devices, 0)
+                });
+                assert_eq!(
+                    transfer(&mut bus, Direction::Write, |_| unreachable!()),
+                    Outcome::Deferred
+                );
+            }
+            assert_eq!(idle_queries, 3);
+            // Windows opens the destination as the first MIX route is enabled.
+            bus.swap_routing(&mut routes).unwrap();
+            let query = transfer(&mut bus, Direction::Read, |b| {
+                assert_eq!((b[8], b[12], b[16]), (0, 0, 2));
+                pcm_reply(b, devices, 2)
+            });
+            let mut driver = [0.; 128];
+            driver[16] = 1.;
+            bus.write(&[0.; 128], &driver, 0, |b| {
+                // DRIVER OUT 5 -> MIX lane 3, interleaved PCM16.
+                let offset = HEADER + (2 / per) * per * 4 * 4 + (2 % per) * 2;
+                assert_eq!(
+                    &b[offset..offset + 2],
+                    &32767i16.to_le_bytes(),
+                    "{layout:?}, activation {cycle}, query {query:?}"
+                );
+                pcm_reply(b, devices, 2)
+            })
+            .unwrap();
+            assert_eq!(query, Outcome::Complete);
+            assert_eq!(bus.capture_peaks()[2], 1.);
+            assert_eq!(
+                transfer(&mut bus, Direction::Read, |_| unreachable!()),
+                Outcome::Deferred
+            );
+            transfer(&mut bus, Direction::Write, |b| pcm_reply(b, devices, 2));
+            assert_eq!(bus.capture_peaks()[2], 0.);
+        }
+    }
+}
+
+#[test]
 fn mix_rate_warning_never_masks_a_failed_paused_or_disabled_write() {
     for layout in [
         LegacyDeviceLayout::SixteenStereo,
