@@ -672,6 +672,53 @@ fn clock_reset_is_latched_and_transient_errors_are_not_disconnects() {
 }
 
 #[test]
+fn mix_silences_nan_in_pcm_without_muting_adjacent_samples() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let per = 32 / devices;
+        // mic_bus_for routes DRIVER OUT 5/6 to zero-based MIX lanes 2/3.
+        let device = 2 / per;
+        for width in [3, 4, 2] {
+            let stride = per * width;
+            let reply = |b: &mut [u8]| {
+                pcm_reply(b, devices, devices);
+                let fmt = &mut b[0x36c + 18 * device..];
+                fmt[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
+                fmt[12] = stride as u8;
+                fmt[14] = (8 * width) as u8;
+                Some(RESPONSE)
+            };
+            let mut bus = mic_bus_for(false, layout);
+            bus.read(&mut [0.; 128], &mut [0.; 128], 0, reply).unwrap();
+            let mut driver = [0.; 128];
+            driver[16] = f64::NAN;
+            driver[17] = 0.5;
+            driver[20] = 0.5;
+            bus.write(&[0.; 128], &driver, 0, |b| {
+                let start = HEADER + device * per * 4 * 4 + (2 % per) * width;
+                let pcm = &b[start..];
+                let half = &0x3fff_ffff_i32.to_le_bytes()[4 - width..];
+                assert_eq!(
+                    &pcm[..width],
+                    &[0; 4][..width],
+                    "{layout:?} PCM{}",
+                    8 * width
+                );
+                assert_eq!(&pcm[width..2 * width], half);
+                assert_eq!(&pcm[stride..stride + width], half);
+                reply(b)
+            })
+            .unwrap();
+            assert_eq!(&bus.capture_samples()[8..10], &[0., 0.5]);
+            assert_eq!(&bus.capture_peaks()[2..4], &[0.5, 0.5]);
+        }
+    }
+}
+
+#[test]
 fn mix_reports_overload_before_clamping_only_on_delivered_channels() {
     let mut bus = mic_bus(false);
     bus.read(&mut [0.; 128], &mut [0.; 128], 0, |b| mix_reply(b, 48000))

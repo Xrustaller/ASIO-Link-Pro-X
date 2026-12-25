@@ -490,7 +490,7 @@ impl Bus {
                     None => mixed,
                 };
                 peak = peak.max(sample.abs());
-                *x = sample.clamp(-1., 1.);
+                *x = crate::pcm::limit(sample);
             }
             self.capture_peaks[ch] = peak as f32;
         }
