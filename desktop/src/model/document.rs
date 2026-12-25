@@ -58,6 +58,44 @@ fn saved_comparison_matches_disk_order_for_every_record() {
 }
 
 #[test]
+fn concurrent_saves_cannot_both_replace_the_same_profile_revision() {
+    use std::{fs, sync::Barrier, thread};
+    for extension in ["oas", "alp"] {
+        let path = std::env::temp_dir().join(format!("{:?}.{extension}", GUID::new().unwrap()));
+        let mut a = App::new();
+        a.driver = Some(GUID::new().unwrap());
+        a.save_copy(&path).unwrap();
+        let revision = fs::read(&path).unwrap();
+        let barrier = Barrier::new(4);
+        let outcomes = thread::scope(|scope| {
+            let save = |delay| {
+                let mut editor = App::new();
+                editor.load(&path).unwrap();
+                editor.parameter(3, Some(0), delay);
+                barrier.wait();
+                let result = editor.save_current();
+                (delay, result.is_ok(), editor.dirty())
+            };
+            let jobs = [10., 11., 12., 13.].map(|delay| scope.spawn(move || save(delay)));
+            jobs.map(|job| job.join().unwrap())
+        });
+        let bytes = fs::read(&path).unwrap();
+        a.load(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(bytes != revision);
+        assert_eq!(
+            outcomes.iter().filter(|o| o.1).count(),
+            1,
+            "{extension} {outcomes:?}"
+        );
+        for (delay, saved, dirty) in outcomes {
+            assert_eq!(saved, delay == a.delay(3, 0));
+            assert_ne!(saved, dirty);
+        }
+    }
+}
+
+#[test]
 fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
     use std::fs;
     for ext in ["oas", "alp"] {
@@ -346,12 +384,23 @@ impl App {
         Ok(())
     }
     pub fn save_current(&mut self) -> Result<(), String> {
+        use std::{io::Read, os::windows::fs::OpenOptionsExt};
+
         let path = self
             .path
             .as_ref()
             .ok_or(asio_link_host::tr!(SELECT_A_PROFILE))?;
         let data = self.encode(self.saved_session.is_some())?;
-        let disk = std::fs::read(path).map_err(|e| e.to_string())?;
+        // Keep a single writer on the revision being compared until the
+        // atomic rename. Readers and the replacement itself must still work.
+        let mut current = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        let mut disk = Vec::with_capacity(data.len());
+        current.read_to_end(&mut disk).map_err(|e| e.to_string())?;
         let unchanged = if let Some(s) = self.saved_session {
             disk.strip_prefix(&s.header[..]) == Some(self.saved.as_slice())
         } else {
@@ -366,6 +415,7 @@ impl App {
             crate::profiles::backup_legacy(path, &disk).map_err(|e| e.to_string())?;
         }
         crate::profiles::replace(path, &data).map_err(|e| e.to_string())?;
+        drop(current);
         self.remember_write(data, self.saved_session.is_some());
         self.note.clear();
         Ok(())
