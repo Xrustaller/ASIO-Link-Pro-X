@@ -1,10 +1,7 @@
-use super::start_test_daw;
+use super::TestDaw;
 use crate::daw;
 use asio_link_host::{invite::Invite, multi::Remote, probe::Probe};
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::path::Path;
 
 fn invite(probe: &Probe) -> Invite {
     let stream = probe.stream();
@@ -24,14 +21,7 @@ pub(super) fn first_init(exe: &Path) {
         let mut probe = Probe::new(daw::direct(32).main).unwrap();
         let first = invite(&probe);
         let ticket = first.publish(exe).unwrap();
-        let (mut child, marker, deadline) = start_test_daw(exe, mode);
-        let expect_failed_init = |child: &mut std::process::Child| {
-            std::fs::remove_file(&marker).unwrap();
-            while !marker.exists() {
-                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
+        let mut child = TestDaw::start(exe, mode);
         assert_eq!(probe.stream().peer_status(first.key), Some(3));
         assert!(probe.request_buffer_size(512));
         probe.request_rate(44100);
@@ -43,7 +33,7 @@ pub(super) fn first_init(exe: &Path) {
             // No invitation is readable on the first attempt. The client
             // must reject stale queries, then allow init on the same object.
             drop(previous.take());
-            expect_failed_init(&mut child);
+            child.next_marker();
         }
         let next = invite(&probe);
         let _ticket = next.publish(exe).unwrap();
@@ -61,25 +51,16 @@ pub(super) fn first_init(exe: &Path) {
                 &next.profile.main,
             )
             .unwrap();
-            expect_failed_init(&mut child);
+            child.next_marker();
             assert_eq!(probe.stream().peer_status(next.key), Some(3));
             drop(other);
         }
-        std::fs::remove_file(&marker).unwrap();
-        while probe.stream().peer_status(next.key) != Some(1) {
-            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        child.acknowledge();
+        child.wait_until("secondary client start", 2, || {
+            probe.stream().peer_status(next.key) == Some(1)
+        });
         assert_eq!(probe.measure(2).unwrap()[32 + 7], 0.5, "{mode}");
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{mode}: client did not release its COM object");
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(child.wait().unwrap().success());
+        child.finish();
         assert_eq!(probe.stream().peer_status(next.key), Some(2));
     }
 }

@@ -1,6 +1,9 @@
 use super::*;
 #[path = "secondary.rs"]
 mod secondary;
+#[path = "test_daw.rs"]
+mod test_daw;
+use test_daw::TestDaw;
 
 #[inline(never)]
 fn live_network_delay_undo() {
@@ -297,45 +300,39 @@ fn resume_after_cancel() {
     }
 }
 
-fn start_test_daw(
-    exe: &std::path::Path,
-    mode: &str,
-) -> (std::process::Child, PathBuf, std::time::Instant) {
-    use std::time::{Duration, Instant};
-    let marker =
-        std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
-    let mut child = std::process::Command::new(exe)
-        .args(["-B", "tests/client_com.py", mode])
-        .arg(&marker)
-        .current_dir(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap(),
-        )
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(16);
-    while !marker.exists() {
-        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(5));
+fn expect_format_request(
+    child: &mut TestDaw,
+    stream: &asio_link_host::Standalone,
+    key: asio_link_host::multi::Key,
+    expected: (u32, i32),
+    poll_ms: u64,
+) {
+    loop {
+        child.check_running("format request");
+        if let Some(format) = stream.change_request(key, true) {
+            assert_eq!(format, expected);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
     }
-    (child, marker, deadline)
+}
+
+fn wait_for_primary(child: &mut TestDaw, step: usize, poll_ms: u64) {
+    child.wait_until(&format!("DAW start at step {step}"), poll_ms, || {
+        app(|a| {
+            let l = a.live.as_ref().unwrap();
+            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
+        })
+    });
 }
 
 #[test]
 #[ignore = "requires the isolated ASIO probe and the x64 COM test client"]
 fn idle_driver_reinit() {
     use asio_link_host::{invite::Invite, probe::Probe, DawReset};
-    use std::time::{Duration, Instant};
     let exe = PathBuf::from(std::env::var_os("ASIO_TEST_CLIENT_EXE").unwrap());
     secondary::first_init(&exe);
-    let (mut child, marker, deadline) = start_test_daw(&exe, "idle");
-    let wait_marker = |child: &mut std::process::Child| {
-        while !marker.exists() {
-            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    };
+    let mut child = TestDaw::start(&exe, "idle");
     let mut probe = Probe::new(daw::direct(32).main).unwrap();
     let mut previous: Option<DawReset> = None;
     for step in 0..4 {
@@ -352,51 +349,42 @@ fn idle_driver_reinit() {
         // invitation is published. init must not report a usable stale stream.
         if step == 2 {
             drop(previous.take());
-            std::fs::remove_file(&marker).unwrap();
-            wait_marker(&mut child);
+            child.next_marker();
         }
         let ticket = invite.publish_daw(&exe, child.id()).unwrap();
         if let Some(old) = previous.as_mut() {
             old.replacement(invite.rate as u32, invite.frames);
         }
-        std::fs::remove_file(&marker).unwrap();
-        while stream.peer_status(key) != Some(1) {
-            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        child.acknowledge();
+        child.wait_until("idle client start", 2, || {
+            stream.peer_status(key) == Some(1)
+        });
         let block = probe.measure(2).unwrap();
         assert_eq!(block[32 + 7], 0.5, "first DAW return at step {step}");
         // A redundant init during playback must keep the same stream alive.
-        wait_marker(&mut child);
-        std::fs::remove_file(&marker).unwrap();
+        child.wait_marker(2);
+        child.acknowledge();
         assert_eq!(probe.silence().unwrap()[32 + 7], 0.);
         if step == 2 {
             // Accept a DAW request, then miss its reopen deadline. The
             // revised ticket arrives only after the client observes failure.
-            loop {
-                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-                if let Some(format) = probe.stream().change_request(key, true) {
-                    assert_eq!(format, (48000, 512));
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            expect_format_request(&mut child, probe.stream(), key, (48000, 512), 2);
             drop(ticket);
             probe.request_rate(48000);
             probe = probe.reopen(daw::direct(32).main).unwrap();
-            wait_marker(&mut child);
+            child.wait_marker(2);
             continue;
         }
         if step == 3 {
             // The host can also disappear between stop and disposeBuffers.
-            wait_marker(&mut child);
+            child.wait_marker(2);
             drop(ticket);
             drop(probe);
-            std::fs::remove_file(&marker).unwrap();
+            child.acknowledge();
             break;
         }
         // CLAIM=3 alone cannot distinguish stop() from disposeBuffers().
-        wait_marker(&mut child);
+        child.wait_marker(2);
         assert_eq!(probe.stream().peer_status(key), Some(3));
         if step == 0 {
             assert!(probe.request_buffer_change());
@@ -409,21 +397,13 @@ fn idle_driver_reinit() {
         drop(ticket);
         probe = probe.reopen(daw::direct(32).main).unwrap();
     }
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("test DAW did not release its ASIO object");
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(child.wait().unwrap().success());
+    child.finish();
 }
 
 #[inline(never)]
 pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str) {
     use std::time::{Duration, Instant};
-    let (mut child, marker, deadline) = start_test_daw(exe, mode);
+    let mut child = TestDaw::start(exe, mode);
     if matches!(mode, "first" | "again" | "late" | "retry") {
         // Use the enumerated ID only. The test host must never activate hardware.
         let catalog = |id| {
@@ -514,13 +494,9 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             submit();
         }
         let mut vanished = mode == "first" && has_catalog;
-        std::fs::remove_file(&marker).unwrap();
-        while !marker.exists() {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "DAW exited during {mode}"
-            );
-            assert!(Instant::now() < deadline, "first init did not complete");
+        child.acknowledge();
+        while !child.ready() {
+            child.check_running("first init");
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 assert_ne!(msg.message, WM_QUIT, "DAW setup closed during {mode}");
@@ -543,8 +519,8 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::fs::remove_file(marker).unwrap();
-        assert!(child.wait().unwrap().success());
+        child.acknowledge();
+        child.finish();
         assert!(!vanished);
         if mode == "first" && has_catalog {
             tool::close();
@@ -622,10 +598,9 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
         });
         let win = create_window().unwrap();
         assert_ne!(SetTimer(Some(win), daw::TIMER, 250, None), 0);
-        std::fs::remove_file(marker).unwrap();
+        child.acknowledge();
         let mut keys = Vec::new();
-        while child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline);
+        child.finish_with(5, || {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 assert_ne!(msg.message, WM_QUIT);
@@ -641,9 +616,7 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
                     keys.push(key);
                 }
             });
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(child.wait().unwrap().success());
+        });
         assert_eq!(keys.len(), 2);
         app(|a| {
             assert_eq!(a.encode(false).unwrap(), expected);
@@ -658,22 +631,13 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
         DestroyWindow(win).unwrap();
         return;
     }
-    std::fs::remove_file(marker).unwrap();
+    child.acknowledge();
     if mode == "switch" {
-        check_driver_switch(win, &mut child, deadline);
+        check_driver_switch(win, &mut child);
         return;
     }
     for i in 0..5 {
-        while !app(|a| {
-            let l = a.live.as_ref().unwrap();
-            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
-        }) {
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("DAW exited before step {i}: {status:?}")
-            }
-            assert!(Instant::now() < deadline, "DAW timeout at step {i}");
-            std::thread::sleep(Duration::from_millis(3));
-        }
+        wait_for_primary(&mut child, i, 3);
         app(|a| {
             if i == 0 {
                 a.parameter(2, Some(16), 25.);
@@ -707,7 +671,7 @@ pub(super) unsafe fn hardware_reset(win: HWND, exe: &std::path::Path, mode: &str
         live::tick(win, 71);
         app(|a| assert!(a.live.is_some() && live::daw_running(a), "{}", a.note));
     }
-    assert!(child.wait().unwrap().success());
+    child.finish();
     app(|a| {
         a.live = None;
         a.daw = None;
@@ -742,24 +706,7 @@ fn asymmetric_channel_layout() {
 #[inline(never)]
 pub(super) fn negotiation(exe: &std::path::Path) {
     use asio_link_host::{invite::Invite, probe::Probe};
-    use std::time::{Duration, Instant};
-    let marker =
-        std::env::temp_dir().join(format!("{:?}.ready", windows::core::GUID::new().unwrap()));
-    let mut child = std::process::Command::new(exe)
-        .args(["-B", "tests/client_com.py", "negotiate"])
-        .arg(&marker)
-        .current_dir(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap(),
-        )
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !marker.exists() {
-        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let mut child = TestDaw::start(exe, "negotiate");
     let mut probe = Probe::new(daw::direct(32).main).unwrap();
     for expected in [
         Some((44100, 256)),
@@ -792,18 +739,11 @@ pub(super) fn negotiation(exe: &std::path::Path) {
         }
         .publish_daw(exe, child.id())
         .unwrap();
-        if marker.exists() {
-            std::fs::remove_file(&marker).unwrap()
+        if child.ready() {
+            child.acknowledge();
         }
         if let Some(want) = expected {
-            loop {
-                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
-                if let Some(req) = s.change_request(key, true) {
-                    assert_eq!(req, want);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
+            expect_format_request(&mut child, s, key, want, 3);
             drop(ticket);
             if want.0 as f64 != s.rate() {
                 probe.request_rate(want.0)
@@ -812,7 +752,7 @@ pub(super) fn negotiation(exe: &std::path::Path) {
             }
             probe = probe.reopen(daw::direct(32).main).unwrap();
         } else {
-            assert!(child.wait().unwrap().success());
+            child.finish();
         }
     }
 }
@@ -1030,11 +970,7 @@ pub(super) unsafe fn recovery_edges(win: HWND) {
 }
 
 #[inline(never)]
-pub(super) unsafe fn check_driver_switch(
-    win: HWND,
-    child: &mut std::process::Child,
-    deadline: std::time::Instant,
-) {
+unsafe fn check_driver_switch(win: HWND, child: &mut TestDaw) {
     use windows::core::GUID;
     let original = app(|a| {
         a.path = None;
@@ -1052,17 +988,8 @@ pub(super) unsafe fn check_driver_switch(
             })
             .collect();
     });
-    let wait = || {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
     for (i, pick) in [2, 1, 2, 0].into_iter().enumerate() {
-        while !app(|a| {
-            let l = a.live.as_ref().unwrap();
-            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
-        }) {
-            wait();
-        }
+        wait_for_primary(child, i, 5);
         app(|a| {
             let l = a.live.as_mut().unwrap();
             if i == 2 {
@@ -1082,7 +1009,9 @@ pub(super) unsafe fn check_driver_switch(
         tool::choose_test_driver(win, pick);
         while app(|a| a.live.as_ref().and_then(|l| l.requested_driver()).is_some()) {
             live::tick(win, 71);
-            wait();
+            // The final failed replacement may already have released the DAW.
+            child.check_deadline("driver change");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         if i == 3 {
             app(|a| {
@@ -1093,12 +1022,7 @@ pub(super) unsafe fn check_driver_switch(
             });
             break;
         }
-        while !app(|a| {
-            let l = a.live.as_ref().unwrap();
-            l.stream().peer_status(l.primary.as_ref().unwrap().key) == Some(1)
-        }) {
-            wait();
-        }
+        wait_for_primary(child, i, 5);
         app(|a| {
             assert_eq!(
                 a.driver,
@@ -1119,7 +1043,7 @@ pub(super) unsafe fn check_driver_switch(
         live::tick(win, 71);
         app(|a| assert_eq!(daw::saved_driver(a), a.driver));
     }
-    assert!(child.wait().unwrap().success());
+    child.finish();
     app(|a| {
         a.live = None;
         a.daw = None;
