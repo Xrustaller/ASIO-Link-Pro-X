@@ -70,7 +70,15 @@ impl App {
         &self,
         inputs: [Option<Endpoint>; SLOTS],
         outputs: [Option<Endpoint>; SLOTS],
+        exclusive_outputs: [bool; SLOTS],
     ) -> Result<WindowsAudio, String> {
+        if outputs
+            .iter()
+            .zip(exclusive_outputs)
+            .any(|(port, exclusive)| exclusive && port.is_none())
+        {
+            return Err(tr!(WINDOWS_BAD_SETTINGS).into());
+        }
         for slots in [&inputs, &outputs] {
             for (slot, device) in slots.iter().enumerate() {
                 let Some(device) = device else { continue };
@@ -89,6 +97,7 @@ impl App {
         let mut next = WindowsAudio {
             inputs,
             outputs,
+            exclusive_outputs,
             routes: vec![],
         };
         next.routes = self
@@ -137,13 +146,18 @@ impl App {
     ) -> Result<(), String> {
         let mut inputs = self.windows.inputs.clone();
         let mut outputs = self.windows.outputs.clone();
+        let mut exclusive_outputs = self.windows.exclusive_outputs;
         let slots = match group {
             WINDOWS_IN => &mut inputs,
             WINDOWS_OUT => &mut outputs,
             _ => return Err(tr!(SESSION_ENDED).into()),
         };
-        *slots.get_mut(slot).ok_or(tr!(SESSION_ENDED))? = port;
-        self.accept_windows(self.plan_windows(inputs, outputs)?)
+        let current = slots.get_mut(slot).ok_or(tr!(SESSION_ENDED))?;
+        if group == WINDOWS_OUT && current.as_ref().map(|p| &p.id) != port.as_ref().map(|p| &p.id) {
+            exclusive_outputs[slot] = false;
+        }
+        *current = port;
+        self.accept_windows(self.plan_windows(inputs, outputs, exclusive_outputs)?)
     }
 
     pub(super) fn apply_windows(&mut self, next: &WindowsAudio) -> Result<(), String> {

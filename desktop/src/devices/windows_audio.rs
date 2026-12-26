@@ -91,7 +91,7 @@ impl List {
         })
     }
 
-    fn select(&mut self, slot: usize, index: usize) -> Result<(), String> {
+    fn select(&mut self, slot: usize, index: usize) -> Result<bool, String> {
         let selected = match index {
             0 => None,
             n => Some(
@@ -102,10 +102,11 @@ impl List {
                     .clone(),
             ),
         };
-        if self.slots[slot].as_ref().map(|p| &p.id) != selected.as_ref().map(|p| &p.id) {
+        let changed = self.slots[slot].as_ref().map(|p| &p.id) != selected.as_ref().map(|p| &p.id);
+        if changed {
             self.slots[slot] = selected;
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -113,6 +114,7 @@ struct Draft {
     original: Config,
     path: Option<PathBuf>,
     lists: [List; 2],
+    exclusive_outputs: [bool; SLOTS],
 }
 
 impl Draft {
@@ -124,7 +126,23 @@ impl Draft {
                 slots: slots.clone(),
                 ..Default::default()
             }),
+            exclusive_outputs: a.windows.exclusive_outputs,
         }
+    }
+
+    fn select(&mut self, direction: usize, slot: usize, index: usize) -> Result<(), String> {
+        if self.lists[direction].select(slot, index)? && direction == 1 {
+            // Return to the saved mode if the user reselects an original device
+            // before applying. Never transfer its permission to a different ID.
+            self.exclusive_outputs[slot] = self.lists[1].slots[slot].as_ref().is_some_and(|p| {
+                self.original
+                    .outputs
+                    .iter()
+                    .zip(self.original.exclusive_outputs)
+                    .any(|(old, exclusive)| exclusive && old.as_ref().is_some_and(|e| e.id == p.id))
+            });
+        }
+        Ok(())
     }
 
     fn check(&self, a: &App) -> Result<(), String> {
@@ -136,11 +154,28 @@ impl Draft {
 
     fn plan(&self, a: &App) -> Result<Config, String> {
         self.check(a)?;
-        a.plan_windows(self.lists[0].slots.clone(), self.lists[1].slots.clone())
+        a.plan_windows(
+            self.lists[0].slots.clone(),
+            self.lists[1].slots.clone(),
+            self.exclusive_outputs,
+        )
     }
 
     fn warning(&self, next: &Config) -> Option<String> {
         let mut warnings = Vec::new();
+        if next
+            .exclusive_outputs
+            .iter()
+            .enumerate()
+            .any(|(i, &enabled)| {
+                enabled
+                    && (!self.original.exclusive_outputs[i]
+                        || self.original.outputs[i].as_ref().map(|p| &p.id)
+                            != next.outputs[i].as_ref().map(|p| &p.id))
+            })
+        {
+            warnings.push(tr!(WINDOWS_EXCLUSIVE_CONFIRM));
+        }
         if next.routes.len() < self.original.routes.len() {
             warnings.push(tr!(WINDOWS_REPLACE));
         }

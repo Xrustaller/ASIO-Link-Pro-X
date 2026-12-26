@@ -50,11 +50,11 @@ pub(crate) fn install_test_rack(
     };
     cfg.inputs[0] = Some(endpoint("source", 2));
     cfg.outputs[0] = Some(endpoint("sink", 2));
-    let rack = Rack::prepare(&cfg, Devices::default(), frames, |e, source| {
-        let mut port = Port::new(e, RATE, frames);
+    let rack = Rack::prepare(&cfg, Devices::default(), frames, |e, access| {
+        let mut port = Port::new(e, access, RATE, frames);
         let shared = Arc::get_mut(&mut port.shared).unwrap();
         shared.queue.base = frames;
-        if source {
+        if access == Access::Capture {
             assert!(shared
                 .queue
                 .push(frames, |i| if i == 0 { input } else { [0.; 2] }));
@@ -96,8 +96,8 @@ fn route(group: u32, bank: u8, row: u8, column: u8, level: i32) -> Route {
 }
 
 fn rack(cfg: &Config) -> Box<Rack> {
-    Rack::prepare(cfg, Devices::default(), FRAMES, |e, _| {
-        Ok(Arc::new(Port::new(e, RATE, FRAMES)))
+    Rack::prepare(cfg, Devices::default(), FRAMES, |e, access| {
+        Ok(Arc::new(Port::new(e, access, RATE, FRAMES)))
     })
     .unwrap()
     .unwrap()
@@ -107,7 +107,7 @@ fn rack(cfg: &Config) -> Box<Rack> {
 fn callback_peaks_match_pcm_across_mono_stereo_and_unaligned_blocks() {
     for channels in [1, 2] {
         for frames in [1, 7, 32, 63, 64, 257, 512] {
-            let mut port = Port::new(&endpoint("monitor", channels), RATE, frames);
+            let mut port = Port::new(&endpoint("monitor", channels), Access::Shared, RATE, frames);
             let shared = Arc::get_mut(&mut port.shared).unwrap();
             shared.queue.base = frames;
             shared.online.store(true, Release);
@@ -214,8 +214,8 @@ fn delayed_stereo_impulses_cross_44100_and_48000_once_at_each_asio_block_size() 
     }
 
     for frames in [64, 128, 256, 512] {
-        let mut rack = Rack::prepare(&cfg, Devices::default(), frames, |e, _| {
-            Ok(Arc::new(Port::new(e, RATE, frames)))
+        let mut rack = Rack::prepare(&cfg, Devices::default(), frames, |e, access| {
+            Ok(Arc::new(Port::new(e, access, RATE, frames)))
         })
         .unwrap()
         .unwrap();
@@ -345,7 +345,7 @@ fn every_slot_is_independent_and_missing_banks_are_skipped() {
 
 #[test]
 fn capture_gap_clears_queued_audio_and_converter_history_only_once() {
-    let port = Port::new(&endpoint("usb", 1), RATE, FRAMES);
+    let port = Port::new(&endpoint("usb", 1), Access::Capture, RATE, FRAMES);
     let mut stream = Stream::new(&port.shared, true);
     *port.shared.failure.lock().unwrap() = Some("unavailable".into());
     stream.opened(44100, 1, 10).unwrap();
@@ -372,7 +372,7 @@ fn capture_gap_clears_queued_audio_and_converter_history_only_once() {
 
 #[test]
 fn reopen_discards_queued_sound_and_filter_tail_before_a_mono_stream() {
-    let port = Port::new(&endpoint("mic", 2), RATE, FRAMES);
+    let port = Port::new(&endpoint("mic", 2), Access::Capture, RATE, FRAMES);
     let mut mic = Stream::new(&port.shared, true);
     mic.opened(RATE, 2, 10).unwrap();
     for _ in 0..5 {
@@ -431,6 +431,80 @@ fn route_edits_and_renames_keep_workers_and_queued_frames() {
     )
     .unwrap()
     .is_none());
+}
+
+#[test]
+fn change_access_only_reopens_the_selected_output_and_never_reuses_its_queue() {
+    let mut cfg = Config::default();
+    cfg.inputs[0] = Some(endpoint("mic", 1));
+    cfg.outputs[0] = Some(endpoint("headphones", 2));
+    cfg.outputs[1] = Some(endpoint("vr", 2));
+    cfg.routes.push(route(WINDOWS_OUT, 1, 2, 30, 256));
+    cfg.routes.push(route(WINDOWS_OUT, 1, 3, 31, 256));
+    let mut before = rack(&cfg);
+    for mode in [Access::Exclusive, Access::Shared] {
+        let vr = before.devices.outputs[1].as_ref().unwrap();
+        let q = &vr.shared.queue;
+        assert!(q.push(q.base, |_| [0.75; 2]));
+        cfg.exclusive_outputs[1] = mode == Access::Exclusive;
+        let mut after = Rack::prepare(&cfg, before.devices.clone(), FRAMES, |e, access| {
+            assert_eq!(e.id, "vr");
+            assert_eq!(access, mode);
+            Ok(Arc::new(Port::new(e, access, RATE, FRAMES)))
+        })
+        .unwrap()
+        .unwrap();
+        let ports = &after.devices;
+        let reopened = ports.outputs[1].as_ref().unwrap();
+        assert_ne!(vr.access, reopened.access);
+        assert_eq!(reopened.shared.queue.fill(), 0);
+        assert!(!reopened.take_status().online);
+        assert!(Arc::ptr_eq(
+            ports.inputs[0].as_ref().unwrap(),
+            before.devices.inputs[0].as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            ports.outputs[0].as_ref().unwrap(),
+            before.devices.outputs[0].as_ref().unwrap()
+        ));
+        let mut audio = vec![0.; 32 * FRAMES];
+        audio[30 * FRAMES] = 0.125;
+        audio[31 * FRAMES] = -0.5;
+        reopened.shared.online.store(true, Release);
+        let next = reopened.clone();
+        // Fill the normal startup reserve before asking for the first packet.
+        for _ in 0..next.shared.queue.target().div_ceil(FRAMES) {
+            after.send(&[], &audio);
+        }
+        assert!(next.shared.queue.pop(FRAMES, |i, frame| {
+            if i == 0 {
+                assert_eq!(frame, [0.125, -0.5]);
+            }
+        }));
+        before = Rack::prepare(&cfg, after.devices.clone(), FRAMES, |_, _| panic!())
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn rejected_graph_releases_pending_worker_without_opening_a_device() {
+    let mut pending = Port::connect(&endpoint("", 2), Access::Exclusive, RATE, FRAMES).unwrap();
+    let worker = Arc::get_mut(&mut pending).unwrap().worker.take().unwrap();
+    let state = pending.shared.clone();
+    assert!(state.ready.get().is_none());
+    drop(pending);
+    worker.join().unwrap();
+    assert!(state.stop.load(Acquire));
+    assert!(state.failure.lock().unwrap().is_none());
+}
+
+#[test]
+fn exclusive_mode_requires_an_output_before_any_worker_is_created() {
+    let mut cfg = Config::default();
+    cfg.inputs[2] = Some(endpoint("mic", 2));
+    cfg.exclusive_outputs[2] = true;
+    assert!(Rack::prepare(&cfg, Devices::default(), FRAMES, |_, _| panic!()).is_err());
 }
 
 #[test]
@@ -628,8 +702,8 @@ fn hour_with_four_capture_and_four_playback_devices() {
 
 #[test]
 fn independent_device_clocks_stabilize_capture_and_render_queues() {
-    let source = Port::new(&endpoint("source", 1), RATE, FRAMES);
-    let sink = Port::new(&endpoint("sink", 1), RATE, FRAMES);
+    let source = Port::new(&endpoint("source", 1), Access::Capture, RATE, FRAMES);
+    let sink = Port::new(&endpoint("sink", 1), Access::Shared, RATE, FRAMES);
     let mut capture = Stream::new(&source.shared, true);
     let mut render = Stream::new(&sink.shared, false);
     capture.opened(RATE, 1, 10).unwrap();

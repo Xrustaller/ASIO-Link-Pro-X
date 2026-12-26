@@ -16,7 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAGIC: &[u8] = b"ALPXWAS\x01";
+const MAGIC: &[u8; 8] = b"ALPXWAS\x01";
+// Older versions must reject exclusive bindings instead of opening them shared.
+const MAGIC_EXCLUSIVE: &[u8; 8] = b"ALPXWAS\x02";
 const MAX_TEXT: usize = 4096;
 const MAX_SIZE: u64 = 128 * 1024;
 const MAX_ROUTES: usize = 2 * SLOTS * 2 * 2 * 64;
@@ -41,8 +43,21 @@ fn revision(data: &[u8]) -> [u8; 8] {
         .to_le_bytes()
 }
 
-/// Pin automatic startup to the selected IDs, directions and routes. A rename
-/// or a format change on the same endpoint does not change its identity.
+fn exclusive_mask(cfg: &Config) -> io::Result<u8> {
+    let mut mask = 0;
+    for (slot, &enabled) in cfg.exclusive_outputs.iter().enumerate() {
+        if enabled {
+            if cfg.outputs[slot].is_none() {
+                return Err(invalid());
+            }
+            mask |= 1 << slot;
+        }
+    }
+    Ok(mask)
+}
+
+/// Pin automatic startup to the selected IDs, directions, output modes and
+/// routes. Keep existing shared-mode stamps valid across upgrades.
 pub fn stamp(cfg: &Config) -> io::Result<Option<[u8; 8]>> {
     if cfg == &Config::default() {
         return Ok(None);
@@ -55,6 +70,10 @@ pub fn stamp(cfg: &Config) -> io::Result<Option<[u8; 8]>> {
         }
     }
     write_routes(&mut identities, cfg);
+    let mask = exclusive_mask(cfg)?;
+    if mask != 0 {
+        identities.push(mask);
+    }
     Ok(Some(revision(&identities)))
 }
 
@@ -90,8 +109,12 @@ fn read_text(src: &mut &[u8]) -> io::Result<String> {
 }
 
 fn encode(profile: &[u8], cfg: &Config) -> io::Result<Vec<u8>> {
-    let mut dst = MAGIC.to_vec();
+    let mask = exclusive_mask(cfg)?;
+    let mut dst = if mask == 0 { MAGIC } else { MAGIC_EXCLUSIVE }.to_vec();
     dst.extend(revision(profile));
+    if mask != 0 {
+        dst.push(mask);
+    }
     for port in cfg.inputs.iter().chain(&cfg.outputs) {
         let Some(p) = port else {
             dst.push(0);
@@ -110,10 +133,22 @@ fn encode(profile: &[u8], cfg: &Config) -> io::Result<Vec<u8>> {
 }
 
 fn decode(profile: &[u8], bytes: &[u8]) -> io::Result<Config> {
-    let mut src = bytes.strip_prefix(MAGIC).ok_or_else(invalid)?;
+    let (version, mut src) = bytes.split_at_checked(MAGIC.len()).ok_or_else(invalid)?;
+    if version != MAGIC && version != MAGIC_EXCLUSIVE {
+        return Err(invalid());
+    }
     if src.split_off(..8).ok_or_else(invalid)? != revision(profile) {
         return Ok(Config::default());
     }
+    let mask = if version == MAGIC_EXCLUSIVE {
+        let value = *src.split_off_first().ok_or_else(invalid)?;
+        if value == 0 {
+            return Err(invalid());
+        }
+        value
+    } else {
+        0
+    };
     let mut cfg = Config::default();
     for ports in [&mut cfg.inputs, &mut cfg.outputs] {
         for slot in 0..SLOTS {
@@ -134,6 +169,10 @@ fn decode(profile: &[u8], bytes: &[u8]) -> io::Result<Config> {
                 rate,
             });
         }
+    }
+    cfg.exclusive_outputs = std::array::from_fn(|slot| mask & (1 << slot) != 0);
+    if exclusive_mask(&cfg)? != mask {
+        return Err(invalid());
     }
     let (routes, tail) = src.as_chunks::<6>();
     if !tail.is_empty() || routes.len() > MAX_ROUTES {
@@ -226,4 +265,66 @@ pub fn replace(path: &Path, old: &[u8], new: &[u8], cfg: &Config) -> io::Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // v1, empty profile, one 48 kHz stereo output (ID "x", name "y").
+    const LEGACY: &[u8] = b"ALPXWAS\x01\x25\x23\x22\x84\xe4\x9c\xf2\xcb\
+                            \0\0\0\0\x02\x80\xbb\0\0\x01\0x\x01\0y\0\0\0";
+
+    #[test]
+    fn windows_shared_output_preserves_v1_bytes_and_startup_stamp() {
+        let mut cfg = decode(b"", LEGACY).unwrap();
+        assert_eq!(cfg.exclusive_outputs, [false; SLOTS]);
+        assert_eq!(encode(b"", &cfg).unwrap(), LEGACY);
+        assert_eq!(
+            stamp(&cfg).unwrap(),
+            Some(0x3b5d38bb39c953f4u64.to_le_bytes())
+        );
+        cfg.exclusive_outputs[0] = true;
+        let data = encode(b"", &cfg).unwrap();
+        assert!(data.starts_with(MAGIC_EXCLUSIVE));
+        assert_eq!(decode(b"", &data).unwrap(), cfg);
+        assert_eq!(decode(b"changed", &data).unwrap(), Config::default());
+        cfg.exclusive_outputs[0] = false;
+        assert_eq!(encode(b"", &cfg).unwrap(), LEGACY);
+    }
+
+    #[test]
+    fn windows_output_modes_round_trip_independently_for_every_slot() {
+        let mut cfg = decode(b"", LEGACY).unwrap();
+        let output = cfg.outputs[0].clone().unwrap();
+        cfg.outputs = std::array::from_fn(|slot| {
+            Some(Endpoint {
+                id: format!("out-{slot}"),
+                ..output.clone()
+            })
+        });
+        let mut stamps = std::collections::BTreeSet::new();
+        for mask in 0..(1 << SLOTS) {
+            cfg.exclusive_outputs = std::array::from_fn(|slot| mask & (1 << slot) != 0);
+            assert!(stamps.insert(stamp(&cfg).unwrap()));
+            let data = encode(b"profile", &cfg).unwrap();
+            assert_eq!(decode(b"profile", &data).unwrap(), cfg);
+        }
+    }
+
+    #[test]
+    fn windows_exclusive_mask_rejects_empty_unknown_and_unassigned_slots() {
+        let mut cfg = decode(b"", LEGACY).unwrap();
+        cfg.exclusive_outputs[0] = true;
+        let mut data = encode(b"", &cfg).unwrap();
+        let offset = MAGIC_EXCLUSIVE.len() + 8;
+        assert!(decode(b"", &data[..offset]).is_err());
+        for invalid in [0, 0x81, 3] {
+            data[offset] = invalid;
+            assert!(decode(b"", &data).is_err());
+        }
+        cfg.exclusive_outputs[1] = true;
+        assert!(stamp(&cfg).is_err());
+        assert!(encode(b"", &cfg).is_err());
+    }
 }

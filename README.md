@@ -82,6 +82,10 @@ Each **HOST IN** channel carries the sum of its sources. Give a source its own H
 | Hear the DAW return through Windows headphones | **HOST OUT 1/2 → WINDOWS OUT 01 (1/2)** |
 | Monitor that microphone directly in both ears | Connect **HOST IN 1** to channels **1** and **2** of **WINDOWS OUT 01**. Turn off monitoring for that track in the DAW to avoid hearing it twice. |
 
+**Exclusive playback (optional).** Lower the level in your DAW first. [Windows software volume and mute controls](https://learn.microsoft.com/en-us/windows/win32/coreaudio/endpoint-volume-controls) may have no effect. In **Windows audio devices…**, check **Exclusive** next to one playback device and save the profile. Other apps may lose access to that device. If it cannot open, the mixer retries in exclusive mode only. Clear the checkbox to return to shared playback.
+
+This sends the selected output around the shared Windows mixer. It can keep a second copy out of a [standard loopback recording](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording). It may also interrupt VR audio that relies on loopback. Discord and other recorders can still capture audio through other paths.
+
 **Formats and synchronization.** Devices can run at different sample rates. The mixer supports 16-, 24- and 32-bit PCM and floating-point audio. Each stream follows the ASIO clock independently. If a device runs short of data, the mixer can temporarily increase its buffer. The ASIO sample rate and buffer size stay the same.
 
 **Device status.** Each device shows its sample rate and estimated latency. A **↓** counter indicates dropped blocks. Hover over the channel for details. Switching to NETWORK or LOOPER keeps the audio running. To hide WASAPI, clear all devices in the selection dialog.

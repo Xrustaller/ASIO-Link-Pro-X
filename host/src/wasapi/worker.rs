@@ -1,4 +1,4 @@
-use super::{io, queue::Queue, Endpoint, PortStatus};
+use super::{io, queue::Queue, Access, Endpoint, PortStatus};
 use crate::media::resample::Bank;
 mod reserve;
 use reserve::Reserve;
@@ -10,7 +10,7 @@ use std::{
             AtomicBool, AtomicU32, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release},
         },
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -19,6 +19,7 @@ use std::{
 struct Shared {
     rate: u32,
     queue: Queue,
+    ready: OnceLock<()>,
     stop: AtomicBool,
     online: AtomicBool,
     channels: AtomicUsize,
@@ -30,6 +31,7 @@ struct Shared {
 
 pub(super) struct Port {
     pub id: String,
+    pub access: Access,
     peaks: [AtomicU32; 2],
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
@@ -38,6 +40,7 @@ pub(super) struct Port {
 impl Drop for Port {
     fn drop(&mut self) {
         self.shared.stop.store(true, Release);
+        self.activate();
         if let Some(worker) = &self.worker {
             // Interrupt a reconnect delay. Don't join over a blocking COM call.
             // The thread owns its buffers and never references the graph.
@@ -47,13 +50,15 @@ impl Drop for Port {
 }
 
 impl Port {
-    fn new(endpoint: &Endpoint, rate: u32, frames: usize) -> Self {
+    fn new(endpoint: &Endpoint, access: Access, rate: u32, frames: usize) -> Self {
         Self {
             id: endpoint.id.clone(),
+            access,
             peaks: Default::default(),
             shared: Arc::new(Shared {
                 rate,
                 queue: Queue::new(rate, frames),
+                ready: OnceLock::new(),
                 stop: AtomicBool::new(false),
                 online: AtomicBool::new(false),
                 channels: AtomicUsize::new(endpoint.channels),
@@ -65,22 +70,30 @@ impl Port {
         }
     }
 
+    pub fn activate(&self) {
+        let _ = self.shared.ready.set(());
+    }
+
     pub fn connect(
         endpoint: &Endpoint,
-        input: bool,
+        access: Access,
         rate: u32,
         frames: usize,
     ) -> Result<Arc<Self>, String> {
-        let mut port = Self::new(endpoint, rate, frames);
+        let mut port = Self::new(endpoint, access, rate, frames);
+        let input = access == Access::Capture;
         let id = port.id.clone();
         let shared = Arc::clone(&port.shared);
         let name = if input { "wasapi-in" } else { "wasapi-out" };
         let worker = thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                // Preparing a graph can fail. Don't take an endpoint away from
+                // another application until the new graph has been committed.
+                shared.ready.wait();
                 while !shared.stop.load(Acquire) {
                     let result = run_session(&shared, input, |stream| {
-                        io::run(&id, input, &shared.stop, stream)
+                        io::run(&id, access, &shared.stop, stream)
                     });
                     if shared.stop.load(Acquire) {
                         break;

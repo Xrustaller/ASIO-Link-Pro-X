@@ -22,7 +22,16 @@ const CHANNELS: usize = 2 * SLOTS;
 pub struct Config {
     pub inputs: [Option<Endpoint>; SLOTS],
     pub outputs: [Option<Endpoint>; SLOTS],
+    /// Strict per-device opt-in. A failed exclusive open must never use the shared mixer.
+    pub exclusive_outputs: [bool; SLOTS],
     pub routes: Vec<Route>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Access {
+    Capture,
+    Shared,
+    Exclusive,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -51,6 +60,14 @@ pub(crate) struct Devices {
 
 impl Config {
     fn validate(&self) -> Result<(), String> {
+        if self
+            .exclusive_outputs
+            .iter()
+            .zip(&self.outputs)
+            .any(|(&exclusive, output)| exclusive && output.is_none())
+        {
+            return Err(routing_error(crate::Error::InvalidConfig));
+        }
         for slots in [&self.inputs, &self.outputs] {
             for (i, endpoint) in slots.iter().enumerate() {
                 let Some(endpoint) = endpoint else { continue };
@@ -117,7 +134,7 @@ impl Rack {
         cfg: &Config,
         previous: Devices,
         frames: usize,
-        mut connect: impl FnMut(&Endpoint, bool) -> Result<Arc<Port>, String>,
+        mut connect: impl FnMut(&Endpoint, Access) -> Result<Arc<Port>, String>,
     ) -> Result<Option<Box<Self>>, String> {
         cfg.validate()?;
         if cfg.inputs.iter().chain(&cfg.outputs).all(Option::is_none) {
@@ -128,12 +145,23 @@ impl Rack {
             (true, &cfg.inputs, &previous.inputs, &mut devices.inputs),
             (false, &cfg.outputs, &previous.outputs, &mut devices.outputs),
         ] {
-            for (slot, endpoint) in next.iter_mut().zip(slots) {
+            for (i, (slot, endpoint)) in next.iter_mut().zip(slots).enumerate() {
                 let Some(endpoint) = endpoint else { continue };
+                let access = if input {
+                    Access::Capture
+                } else if cfg.exclusive_outputs[i] {
+                    Access::Exclusive
+                } else {
+                    Access::Shared
+                };
                 *slot = Some(
-                    match current.iter().flatten().find(|p| p.id == endpoint.id) {
+                    match current
+                        .iter()
+                        .flatten()
+                        .find(|p| p.id == endpoint.id && p.access == access)
+                    {
                         Some(port) => Arc::clone(port),
-                        None => connect(endpoint, input)?,
+                        None => connect(endpoint, access)?,
                     },
                 );
             }
@@ -230,17 +258,25 @@ impl Standalone {
         let previous = self.windows_monitor.borrow().clone();
         let rate = self.rate().round() as u32;
         let frames = self.frames() as usize;
-        Rack::prepare(cfg, previous, frames, |e, input| {
-            Port::connect(e, input, rate, frames)
+        Rack::prepare(cfg, previous, frames, |e, access| {
+            Port::connect(e, access, rate, frames)
         })
+    }
+
+    fn publish_windows(&self, devices: Devices) {
+        self.windows_monitor.replace(devices);
+        let current = self.windows_monitor.borrow();
+        for port in current.inputs.iter().chain(&current.outputs).flatten() {
+            port.activate();
+        }
     }
 
     pub fn set_windows(&self, cfg: &Config) -> Result<(), String> {
         let next = self.prepare_windows(cfg)?;
         let devices = Devices::from_rack(&next);
         let old = with_client(|client| std::mem::replace(&mut client.windows, next))?;
-        self.windows_monitor.replace(devices);
         drop(old);
+        self.publish_windows(devices);
         Ok(())
     }
 
@@ -257,7 +293,8 @@ impl Standalone {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 Ok(()) => {
-                    self.windows_monitor.replace(devices);
+                    drop(next);
+                    self.publish_windows(devices);
                     return Ok(());
                 }
                 Err(e) => return Err(routing_error(e)),

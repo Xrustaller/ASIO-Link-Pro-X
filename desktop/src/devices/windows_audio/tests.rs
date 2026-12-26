@@ -61,6 +61,37 @@ fn choices_preserve_ids_and_offline_slots_across_refresh() {
 }
 
 #[test]
+fn exclusive_mode_follows_the_selected_output_only() {
+    let mut a = App::new();
+    a.windows.outputs[1] = Some(port("usb", "Headphones (USB Audio)", 2));
+    a.windows.exclusive_outputs[1] = true;
+    let mut draft = Draft::new(&a);
+    draft.lists[0].refresh(inventory(true));
+    draft.lists[1].refresh(Err("offline".into()));
+    assert_eq!(draft.plan(&a).unwrap(), a.windows);
+    draft.lists[1].refresh(inventory(false));
+    draft.select(1, 1, 1).unwrap();
+    assert!(draft.warning(&draft.plan(&a).unwrap()).is_none());
+    draft.select(0, 1, 1).unwrap();
+    assert!(draft.plan(&a).unwrap().exclusive_outputs[1]);
+    draft.select(1, 1, 2).unwrap();
+    let replaced = draft.plan(&a).unwrap();
+    assert_eq!(replaced.outputs[1].as_ref().unwrap().id, "speaker");
+    assert!(!replaced.exclusive_outputs[1]);
+    draft.select(1, 1, 1).unwrap();
+    assert!(draft.plan(&a).unwrap().exclusive_outputs[1]);
+    draft.select(1, 1, 2).unwrap();
+    assert!(!draft.plan(&a).unwrap().exclusive_outputs[1]);
+    draft.exclusive_outputs[1] = true;
+    assert!(draft
+        .warning(&draft.plan(&a).unwrap())
+        .unwrap()
+        .contains(tr!(WINDOWS_EXCLUSIVE_CONFIRM)));
+    draft.select(1, 1, 0).unwrap();
+    assert!(!draft.plan(&a).unwrap().exclusive_outputs[1]);
+}
+
+#[test]
 #[ignore = "hidden Win32 dialog with a synthetic Windows device inventory"]
 fn windows_devices_dialog_offline() {
     let original_language = i18n::language();
@@ -101,6 +132,11 @@ fn windows_devices_dialog_offline() {
             for id in 10..=17 {
                 assert_eq!(get(id, CB_GETCOUNT), if id == 12 { 4 } else { 3 });
             }
+            let enabled = |id| IsWindowEnabled(GetDlgItem(Some(win), id).unwrap()).as_bool();
+            for id in 20..=23 {
+                assert!(!enabled(id));
+                assert_eq!(get(id, BM_GETCHECK), 0);
+            }
             select(10, 1);
             SendDlgItemMessageW(win, 10, CB_SETCURSEL, WPARAM(0), LPARAM(0));
             let cancel = WPARAM(10 | ((CBN_CLOSEUP as usize) << 16));
@@ -108,13 +144,22 @@ fn windows_devices_dialog_offline() {
             assert_eq!(get(11, CB_GETCOUNT), 3);
             select(10, 1);
             select(14, 1);
+            assert!(enabled(20));
+            get(20, BM_CLICK);
+            assert_eq!(get(20, BM_GETCHECK), 1);
+            select(14, 0);
+            assert!(!enabled(20));
+            assert_eq!(get(20, BM_GETCHECK), 0);
+            select(14, 1);
             select(17, 1);
+            get(23, BM_CLICK);
             assert_eq!(get(11, CB_GETCOUNT), 2);
             assert_eq!(get(15, CB_GETCOUNT), 1);
             SendDlgItemMessageW(win, 3, BM_CLICK, WPARAM(0), LPARAM(0));
             assert_eq!(get(10, CB_GETCURSEL), 1);
             assert_eq!(get(12, CB_GETCURSEL), 2);
             assert_eq!(get(17, CB_GETCURSEL), 1);
+            assert_eq!(get(23, BM_GETCHECK), 1);
             assert_eq!(app(|a| a.windows.clone()), baseline);
             if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
                 crate::tests::capture(win, PathBuf::from(path).with_file_name(file), true);
@@ -125,6 +170,7 @@ fn windows_devices_dialog_offline() {
                     assert!(
                         prompt.contains(tr!(WINDOWS_REPLACE))
                             && prompt.contains(tr!(WINDOWS_FEEDBACK))
+                            && prompt.contains(tr!(WINDOWS_EXCLUSIVE_CONFIRM))
                     );
                     false
                 })
@@ -136,6 +182,7 @@ fn windows_devices_dialog_offline() {
                 assert_eq!(a.undo.len(), 1);
                 assert!(a.windows.routes.is_empty());
                 assert_eq!(a.windows.outputs[3].as_ref().unwrap().id, "speaker");
+                assert_eq!(a.windows.exclusive_outputs, [false, false, false, true]);
                 a.undo();
                 assert_eq!(a.windows, baseline);
             });

@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 const REFRESH: u16 = 3;
 const FIRST: u16 = 10;
+const EXCLUSIVE: u16 = 20;
 
 fn field(direction: usize, slot: usize) -> u16 {
     FIRST + (direction * SLOTS + slot) as u16
@@ -12,7 +13,7 @@ fn field(direction: usize, slot: usize) -> u16 {
 pub(super) fn template() -> Vec<u32> {
     let mut b = DialogTemplate::new(
         tr!(WINDOWS_AUDIO_DEVICES).trim_end_matches('…'),
-        [544, 164],
+        [584, 194],
         9,
         DS_MODALFRAME as u32,
         WS_EX_COMPOSITED.0,
@@ -22,8 +23,8 @@ pub(super) fn template() -> Vec<u32> {
         | CBS_DROPDOWNLIST as u32
         | CBS_HASSTRINGS as u32
         | CBS_OWNERDRAWFIXED as u32;
-    for (direction, x) in [12, 282].into_iter().enumerate() {
-        b.control(0x82, 90 + direction as u16, [x, 10, 250, 13], 0, "");
+    for (direction, x) in [12, 257].into_iter().enumerate() {
+        b.control(0x82, 90 + direction as u16, [x, 10, 229, 13], 0, "");
         for slot in 0..SLOTS {
             let id = field(direction, slot);
             let y = 28 + slot as u16 * 24;
@@ -34,24 +35,50 @@ pub(super) fn template() -> Vec<u32> {
                 0,
                 &format!("{:02}", slot + 1),
             );
-            b.control(0x85, id, [x + 19, y, 231, 138], combo, "");
+            b.control(0x85, id, [x + 19, y, 210, 138], combo, "");
+            if direction == 1 {
+                b.control(
+                    0x80,
+                    EXCLUSIVE + slot as u16,
+                    [494, y + 1, 78, 14],
+                    WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+                    tr!(WINDOWS_EXCLUSIVE),
+                );
+            }
         }
     }
-    b.control(0x82, 100, [12, 122, 520, 1], 0, "");
+    b.control(0x82, 97, [12, 120, 560, 13], 0, tr!(WINDOWS_EXCLUSIVE_HELP));
+    b.control(
+        0x82,
+        98,
+        [12, 133, 560, 13],
+        0,
+        tr!(WINDOWS_EXCLUSIVE_LIMITS),
+    );
+    b.control(0x82, 100, [12, 152, 560, 1], 0, "");
     for (id, x, width, text) in [
         (REFRESH, 12, 112, tr!(WINDOWS_REFRESH)),
-        (1, 342, 92, tr!(OK)),
-        (2, 440, 92, tr!(CANCEL)),
+        (1, 382, 92, tr!(OK)),
+        (2, 480, 92, tr!(CANCEL)),
     ] {
         b.control(
             0x80,
             id,
-            [x, 133, width, 20],
+            [x, 163, width, 20],
             WS_TABSTOP.0 | BS_OWNERDRAW as u32,
             text,
         );
     }
     b.finish()
+}
+
+unsafe fn display_exclusive(w: HWND, draft: &Draft, slot: usize) {
+    let id = i32::from(EXCLUSIVE) + slot as i32;
+    let checked = WPARAM(usize::from(draft.exclusive_outputs[slot]));
+    SendDlgItemMessageW(w, id, BM_SETCHECK, checked, LPARAM(0));
+    if let Ok(button) = GetDlgItem(Some(w), id) {
+        let _ = EnableWindow(button, draft.lists[1].slots[slot].is_some());
+    }
 }
 
 unsafe fn display(
@@ -117,22 +144,29 @@ impl Picker {
             draft.lists[i].refresh(result);
             display(w, i, &draft.lists[i], None)?;
         }
+        for slot in 0..SLOTS {
+            display_exclusive(w, &draft, slot);
+        }
         Ok(())
     }
 
-    unsafe fn change(&self, w: HWND, id: u16) -> Result<(), String> {
+    unsafe fn change(&self, w: HWND, id: u16, code: u32) -> Result<(), String> {
+        let send = |msg| SendDlgItemMessageW(w, id.into(), msg, WPARAM(0), LPARAM(0)).0;
+        // A highlighted item can still be cancelled with Escape. Wait for
+        // closeup before clearing the current device's exclusive setting.
+        if code == CBN_SELCHANGE && send(CB_GETDROPPEDSTATE) != 0 {
+            return Ok(());
+        }
         let i = usize::from(id - FIRST);
         let (direction, slot) = (i / SLOTS, i % SLOTS);
-        let index = SendDlgItemMessageW(w, id.into(), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
         let mut draft = self.draft.borrow_mut();
-        let list = &mut draft.lists[direction];
-        list.select(
-            slot,
-            usize::try_from(index).map_err(|_| tr!(WINDOWS_UNAVAILABLE))?,
-        )?;
-        // Preserve the open list and keyboard focus while freeing the old
-        // endpoint and reserving the new one in the other three fields.
-        display(w, direction, list, Some(slot))
+        let index = usize::try_from(send(CB_GETCURSEL)).map_err(|_| tr!(WINDOWS_UNAVAILABLE))?;
+        draft.select(direction, slot, index)?;
+        if direction == 1 {
+            display_exclusive(w, &draft, slot);
+        }
+        // Keep focus while updating the other three fields.
+        display(w, direction, &draft.lists[direction], Some(slot))
     }
 
     pub(super) fn apply(&self, confirm_change: impl FnOnce(&str) -> bool) -> Result<bool, String> {
@@ -177,8 +211,13 @@ pub(super) unsafe extern "system" fn dialog(w: HWND, msg: u32, wp: WPARAM, lp: L
     } else if (FIRST..FIRST + 2 * SLOTS as u16).contains(&id)
         && matches!(code, CBN_SELCHANGE | CBN_CLOSEUP)
     {
-        // Escape can restore an earlier item after keyboard navigation.
-        picker.change(w, id)
+        picker.change(w, id, code)
+    } else if (EXCLUSIVE..EXCLUSIVE + SLOTS as u16).contains(&id) && code == BN_CLICKED {
+        let slot = usize::from(id - EXCLUSIVE);
+        let mut draft = picker.draft.borrow_mut();
+        draft.exclusive_outputs[slot] = draft.lists[1].slots[slot].is_some()
+            && SendDlgItemMessageW(w, id.into(), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
+        Ok(())
     } else if id == 1 && code == BN_CLICKED {
         picker.apply(|message| confirm(w, message)).map(|accepted| {
             if accepted {

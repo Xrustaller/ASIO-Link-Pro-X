@@ -3,7 +3,7 @@ use asio_link_core::pcm::{Channel, Format};
 
 #[test]
 fn capture_gap_preserves_headroom_and_drains_only_the_interrupted_tail() {
-    let port = Port::new(&endpoint("mic", 1), RATE, 64);
+    let port = Port::new(&endpoint("mic", 1), Access::Capture, RATE, 64);
     let mut stream = Stream::new(&port.shared, true);
     stream.opened(RATE, 1, 10).unwrap();
     let q = &port.shared.queue;
@@ -52,7 +52,12 @@ fn reserve_ignores_isolated_bursts_and_caps_long_transfers() {
 #[test]
 fn worker_errors_isolate_failed_ports_and_reject_stale_render_writes() {
     for input in [true, false] {
-        let port = Port::new(&endpoint("usb", 2), RATE, 64);
+        let access = if input {
+            Access::Capture
+        } else {
+            Access::Shared
+        };
+        let port = Port::new(&endpoint("usb", 2), access, RATE, 64);
         let q = &port.shared.queue;
         let failed = run_session(&port.shared, input, |s| {
             s.opened(RATE, 2, 10)?;
@@ -100,8 +105,8 @@ fn long_packets_with_opposing_clocks_keep_both_monitor_paths_continuous() {
                 .push(route(group, 0, 2 * slot as u8, slot as u8, 256));
         }
     }
-    let mut rack = Rack::prepare(&cfg, Devices::default(), BLOCK, |e, _| {
-        Ok(Arc::new(Port::new(e, RATE, BLOCK)))
+    let mut rack = Rack::prepare(&cfg, Devices::default(), BLOCK, |e, access| {
+        Ok(Arc::new(Port::new(e, access, RATE, BLOCK)))
     })
     .unwrap()
     .unwrap();

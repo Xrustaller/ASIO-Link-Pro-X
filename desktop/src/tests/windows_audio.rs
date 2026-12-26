@@ -22,7 +22,9 @@ fn windows_tab_batches_device_changes_and_never_uses_an_oas_rack() {
     let original = a.encode(false).unwrap();
     assert!(a.tabs().next().is_none());
     let new = |prefix| std::array::from_fn(|i| Some(device(&format!("{prefix}-{i}"), 2)));
-    let all = a.plan_windows(new("mic"), new("sink")).unwrap();
+    let all = a
+        .plan_windows(new("mic"), new("sink"), [false; SLOTS])
+        .unwrap();
     assert!(a.tabs().next().is_none() && !a.dirty());
     a.accept_windows(all.clone()).unwrap();
     assert_eq!(a.undo.len(), 1);
@@ -37,7 +39,9 @@ fn windows_tab_batches_device_changes_and_never_uses_an_oas_rack() {
     let before = a.windows.clone();
     let mut outputs = a.windows.outputs.clone();
     outputs[2] = Some(device("new sink", 1));
-    let next = a.plan_windows(a.windows.inputs.clone(), outputs).unwrap();
+    let next = a
+        .plan_windows(a.windows.inputs.clone(), outputs, [false; SLOTS])
+        .unwrap();
     assert_eq!(next.routes, before.routes[..1]);
     a.accept_windows(next).unwrap();
     a.undo();
@@ -49,6 +53,41 @@ fn windows_tab_batches_device_changes_and_never_uses_an_oas_rack() {
     assert_eq!(a.tab(), WINDOWS_TAB);
     assert_eq!(a.windows, before);
     assert_eq!(a.encode(false).unwrap(), original);
+}
+
+#[test]
+fn windows_exclusive_edit_preserves_cables_and_requires_its_own_startup_binding() {
+    let mut a = App::new();
+    let mut flags = [false; SLOTS];
+    flags[3] = true;
+    let plan = |a: &App| a.plan_windows(a.windows.inputs.clone(), a.windows.outputs.clone(), flags);
+    assert!(plan(&a).is_err());
+    a.assign_windows(WINDOWS_OUT, 3, Some(device("VR", 2)))
+        .unwrap();
+    connect(&mut a, Pin(7, 31), Pin(WINDOWS_OUT, 7));
+    let shared = a.windows.clone();
+    let profile = a.encode(false).unwrap();
+    a.prefs.auto = true;
+    let driver = Some(windows::core::GUID::new().unwrap());
+    let bindings = |cfg| {
+        let bytes = a.prefs.session_bytes(driver, &profile, cfg).unwrap();
+        crate::tool::Prefs::decode(&bytes).unwrap().windows
+    };
+    let exclusive = plan(&a).unwrap();
+    assert!(bindings(&shared).matches(&shared));
+    assert!(bindings(&exclusive).matches(&exclusive));
+    assert!(!bindings(&shared).matches(&exclusive));
+    assert!(!bindings(&exclusive).matches(&shared));
+    a.accept_windows(exclusive.clone()).unwrap();
+    assert_eq!(a.windows.routes, shared.routes);
+    assert_eq!(a.encode(false).unwrap(), profile);
+    a.assign_windows(WINDOWS_OUT, 3, Some(device("replacement", 2)))
+        .unwrap();
+    assert_eq!(a.windows.exclusive_outputs, [false; SLOTS]);
+    a.undo();
+    assert_eq!(a.windows, exclusive);
+    a.undo();
+    assert_eq!(a.windows, shared);
 }
 
 #[test]
@@ -206,6 +245,16 @@ fn windows_bindings_are_local_revision_checked_and_do_not_change_oas_or_alp() {
         assert_eq!(a.windows, b.windows);
         assert_eq!(a.routes, b.routes);
         assert!(!b.dirty());
+        let mut exclusive = a.windows.clone();
+        exclusive.exclusive_outputs[2] = true;
+        a.accept_windows(exclusive).unwrap();
+        assert!(a.dirty());
+        a.save_current().unwrap();
+        assert!(!a.dirty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(b.save_current().is_err());
+        b.load(&path).unwrap();
+        assert_eq!(a.windows, b.windows);
         fs::copy(&path, &copy).unwrap();
         b.load(&copy).unwrap();
         assert!(b.routes.is_empty() && b.windows == wasapi::Config::default());

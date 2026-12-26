@@ -32,7 +32,11 @@ fn status_text(rate: u32, status: Option<PortStatus>, detail: bool) -> (String, 
 
 pub(super) fn hint(a: &App, pin: Pin) -> Option<String> {
     let endpoint = a.windows_port(pin)?;
-    let (status, _) = status_text(endpoint.rate, a.windows_status(pin), true);
+    let (mut status, _) = status_text(endpoint.rate, a.windows_status(pin), true);
+    if pin.0 == WINDOWS_OUT && a.windows.exclusive_outputs[usize::from(pin.1 / 2)] {
+        status.push_str(" · ");
+        status.push_str(tr!(WINDOWS_EXCLUSIVE));
+    }
     Some(format!(
         "{} · {} · {}",
         pin_text(pin, a.tab(), a.wdm_width()),

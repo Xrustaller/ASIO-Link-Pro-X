@@ -20,7 +20,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub fn new(rate: u32, frames: usize) -> Self {
-        // Leave one complete ASIO block and two shared-mode periods in reserve.
+        // Leave one complete ASIO block and 20 ms of device audio in reserve.
         let target = frames + rate as usize / 50;
         let capacity = (target * 4)
             .max((rate as usize * 150).div_ceil(1000))

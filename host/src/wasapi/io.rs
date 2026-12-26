@@ -1,5 +1,7 @@
-//! One shared-mode WASAPI client per worker. No device activation during discovery.
+//! One WASAPI client per worker. No device activation during discovery.
+use super::Access;
 use crate::warm;
+mod exclusive;
 use asio_link_core::pcm::Format;
 use std::{
     os::windows::io::AsRawHandle,
@@ -166,11 +168,12 @@ fn encode_pcm<const N: usize>(x: f32, valid: u16) -> [u8; N] {
     word
 }
 
+const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
 impl Layout {
     // The allocation returned by GetMixFormat includes cbSize extension bytes.
     unsafe fn parse(raw: *const WAVEFORMATEX) -> Option<Self> {
-        const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
-        const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
         let f = *raw.as_ref()?;
         let bits = f.wBitsPerSample;
         let (kind, valid) = match f.wFormatTag {
@@ -382,7 +385,7 @@ impl Packets {
 
 pub(super) fn run(
     id: &str,
-    input: bool,
+    access: Access,
     stop: &AtomicBool,
     stream: &mut impl Stream,
 ) -> Result<(), String> {
@@ -392,15 +395,16 @@ pub(super) fn run(
     if id.is_empty() || id.contains('\0') {
         return Err(Error::from(AUDCLNT_E_DEVICE_INVALIDATED).to_string());
     }
-    unsafe { session(id, input, stop, stream) }.map_err(|e| e.to_string())
+    unsafe { session(id, access, stop, stream) }.map_err(|e| e.to_string())
 }
 
 unsafe fn session(
     id: &str,
-    input: bool,
+    access: Access,
     stop: &AtomicBool,
     stream: &mut impl Stream,
 ) -> WinResult<()> {
+    let input = access == Access::Capture;
     let _com = apartment()?;
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = en.GetDevice(&HSTRING::from(id))?;
@@ -420,15 +424,21 @@ unsafe fn session(
     let handle = HANDLE(event.as_raw_handle());
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     let mix = Mix(client.GetMixFormat()?);
-    let layout = Layout::parse(mix.0).ok_or(AUDCLNT_E_UNSUPPORTED_FORMAT)?;
-    client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-        0,
-        0,
-        mix.0,
-        None,
-    )?;
+    let (client, layout) = if access == Access::Exclusive {
+        let hint = mix.0.as_ref().ok_or(AUDCLNT_E_UNSUPPORTED_FORMAT)?;
+        exclusive::open(&device, client, hint, stop)?
+    } else {
+        let layout = Layout::parse(mix.0).ok_or(AUDCLNT_E_UNSUPPORTED_FORMAT)?;
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+            0,
+            0,
+            mix.0,
+            None,
+        )?;
+        (client, layout)
+    };
     drop(mix);
     client.SetEventHandle(handle)?;
     let capacity = client.GetBufferSize()?;
@@ -474,7 +484,9 @@ unsafe fn session(
             WAIT_OBJECT_0 => match &service {
                 Service::Capture(source) => packets.capture(source, stream, stop)?,
                 Service::Render(sink) => {
-                    packets.render(sink, client.GetCurrentPadding()?, stream, stop)?
+                    // Exclusive event mode alternates two entire buffers.
+                    let padding = render_padding(access, || client.GetCurrentPadding())?;
+                    packets.render(sink, padding, stream, stop)?
                 }
             },
             WAIT_TIMEOUT => false,
@@ -487,6 +499,14 @@ unsafe fn session(
         }
     }
     Ok(())
+}
+
+fn render_padding(access: Access, current: impl FnOnce() -> WinResult<u32>) -> WinResult<u32> {
+    if access == Access::Exclusive {
+        Ok(0)
+    } else {
+        current()
+    }
 }
 
 #[cfg(test)]
@@ -665,9 +685,10 @@ mod tests {
             }
         }
         let stop = AtomicBool::new(true);
-        assert!(run("offline", true, &stop, &mut NeverOpen).is_ok());
+        assert!(run("offline", Access::Capture, &stop, &mut NeverOpen).is_ok());
+        assert!(run("offline", Access::Exclusive, &stop, &mut NeverOpen).is_ok());
         stop.store(false, Ordering::Release);
-        assert!(run("broken\0id", false, &stop, &mut NeverOpen).is_err());
-        assert!(run("", true, &stop, &mut NeverOpen).is_err());
+        assert!(run("broken\0id", Access::Shared, &stop, &mut NeverOpen).is_err());
+        assert!(run("", Access::Capture, &stop, &mut NeverOpen).is_err());
     }
 }
