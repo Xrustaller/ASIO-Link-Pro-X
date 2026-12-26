@@ -13,7 +13,7 @@ fn field(direction: usize, slot: usize) -> u16 {
 pub(super) fn template() -> Vec<u32> {
     let mut b = DialogTemplate::new(
         tr!(WINDOWS_AUDIO_DEVICES).trim_end_matches('…'),
-        [584, 194],
+        [584, 166],
         9,
         DS_MODALFRAME as u32,
         WS_EX_COMPOSITED.0,
@@ -47,15 +47,7 @@ pub(super) fn template() -> Vec<u32> {
             }
         }
     }
-    b.control(0x82, 97, [12, 120, 560, 13], 0, tr!(WINDOWS_EXCLUSIVE_HELP));
-    b.control(
-        0x82,
-        98,
-        [12, 133, 560, 13],
-        0,
-        tr!(WINDOWS_EXCLUSIVE_LIMITS),
-    );
-    b.control(0x82, 100, [12, 152, 560, 1], 0, "");
+    b.control(0x82, 100, [12, 124, 560, 1], 0, "");
     for (id, x, width, text) in [
         (REFRESH, 12, 112, tr!(WINDOWS_REFRESH)),
         (1, 382, 92, tr!(OK)),
@@ -64,7 +56,7 @@ pub(super) fn template() -> Vec<u32> {
         b.control(
             0x80,
             id,
-            [x, 163, width, 20],
+            [x, 135, width, 20],
             WS_TABSTOP.0 | BS_OWNERDRAW as u32,
             text,
         );
