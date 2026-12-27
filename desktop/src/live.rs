@@ -290,7 +290,9 @@ impl Live {
         // A successful profile change or a manual clear supersedes startup.
         self.windows_retry_at = None;
         self.warnings.windows = None;
-        self.windows_status = Default::default();
+        let sessions = self.stream().windows_sessions();
+        self.meters
+            .retain_windows(&mut self.windows_status, sessions);
         self.windows_dirty = true;
         self.windows_active = enabled;
     }

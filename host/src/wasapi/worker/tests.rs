@@ -508,11 +508,18 @@ fn route_edits_and_renames_keep_workers_and_queued_frames() {
     let mut host = [0.; FRAMES];
     first.receive(&mut host, &mut []);
     assert_eq!(host, [0.; FRAMES]); // No automatic routes.
+    let sessions = first.devices.sessions();
+    assert_ne!(sessions[0][0], 0);
     cfg.inputs[0].as_mut().unwrap().name = "renamed".into();
     cfg.routes.push(route(WINDOWS_IN, 0, 1, 0, 256));
     let mut second = Rack::prepare(&cfg, first.devices.clone(), FRAMES, |_, _| panic!())
         .unwrap()
         .unwrap();
+    assert_eq!(second.devices.sessions(), sessions);
+    let (observed, status) = second.devices.readings();
+    assert_eq!(observed, sessions);
+    assert_eq!(status.inputs[0].peaks, [0.25, 0.5]);
+    assert_eq!(second.devices.status().inputs[0].peaks, [0.; 2]);
     second.receive(&mut host, &mut []);
     assert_eq!(host, [0.5; FRAMES]);
     assert!(Rack::prepare(

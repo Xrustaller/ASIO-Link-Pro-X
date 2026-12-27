@@ -40,6 +40,9 @@ pub struct Status {
     pub outputs: [PortStatus; SLOTS],
 }
 
+/// Capture, then playback, by slot. Zero means no open stream.
+pub type SessionIds = [[u32; SLOTS]; 2];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PortStatus {
     pub online: bool,
@@ -224,13 +227,32 @@ impl Rack {
 }
 
 impl Devices {
+    fn sessions(&self) -> SessionIds {
+        [&self.inputs, &self.outputs].map(|ports| {
+            ports
+                .each_ref()
+                .map(|p| p.as_ref().map_or(0, |p| p.session()))
+        })
+    }
+
     fn status(&self) -> Status {
-        let read =
-            |slot: &Option<Arc<Port>>| slot.as_ref().map(|p| p.take_status()).unwrap_or_default();
-        Status {
-            inputs: self.inputs.each_ref().map(read),
-            outputs: self.outputs.each_ref().map(read),
+        self.readings().1
+    }
+
+    fn readings(&self) -> (SessionIds, Status) {
+        let mut ids = SessionIds::default();
+        let mut status = Status::default();
+        for (row, ports, values) in [
+            (0, &self.inputs, &mut status.inputs),
+            (1, &self.outputs, &mut status.outputs),
+        ] {
+            for (slot, port) in ports.iter().enumerate() {
+                if let Some(port) = port {
+                    (ids[row][slot], values[slot]) = port.take_reading();
+                }
+            }
         }
+        (ids, status)
     }
 
     fn from_rack(rack: &Option<Box<Rack>>) -> Self {
@@ -328,5 +350,15 @@ impl Standalone {
     /// The UI can drain peaks without locking or delaying an ASIO callback.
     pub fn windows_status(&self) -> Status {
         self.windows_monitor.borrow().status()
+    }
+
+    /// Check which streams survived a graph edit without draining their peaks.
+    pub fn windows_sessions(&self) -> SessionIds {
+        self.windows_monitor.borrow().sessions()
+    }
+
+    /// Drain peaks together with the identity that was checked for each port.
+    pub fn take_windows_readings(&self) -> (SessionIds, Status) {
+        self.windows_monitor.borrow().readings()
     }
 }

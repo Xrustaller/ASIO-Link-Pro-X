@@ -73,6 +73,7 @@ pub(super) struct Display {
     // The service timer also drains the main rows. Windows peaks are read
     // only by the fast timer, so measure elapsed time independently.
     windows_clock: MeterClock,
+    windows_sessions: wasapi::SessionIds,
     windows: [[WindowsLane; 2 * wasapi::SLOTS]; 2],
     active: Option<Instant>,
     interval: u32,
@@ -104,6 +105,31 @@ impl MeterClock {
 }
 
 impl Display {
+    // A cable edit can reuse live workers. Conversely, a worker can reopen
+    // between UI ticks without an observable change in format or online state.
+    pub(super) fn retain_windows(
+        &mut self,
+        status: &mut wasapi::Status,
+        sessions: wasapi::SessionIds,
+    ) -> bool {
+        if self.windows_sessions == sessions {
+            return false;
+        }
+        for (row, ports) in [&mut status.inputs, &mut status.outputs]
+            .into_iter()
+            .enumerate()
+        {
+            for (slot, port) in ports.iter_mut().enumerate() {
+                if self.windows_sessions[row][slot] != sessions[row][slot] {
+                    *port = wasapi::PortStatus::default();
+                    self.windows[row][2 * slot..2 * slot + 2].fill(WindowsLane::default());
+                }
+            }
+        }
+        self.windows_sessions = sessions;
+        true
+    }
+
     fn update_windows(
         &mut self,
         previous: &wasapi::Status,
@@ -247,7 +273,10 @@ impl Live {
     fn sample_meters(&mut self, now: Instant) -> [u64; 12] {
         let (blocks, main, aux) = self.stream().take_meter_peaks();
         if self.windows_active {
-            let status = self.stream().windows_status();
+            let (sessions, status) = self.stream().take_windows_readings();
+            self.windows_dirty |= self
+                .meters
+                .retain_windows(&mut self.windows_status, sessions);
             self.windows_dirty |=
                 self.meters
                     .update_windows(&self.windows_status, &status, blocks, now);
@@ -313,6 +342,57 @@ pub(super) unsafe fn frame(win: HWND) {
     if let Some(changes) = changes {
         surface::refresh_meters(win, changes);
     }
+}
+
+#[test]
+fn route_edit_preserves_live_windows_meters_and_reopen_clears_only_its_pair() {
+    let mut display = Display::default();
+    let now = Instant::now();
+    let mut sessions = wasapi::SessionIds::default();
+    sessions[0][3] = 12;
+    sessions[1][3] = 18;
+    let mut previous = wasapi::Status::default();
+    assert!(display.retain_windows(&mut previous, sessions));
+    let mut pulse = wasapi::Status::default();
+    pulse.inputs[3] = wasapi::PortStatus {
+        online: true,
+        rate: 48000,
+        channels: 2,
+        peaks: [1.25, 0.5],
+        ..Default::default()
+    };
+    pulse.outputs[3] = pulse.inputs[3];
+    display.update_windows(&previous, &pulse, 1, now);
+    previous = pulse;
+
+    // A profile change kept both devices. A paint may precede the next tick.
+    assert!(!display.retain_windows(&mut previous, sessions));
+    assert_eq!(previous, pulse);
+    let mut quiet = pulse;
+    quiet.inputs[3].peaks = [0.; 2];
+    quiet.outputs[3].peaks = [0.; 2];
+    display.update_windows(&previous, &quiet, 2, now + Duration::from_millis(10));
+    assert_eq!(display.windows[0][6].marker.value, 1.25);
+    assert_eq!(display.windows[0][6].clip, Some(now));
+    assert!(display.windows[0][7].level > 0.);
+
+    // Only the playback endpoint reopened, at exactly the old format.
+    previous = quiet;
+    sessions[1][3] = 19;
+    assert!(display.retain_windows(&mut previous, sessions));
+    assert!(previous.inputs[3].online);
+    assert!(!previous.outputs[3].online);
+    display.update_windows(&previous, &quiet, 3, now + Duration::from_millis(20));
+    assert_eq!(display.windows[0][6].clip, Some(now));
+    for lane in &display.windows[1][6..8] {
+        assert_eq!(lane.marker.value, 0.);
+        assert_eq!(lane.level, 0.);
+        assert_eq!(lane.clip, None);
+    }
+
+    assert!(display.retain_windows(&mut quiet, Default::default()));
+    assert_eq!(quiet, wasapi::Status::default());
+    assert_eq!(display.windows[0][6].clip, None);
 }
 
 #[test]

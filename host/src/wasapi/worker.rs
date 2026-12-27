@@ -200,6 +200,7 @@ impl Port {
         }
     }
 
+    #[cfg(test)]
     pub fn take_status(&self) -> PortStatus {
         self.take_reading().1
     }
