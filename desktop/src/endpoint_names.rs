@@ -247,6 +247,46 @@ pub(crate) unsafe fn refresh_windows(win: HWND) -> bool {
 }
 
 #[test]
+fn windows_aliases_reset_on_offline_alp_switch_and_document_clear() {
+    let port = |id: &str| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        rate: 48000,
+        channels: 2,
+    };
+    let cache = |names: &mut WindowsNames, endpoint| {
+        names.ports.push(endpoint);
+        let (tx, rx) = channel();
+        names.pending = Some(rx);
+        tx
+    };
+    let id = windows::core::GUID::new().unwrap();
+    let path = std::env::temp_dir().join(format!("{id:?}.alp"));
+    let mut saved = App::new();
+    saved.driver = Some(id);
+    saved.windows.outputs[3] = Some(port("speakers"));
+    saved.save_copy(&path).unwrap();
+
+    // Both documents have a WASAPI tab, so the timer can stay armed
+    // without an intervening paint or an MMDevice registry change.
+    let mut a = App::new();
+    a.windows.inputs[0] = Some(port("mic"));
+    let old = cache(&mut a.windows_names, port("mic"));
+    let result = a.load(&path);
+    crate::windows_store::save(&path, &[], &Config::default()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    result.unwrap();
+    assert_eq!(a.windows, saved.windows);
+    assert!(a.windows_names.ports.is_empty());
+    assert!(old.send((vec![port("mic")], None)).is_err());
+
+    let previous = cache(&mut a.windows_names, port("speakers"));
+    a.clear_document();
+    assert!(a.windows_names.ports.is_empty());
+    assert!(previous.send((vec![port("speakers")], None)).is_err());
+}
+
+#[test]
 fn windows_alias_scan_is_bounded_and_discards_invalidated_results() {
     use std::time::{Duration, Instant};
 

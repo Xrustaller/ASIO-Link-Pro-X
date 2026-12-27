@@ -165,6 +165,7 @@ fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
 impl App {
     pub fn clear_document(&mut self) {
         self.windows_tab = false;
+        self.windows_names.invalidate();
         self.windows = WindowsAudio::default();
         self.saved_windows = WindowsAudio::default();
         self.path = None;
@@ -293,6 +294,7 @@ impl App {
                 }
                 self.apply_mix(&s.profile, &[], &windows)?;
             } else {
+                self.apply_windows(&windows)?;
                 self.driver = Some(s.id);
                 self.channels = s.channels;
                 self.prefs.inputs = s.channels;
