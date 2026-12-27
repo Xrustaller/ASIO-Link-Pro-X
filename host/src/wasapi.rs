@@ -194,8 +194,8 @@ impl Rack {
         for (slot, lane) in self.scratch.chunks_exact_mut(2 * f).enumerate() {
             if let Some(port) = &self.devices.inputs[slot] {
                 let mut peaks = [0.; 2];
-                port.receive(lane, &mut peaks);
-                port.publish(peaks);
+                let session = port.receive(lane, &mut peaks);
+                port.publish(session, peaks);
             }
         }
         // Config validation disallows routes from missing ports. Every
@@ -216,8 +216,8 @@ impl Rack {
         for (slot, lane) in self.scratch.chunks_exact(2 * f).enumerate() {
             if let Some(port) = &self.devices.outputs[slot] {
                 let mut peaks = [0.; 2];
-                port.send(lane, &mut peaks);
-                port.publish(peaks);
+                let session = port.send(lane, &mut peaks);
+                port.publish(session, peaks);
             }
         }
     }

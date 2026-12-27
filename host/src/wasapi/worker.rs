@@ -7,7 +7,7 @@ pub(super) mod tests;
 use std::{
     sync::{
         atomic::{
-            AtomicBool, AtomicU32, AtomicUsize,
+            AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release},
         },
         Arc, Mutex, OnceLock,
@@ -21,7 +21,9 @@ struct Shared {
     queue: Queue,
     ready: OnceLock<()>,
     stop: AtomicBool,
-    online: AtomicBool,
+    // Zero while offline. Each successful open gets a new identity, even
+    // when the endpoint, channel count and sample rate have not changed.
+    session: AtomicU32,
     channels: AtomicUsize,
     device_rate: AtomicU32,
     latency_ms: AtomicU32,
@@ -29,10 +31,27 @@ struct Shared {
     failure: Mutex<Option<String>>,
 }
 
+impl Shared {
+    fn set_online(&self, online: bool) {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = if online {
+            loop {
+                let id = NEXT.fetch_add(1, Relaxed);
+                if id != 0 {
+                    break id;
+                }
+            }
+        } else {
+            0
+        };
+        self.session.store(id, Release);
+    }
+}
+
 pub(super) struct Port {
     pub id: String,
     pub access: Access,
-    peaks: [AtomicU32; 2],
+    peaks: [AtomicU64; 2],
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
 }
@@ -60,7 +79,7 @@ impl Port {
                 queue: Queue::new(rate, frames),
                 ready: OnceLock::new(),
                 stop: AtomicBool::new(false),
-                online: AtomicBool::new(false),
+                session: AtomicU32::new(0),
                 channels: AtomicUsize::new(endpoint.channels),
                 device_rate: AtomicU32::new(endpoint.rate),
                 latency_ms: AtomicU32::new(0),
@@ -109,11 +128,16 @@ impl Port {
         Ok(Arc::new(port))
     }
 
-    pub fn receive(&self, lane: &mut [f64], peaks: &mut [f32; 2]) {
+    pub fn session(&self) -> u32 {
+        self.shared.session.load(Acquire)
+    }
+
+    pub fn receive(&self, lane: &mut [f64], peaks: &mut [f32; 2]) -> u32 {
         let shared = &self.shared;
         let f = lane.len() / 2;
         let mut peak = *peaks;
-        if shared.online.load(Acquire)
+        let session = self.session();
+        if session != 0
             && shared.queue.pop(f, |i, [l, r]| {
                 lane[i] = f64::from(l);
                 lane[f + i] = f64::from(r);
@@ -124,15 +148,17 @@ impl Port {
         } else {
             lane.fill(0.);
         }
+        session
     }
 
-    pub fn send(&self, lane: &[f64], peaks: &mut [f32; 2]) {
+    pub fn send(&self, lane: &[f64], peaks: &mut [f32; 2]) -> u32 {
         let shared = &self.shared;
         // Reserve the writer generation before reading the session flags.
         // A reconnect cannot accept samples prepared for an older session.
         let start = shared.queue.writer();
-        if !shared.online.load(Acquire) {
-            return;
+        let session = self.session();
+        if session == 0 {
+            return 0;
         }
         let stereo = shared.channels.load(Relaxed) == 2;
         let f = lane.len() / 2;
@@ -149,34 +175,41 @@ impl Port {
         }) {
             *peaks = peak;
         }
+        session
     }
 
     pub fn failure(&self) -> Option<String> {
         self.shared.failure.lock().ok()?.clone()
     }
 
-    // Same single-producer rule as meter_feed. The display can only reset
-    // nonnegative peaks to zero, so the callback needs no retry loop.
-    pub fn publish(&self, peaks: [f32; 2]) {
+    // Each peak and its originating session share one atomic word. Even a
+    // callback finishing after a reconnect cannot label old audio as new.
+    // As in meter_feed, only the display drains the single producer's peaks.
+    pub fn publish(&self, session: u32, peaks: [f32; 2]) {
         for (slot, peak) in self.peaks.iter().zip(peaks) {
-            if peak.to_bits() > slot.load(Relaxed) {
-                slot.store(peak.to_bits(), Relaxed);
+            if peak == 0. {
+                continue;
+            }
+            let held = slot.load(Relaxed);
+            if (held >> 32) as u32 != session || peak.to_bits() > held as u32 {
+                slot.store(
+                    (u64::from(session) << 32) | u64::from(peak.to_bits()),
+                    Relaxed,
+                );
             }
         }
     }
 
     pub fn take_status(&self) -> PortStatus {
-        self.status(
-            self.peaks
-                .each_ref()
-                .map(|p| f32::from_bits(p.swap(0, Relaxed))),
-        )
+        self.take_reading().1
     }
 
-    fn status(&self, peaks: [f32; 2]) -> PortStatus {
+    pub fn take_reading(&self) -> (u32, PortStatus) {
+        let words = self.peaks.each_ref().map(|p| p.swap(0, Relaxed));
+        let session = self.session();
         let s = &self.shared;
-        let online = s.online.load(Acquire);
-        PortStatus {
+        let online = session != 0;
+        let status = PortStatus {
             online,
             rate: s.device_rate.load(Relaxed),
             channels: s.channels.load(Relaxed),
@@ -186,8 +219,19 @@ impl Port {
                 0
             },
             drops: s.queue.drops.load(Relaxed),
-            peaks: if online { peaks } else { [0.; 2] },
+            peaks: words.map(|word| {
+                if online && (word >> 32) as u32 == session {
+                    f32::from_bits(word as u32)
+                } else {
+                    0.
+                }
+            }),
+        };
+        // Never attach a partly read format to a different stream.
+        if self.session() != session {
+            return (0, PortStatus::default());
         }
+        (session, status)
     }
 }
 
@@ -242,7 +286,7 @@ struct Stream<'a> {
 
 impl Drop for Stream<'_> {
     fn drop(&mut self) {
-        self.shared.online.store(false, Release);
+        self.shared.set_online(false);
     }
 }
 
@@ -346,7 +390,7 @@ impl<'a> Stream<'a> {
 impl io::Stream for Stream<'_> {
     fn opened(&mut self, rate: u32, channels: usize, latency_ms: u32) -> Result<(), String> {
         let s = self.shared;
-        s.online.store(false, Release);
+        s.set_online(false);
         if !(1..=2).contains(&channels) {
             return Err("Invalid Windows channel count".into());
         }
@@ -376,7 +420,7 @@ impl io::Stream for Stream<'_> {
         if let Ok(mut failure) = s.failure.lock() {
             *failure = None;
         }
-        s.online.store(true, Release);
+        s.set_online(true);
         Ok(())
     }
 

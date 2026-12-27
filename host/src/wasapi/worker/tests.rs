@@ -18,10 +18,10 @@ pub(crate) struct TestRack {
 impl TestRack {
     pub(crate) fn online(&self, online: bool) {
         for port in [&self.source, &self.sink] {
-            port.shared.online.store(false, Release);
+            port.shared.set_online(false);
             if online {
                 port.shared.queue.reset();
-                port.shared.online.store(true, Release);
+                port.shared.set_online(true);
             }
         }
     }
@@ -59,7 +59,7 @@ pub(crate) fn install_test_rack(
                 .queue
                 .push(frames, |i| if i == 0 { input } else { [0.; 2] }));
         }
-        shared.online.store(true, Release);
+        shared.set_online(true);
         Ok(Arc::new(port))
     })
     .unwrap()
@@ -110,7 +110,7 @@ fn callback_peaks_match_pcm_across_mono_stereo_and_unaligned_blocks() {
             let mut port = Port::new(&endpoint("monitor", channels), Access::Shared, RATE, frames);
             let shared = Arc::get_mut(&mut port.shared).unwrap();
             shared.queue.base = frames;
-            shared.online.store(true, Release);
+            shared.set_online(true);
             let mut held = [0.125, 0.25];
             let mut incoming = held;
             let mut outgoing = held;
@@ -304,11 +304,11 @@ fn sparse_ports_never_send_leftover_scratch_or_replay_a_missing_input() {
         let mut rack = rack(&cfg);
         let devices = rack.devices.clone();
         for p in devices.inputs.iter().flatten() {
-            p.shared.online.store(true, Release);
+            p.shared.set_online(true);
             assert!(p.shared.queue.push(p.shared.queue.base, |_| [0.25, 0.75]));
         }
         for p in devices.outputs.iter().flatten() {
-            p.shared.online.store(true, Release);
+            p.shared.set_online(true);
         }
         let mut host = vec![0.; 2 * SLOTS * FRAMES];
         let mut driver = vec![0.25; host.len()];
@@ -367,11 +367,11 @@ fn every_slot_is_independent_and_missing_banks_are_skipped() {
     let mut rack = rack(&cfg);
     for i in 0..SLOTS {
         let mic = &rack.devices.inputs[i].as_ref().unwrap().shared;
-        mic.online.store(true, Release);
+        mic.set_online(true);
         mic.queue
             .push(mic.queue.base, |_| [(i + 1) as f32 * 0.125, 0.]);
         let sink = &rack.devices.outputs[i].as_ref().unwrap().shared;
-        sink.online.store(true, Release);
+        sink.set_online(true);
     }
     let mut host = vec![0.; FRAMES * 64];
     for input in [true, false] {
@@ -393,8 +393,7 @@ fn every_slot_is_independent_and_missing_banks_are_skipped() {
             .as_ref()
             .unwrap()
             .shared
-            .online
-            .store(false, Release);
+            .set_online(false);
         if input {
             let mut probe = vec![0.; FRAMES * 64];
             rack.receive(&mut probe, &mut []);
@@ -404,8 +403,7 @@ fn every_slot_is_independent_and_missing_banks_are_skipped() {
                 .as_ref()
                 .unwrap()
                 .shared
-                .online
-                .store(true, Release);
+                .set_online(true);
         }
     }
 }
@@ -417,7 +415,7 @@ fn capture_gap_clears_queued_audio_and_converter_history_only_once() {
     *port.shared.failure.lock().unwrap() = Some("unavailable".into());
     stream.opened(44100, 1, 10).unwrap();
     assert!(port.failure().is_none());
-    let delay = port.status([0.; 2]).latency_ms;
+    let delay = port.take_status().latency_ms;
     for _ in 0..5 {
         stream.capture(&[0.75; 441]).unwrap();
     }
@@ -431,10 +429,37 @@ fn capture_gap_clears_queued_audio_and_converter_history_only_once() {
         .shared
         .queue
         .pop(FRAMES, |_, frame| assert_eq!(frame, [0.; 2])));
-    let status = port.status([0.; 2]);
+    let status = port.take_status();
     assert_eq!(status.latency_ms, delay);
     assert_eq!(status.drops, 1);
     assert!(status.online);
+}
+
+#[test]
+fn reopen_never_reports_an_unread_peak_from_the_previous_stream() {
+    for (access, input) in [
+        (Access::Capture, true),
+        (Access::Shared, false),
+        (Access::Exclusive, false),
+    ] {
+        let port = Port::new(&endpoint("device", 2), access, RATE, FRAMES);
+        for (rate, channels) in [(RATE, 2), (44100, 1)] {
+            let mut first = Stream::new(&port.shared, input);
+            first.opened(RATE, 2, 10).unwrap();
+            let old = port.session();
+            port.publish(old, [1.25, 0.5]);
+            drop(first);
+            // The UI can be hidden for the entire reconnect.
+            let mut next = Stream::new(&port.shared, input);
+            next.opened(rate, channels, 10).unwrap();
+            assert_eq!(port.take_status().peaks, [0.; 2]);
+            assert_ne!(port.session(), old);
+            // A callback started before the close may finish after the next open.
+            port.publish(old, [1.25, 0.5]);
+            port.publish(port.session(), [0.125, 0.]);
+            assert_eq!(port.take_status().peaks, [0.125, 0.]);
+        }
+    }
 }
 
 #[test]
@@ -468,7 +493,7 @@ fn reopen_discards_queued_sound_and_filter_tail_before_a_mono_stream() {
     }
     assert!(peak[0] > 0.25);
     assert_eq!(peak[1], 0.);
-    assert_eq!(port.status(peak).channels, 1);
+    assert_eq!(port.take_status().channels, 1);
 }
 
 #[test]
@@ -477,7 +502,7 @@ fn route_edits_and_renames_keep_workers_and_queued_frames() {
     cfg.inputs[0] = Some(endpoint("A", 2));
     let mut first = rack(&cfg);
     let device = first.devices.inputs[0].as_ref().unwrap().clone();
-    device.shared.online.store(true, Release);
+    device.shared.set_online(true);
     let q = &device.shared.queue;
     q.push(q.base, |_| [0.25, 0.5]);
     let mut host = [0.; FRAMES];
@@ -537,7 +562,7 @@ fn change_access_only_reopens_the_selected_output_and_never_reuses_its_queue() {
         let mut audio = vec![0.; 32 * FRAMES];
         audio[30 * FRAMES] = 0.125;
         audio[31 * FRAMES] = -0.5;
-        reopened.shared.online.store(true, Release);
+        reopened.shared.set_online(true);
         let next = reopened.clone();
         // Fill the normal startup reserve before asking for the first packet.
         for _ in 0..next.shared.queue.target().div_ceil(FRAMES) {
