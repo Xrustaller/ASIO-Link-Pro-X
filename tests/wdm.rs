@@ -258,6 +258,71 @@ fn shared_mix_moves_across_device_boundaries_without_stale_samples() {
 }
 
 #[test]
+fn sparse_mix_combines_both_banks_and_clears_the_previous_peer_return() {
+    use asio_link_core::oas::Route;
+    let mut profile = empty_profile();
+    for (bank, row, column) in [(0, 5, 1), (1, 6, 1), (0, 31, 0), (1, 31, 0)] {
+        profile
+            .set(Route {
+                group: 3,
+                bank,
+                row,
+                column,
+                level: 256,
+            })
+            .unwrap();
+    }
+    const F: usize = 7;
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let per = 32 / devices;
+        for bits in [16, 24, 32] {
+            let mut bus = Bus::new(layout, &profile, F, 48000, 32).unwrap();
+            bus.use_native_packets();
+            bus.shared_speakers(true);
+            let reply = |b: &mut [u8]| pcm_reply_bits(b, devices, devices, bits);
+            let mut host = [0.; 2 * F];
+            let mut driver = [0.; 2 * F];
+            bus.read(&mut host, &mut driver, 0, reply).unwrap();
+            host[F - 1] = 0.75;
+            driver[F - 1] = 0.5;
+            host[2 * F - 1] = 1.;
+            driver[2 * F - 1] = 1.;
+            let mut peer = [0.; 32 * F];
+            peer[17 * F - 1] = 1.;
+            for enabled in [false, true, false] {
+                let mut packet = [0u8; F * 128];
+                let mut samples = [0.; F * 32];
+                let mut peaks = [0.; 32];
+                let width = usize::from(bits / 8);
+                for ch in [5, 6, 16, 31] {
+                    if ch == 16 && !enabled {
+                        continue;
+                    }
+                    let offset = ch / per * per * F * 4 + ((F - 1) * per + ch % per) * width;
+                    packet[offset..offset + width]
+                        .copy_from_slice(&i32::MAX.to_le_bytes()[4 - width..]);
+                    samples[(ch + 1) * F - 1] = 1.;
+                    peaks[ch] = if ch == 31 { 1.25 } else { 1. };
+                }
+                let outcome = bus
+                    .write_shared(&host, &driver, enabled.then_some(&peer), 1, |b| {
+                        assert_eq!(&b[HEADER..], &packet);
+                        reply(b)
+                    })
+                    .unwrap();
+                assert_eq!(outcome, Outcome::Complete);
+                assert_eq!(bus.capture_samples(), samples);
+                assert_eq!(bus.capture_peaks(), &peaks);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "WDM capture timing with in-memory format negotiation"]
 fn measure_sparse_capture() {
     use asio_link_core::oas::Route;
@@ -266,48 +331,59 @@ fn measure_sparse_capture() {
         LegacyDeviceLayout::FourEightChannel,
     ] {
         let devices = layout.settings().0 as usize;
-        const F: usize = 256;
-        let samples = vec![0.25; F * 32];
-        for channels in [0, 2, 32] {
-            let mut profile = empty_profile();
-            for i in 0..channels {
-                profile
-                    .set(Route {
-                        group: 3,
-                        bank: 1,
-                        row: i,
-                        column: i,
-                        level: 256,
-                    })
-                    .unwrap();
-            }
-            let mut bus = Bus::new(layout, &profile, F, 48000, 32).unwrap();
-            bus.use_native_packets();
-            bus.shared_speakers(true);
-            let mut times = [0; 9];
-            let mut stamp = 0;
-            for time in &mut times {
-                let start = std::time::Instant::now();
-                for _ in 0..512 {
-                    let result = bus
-                        .write(&samples, &samples, stamp, |b| {
-                            std::hint::black_box(&b[HEADER..]);
-                            pcm_reply(b, devices, devices)
+        for frames in [64, 256, 512] {
+            let samples = vec![0.25; frames * 32];
+            for (case, mask, peer) in [
+                ("idle", 0u32, false),
+                ("first", 3, false),
+                ("last", 3 << 30, false),
+                ("spread", 0xc000_0321, false),
+                ("all", u32::MAX, false),
+                ("peer", 3, true),
+            ] {
+                let mut profile = empty_profile();
+                for i in (0..32).filter(|i| mask & (1u32 << i) != 0) {
+                    profile
+                        .set(Route {
+                            group: 3,
+                            bank: 1,
+                            row: i,
+                            column: i,
+                            level: 256,
                         })
                         .unwrap();
-                    assert_eq!(result, Outcome::Complete);
-                    stamp += 1;
                 }
-                *time = start.elapsed().as_nanos() / 512;
+                let mut bus = Bus::new(layout, &profile, frames, 48000, 32).unwrap();
+                bus.use_native_packets();
+                bus.shared_speakers(true);
+                let shared = peer.then_some(samples.as_slice());
+                let repeats = 32768 / frames;
+                let mut times = [0; 9];
+                let mut stamp = 0;
+                for time in &mut times {
+                    let start = std::time::Instant::now();
+                    for _ in 0..repeats {
+                        let result = bus
+                            .write_shared(&samples, &samples, shared, stamp, |b| {
+                                std::hint::black_box(&b[HEADER..]);
+                                pcm_reply(b, devices, devices)
+                            })
+                            .unwrap();
+                        assert_eq!(result, Outcome::Complete);
+                        stamp += 1;
+                    }
+                    *time = start.elapsed().as_nanos() / repeats as u128;
+                }
+                for (i, &peak) in bus.capture_peaks().iter().enumerate() {
+                    let local = if mask & (1u32 << i) != 0 { 0.25 } else { 0. };
+                    assert_eq!(peak, local + if peer { 0.25 } else { 0. });
+                }
+                times.sort_unstable();
+                println!(
+                    "{devices} devices, {frames} frames, {case}, {} ns/write",
+                    times[4]
+                );
             }
-            for (i, &peak) in bus.capture_peaks().iter().enumerate() {
-                assert_eq!(peak, if i < channels as usize { 0.25 } else { 0. });
-            }
-            times.sort_unstable();
-            println!(
-                "{devices} devices, {channels} channels, {} ns/write",
-                times[4]
-            );
         }
     }
 }

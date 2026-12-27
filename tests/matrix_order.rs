@@ -49,6 +49,22 @@ fn unity_shortcut_excludes_gaps_duplicates_gain_and_metered_rendering() {
     assert!(peaks[0] > peaks[1] && peaks[1] > 0);
 }
 
+#[test]
+fn empty_matrix_clears_every_output_without_losing_idle_peaks() {
+    let plan = Matrix::new(Vec::new()).unwrap();
+    let input = [0., 0.25, 0., 0., 0., 0.5];
+    let mut out = [f64::NAN; 3 * 32];
+    plan.render(3, &input, &mut out).unwrap();
+    assert!(out.iter().all(|x| x.to_bits() == 0));
+    out.fill(1.);
+    let mut peaks = [0; 2];
+    plan.render_metered(3, &input, &mut out, &mut peaks)
+        .unwrap();
+    assert_eq!(out, [0.; 3 * 32]);
+    assert!(peaks[1] > peaks[0] && peaks[0] > 0);
+    assert!(plan.render(3, &input, &mut out[..8]).is_err());
+}
+
 // Independent destination-first traversal used before routes were sorted.
 // Include silent cells, duplicates, missing destinations and custom widths.
 #[test]

@@ -124,15 +124,19 @@ pub struct Routing {
     to_driver: Matrix,
     from_host: Matrix,
     from_driver: Matrix,
+    mix_mask: u32,
 }
 impl Routing {
     pub fn prepare(profile: &Profile, rate: u32) -> Result<Self, &'static str> {
+        let from_host = Matrix::from_profile(profile, 3, 0, true)?;
+        let from_driver = Matrix::from_profile(profile, 3, 1, true)?;
         Ok(Self {
             delays: Delays::prepare(profile, rate)?,
             to_host: Matrix::from_profile(profile, 2, 0, false)?,
             to_driver: Matrix::from_profile(profile, 2, 1, false)?,
-            from_host: Matrix::from_profile(profile, 3, 0, true)?,
-            from_driver: Matrix::from_profile(profile, 3, 1, true)?,
+            mix_mask: from_host.destination_mask32() | from_driver.destination_mask32(),
+            from_host,
+            from_driver,
         })
     }
 }
@@ -417,16 +421,12 @@ impl Bus {
         self.routing
             .from_driver
             .render(f, driver, &mut self.scratch[..32 * f])?;
-        // Both matrices have already zeroed their unrouted destinations.
-        // Only a peer return can add audio beyond the last local route.
-        // Never skip the packet itself: it carries stream status and formats.
+        // Both matrices clear holes. A peer can still supply any of the 32
+        // lanes, independently of this profile's local routes.
         let routed = if shared.is_some() {
-            32
+            u32::MAX
         } else {
-            self.routing
-                .from_host
-                .destination_count()
-                .max(self.routing.from_driver.destination_count())
+            self.routing.mix_mask
         };
         // The native driver can only consume channels with a negotiated format.
         // Keep sending packets even when every endpoint is idle.
@@ -441,8 +441,7 @@ impl Bus {
                 per
             };
             let first = i * per;
-            let used = routed.saturating_sub(first).min(*channels);
-            self.mix_capture(first..first + used, shared);
+            self.mix_capture(first..first + *channels, shared, routed);
             let Some(d) = device else {
                 self.packet.set_mix_format(i, &[0; FORMAT_BYTES]);
                 if DeviceFormat::rate(&format) != 0 {
@@ -451,9 +450,12 @@ impl Bus {
                 continue;
             };
             self.packet.set_mix_format(i, &format);
-            for c in 0..d.channels.min(used) {
-                let src = (i * per + c) * f;
-                let start = i * per * f * 4 + c * d.codec.format.width();
+            for c in 0..d.channels {
+                if routed & (1 << (first + c)) == 0 {
+                    continue;
+                }
+                let src = (first + c) * f;
+                let start = first * f * 4 + c * d.codec.format.width();
                 d.codec.encode(
                     &self.capture[src..src + f],
                     &mut self.packet.audio()[start..(i + 1) * per * f * 4],
@@ -466,7 +468,7 @@ impl Bus {
         if outcome != Outcome::Complete {
             // On errors the API still exposes this block's full mix, with no peaks.
             for (i, &channels) in prepared[..count].iter().enumerate() {
-                self.mix_capture(i * per + channels..(i + 1) * per, shared);
+                self.mix_capture(i * per + channels..(i + 1) * per, shared, routed);
             }
             self.capture_peaks.fill(0.);
             self.monitor.failed_writes += 1;
@@ -476,7 +478,7 @@ impl Bus {
                     .packet
                     .delivered_channels(i, &self.mix_formats[i], self.rate);
                 if delivered > channels {
-                    self.mix_capture(i * per + channels..i * per + delivered, shared);
+                    self.mix_capture(i * per + channels..i * per + delivered, shared, routed);
                 }
                 self.capture_peaks[i * per + delivered..(i + 1) * per].fill(0.);
                 self.capture[(i * per + delivered) * f..(i + 1) * per * f].fill(0.);
@@ -485,9 +487,17 @@ impl Bus {
         Ok(outcome)
     }
 
-    fn mix_capture(&mut self, channels: std::ops::Range<usize>, shared: Option<&[f64]>) {
+    fn mix_capture(
+        &mut self,
+        channels: std::ops::Range<usize>,
+        shared: Option<&[f64]>,
+        routed: u32,
+    ) {
         let f = self.frames;
         for ch in channels {
+            if routed & (1 << ch) == 0 {
+                continue;
+            }
             let start = ch * f;
             let lane = &mut self.capture[start..start + f];
             let mut peak = 0.0_f64;

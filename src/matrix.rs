@@ -86,6 +86,20 @@ impl Matrix {
             .last()
             .map_or(0, |&(_, dst, _)| dst.saturating_add(1))
     }
+    /// Destinations connected within the 32-channel WDM bank. Build this
+    /// when compiling a profile, never by scanning routes in the callback.
+    pub(crate) fn destination_mask32(&self) -> u32 {
+        let mut mask = 0;
+        for &(_, dst, gain) in &self.connections {
+            if dst >= 32 {
+                break;
+            }
+            if gain != 0. {
+                mask |= 1 << dst;
+            }
+        }
+        mask
+    }
     // OAS has 64 sources. Keep the public Matrix API valid for arbitrary
     // source indices without allocating scratch space on the audio thread.
     fn already_metered(&self, seen: u64, src: usize, before: usize) -> bool {
@@ -174,6 +188,12 @@ impl Matrix {
         {
             // A complete set of planar unity routes is one contiguous copy.
             output.copy_from_slice(&input[..output.len()]);
+            return Ok(());
+        }
+        // An empty bank still needs to clear stale output. Metered banks
+        // must continue below to account for the idle gain of every input.
+        if self.connections.is_empty() && meters.is_none() {
+            output.fill(0.);
             return Ok(());
         }
         let mut routes = self.connections.iter().peekable();
