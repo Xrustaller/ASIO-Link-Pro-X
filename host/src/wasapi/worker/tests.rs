@@ -285,6 +285,73 @@ fn delayed_stereo_impulses_cross_44100_and_48000_once_at_each_asio_block_size() 
 }
 
 #[test]
+fn sparse_ports_never_send_leftover_scratch_or_replay_a_missing_input() {
+    for mask in 1..1 << SLOTS {
+        let mut cfg = Config::default();
+        for i in 0..SLOTS {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            cfg.inputs[i] = Some(endpoint(&format!("in{i}"), 2));
+            cfg.outputs[i] = Some(endpoint(&format!("out{i}"), 2));
+            let left = (2 * i) as u8;
+            cfg.routes.extend([
+                route(WINDOWS_IN, 0, left, left, 256),
+                route(WINDOWS_OUT, 0, left, left, 256),
+                route(WINDOWS_OUT, 1, left, left, 128),
+            ]);
+        }
+        let mut rack = rack(&cfg);
+        let devices = rack.devices.clone();
+        for p in devices.inputs.iter().flatten() {
+            p.shared.online.store(true, Release);
+            assert!(p.shared.queue.push(p.shared.queue.base, |_| [0.25, 0.75]));
+        }
+        for p in devices.outputs.iter().flatten() {
+            p.shared.online.store(true, Release);
+        }
+        let mut host = vec![0.; 2 * SLOTS * FRAMES];
+        let mut driver = vec![0.25; host.len()];
+        // The last block underruns all inputs. Unrouted right lanes must
+        // also stay silent even though the capture pass wrote to them.
+        let blocks = devices
+            .inputs
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .shared
+            .queue
+            .base
+            / FRAMES;
+        for block in 0..=blocks {
+            host.fill(0.);
+            rack.scratch.fill(-0.75);
+            rack.receive(&mut host, &mut driver);
+            rack.send(&host, &driver);
+            for (i, pair) in host.as_chunks::<{ 2 * FRAMES }>().0.iter().enumerate() {
+                let expected = if mask & (1 << i) != 0 && block < blocks {
+                    0.25
+                } else {
+                    0.
+                };
+                assert!(pair[..FRAMES].iter().all(|&x| x == expected));
+                assert!(pair[FRAMES..].iter().all(|&x| x == 0.));
+            }
+        }
+        for p in devices.outputs.iter().flatten() {
+            for block in 0..=blocks {
+                let left = if block < blocks { 0.375 } else { 0.125 };
+                assert!(p
+                    .shared
+                    .queue
+                    .pop(FRAMES, |_, frame| assert_eq!(frame, [left, 0.])));
+            }
+        }
+    }
+}
+
+#[test]
 fn every_slot_is_independent_and_missing_banks_are_skipped() {
     let mut cfg = Config::default();
     for i in 0..SLOTS {

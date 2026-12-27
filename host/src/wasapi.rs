@@ -126,6 +126,7 @@ pub(crate) struct Rack {
     from_input: Matrix,
     from_output: Matrix,
     frames: usize,
+    output_samples: std::ops::Range<usize>,
     scratch: Vec<f64>,
 }
 
@@ -166,6 +167,13 @@ impl Rack {
                 );
             }
         }
+        let pair = 2 * frames;
+        let outputs = &devices.outputs;
+        let first = outputs.iter().position(Option::is_some).unwrap_or(0);
+        let end = outputs
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |i| i + 1);
         Ok(Some(Box::new(Self {
             devices,
             to_input: cfg.matrix(WINDOWS_IN, 0)?,
@@ -173,6 +181,7 @@ impl Rack {
             from_input: cfg.matrix(WINDOWS_OUT, 0)?,
             from_output: cfg.matrix(WINDOWS_OUT, 1)?,
             frames,
+            output_samples: first * pair..end * pair,
             scratch: vec![0.; CHANNELS * frames],
         })))
     }
@@ -187,20 +196,21 @@ impl Rack {
                 let mut peaks = [0.; 2];
                 port.receive(lane, &mut peaks);
                 port.publish(peaks);
-            } else {
-                lane.fill(0.);
             }
         }
+        // Config validation disallows routes from missing ports. Every
+        // selected input overwrites both lanes, including on an underrun.
         let _ = self.to_input.accumulate(f, &self.scratch, host);
         let _ = self.to_output.accumulate(f, &self.scratch, output);
     }
 
     pub(crate) fn send(&mut self, host: &[f64], output: &[f64]) {
         let f = self.frames;
-        if self.devices.outputs.iter().all(Option::is_none) {
+        if self.output_samples.is_empty() {
             return;
         }
-        self.scratch.fill(0.);
+        // Clear all selected outputs together, including any without a route.
+        self.scratch[self.output_samples.clone()].fill(0.);
         let _ = self.from_input.accumulate(f, host, &mut self.scratch);
         let _ = self.from_output.accumulate(f, output, &mut self.scratch);
         for (slot, lane) in self.scratch.chunks_exact(2 * f).enumerate() {
