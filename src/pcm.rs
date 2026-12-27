@@ -116,6 +116,38 @@ impl Channel {
         Ok(())
     }
 
+    /// Two packed PCM channels, unity gain. Read each stereo frame once.
+    pub(crate) fn decode_stereo(
+        self,
+        bytes: &[u8],
+        left: &mut [f64],
+        right: &mut [f64],
+    ) -> Result<(), &'static str> {
+        if self.stride != 2 * self.format.width()
+            || left.len() != right.len()
+            || bytes.len() / self.stride < left.len()
+        {
+            return Err("Invalid stereo buffer");
+        }
+        match self.format {
+            Format::I16 => self.decode_pairs::<2>(bytes, left, right),
+            Format::I24 => self.decode_pairs::<3>(bytes, left, right),
+            Format::I32 => self.decode_pairs::<4>(bytes, left, right),
+            _ => return Err("Expected integer PCM"),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn decode_pairs<const W: usize>(self, bytes: &[u8], left: &mut [f64], right: &mut [f64]) {
+        let (words, _) = bytes.as_chunks::<W>();
+        let (pairs, _) = words.as_chunks::<2>();
+        for ([l, r], (a, b)) in pairs.iter().zip(left.iter_mut().zip(right)) {
+            *a = self.format.sample(l);
+            *b = self.format.sample(r);
+        }
+    }
+
     // The WDM stride is a whole number of PCM words. Choose the word width
     // once per channel and step over the other channels without touching them.
     // The last frame may end just after this channel's word.
@@ -240,6 +272,45 @@ impl Drop for Peak<'_> {
             } else {
                 v as i64
             };
+        }
+    }
+}
+
+#[test]
+fn stereo_pcm_matches_both_separate_channels_and_rejects_short_frames() {
+    for format in [Format::I16, Format::I24, Format::I32] {
+        let w = format.width();
+        let codec = Channel {
+            format,
+            stride: 2 * w,
+        };
+        for frames in [1, 7, 32, 63, 64, 255, 512, 2048] {
+            let size = frames * codec.stride;
+            let mut raw: Vec<u8> = (0..size + 8).map(|i| ((i * 43) ^ (i >> 5)) as u8).collect();
+            raw[..w].fill(0);
+            raw[w - 1] = 0x80;
+            raw[w..2 * w].fill(0xff);
+            raw[2 * w - 1] = 0x7f;
+            let mut left = vec![1.; frames];
+            let mut right = vec![1.; frames];
+            assert!(codec
+                .decode_stereo(&raw[..size - 1], &mut left, &mut right)
+                .is_err());
+            assert!(codec
+                .decode_stereo(&raw, &mut left, &mut right[..frames - 1])
+                .is_err());
+            assert!(left.iter().chain(&right).all(|&x| x == 1.));
+            codec.decode_stereo(&raw, &mut left, &mut right).unwrap();
+            for (offset, actual) in [(0, &left), (w, &right)] {
+                let mut expected = vec![0.; frames];
+                codec
+                    .decode(&raw[offset..size], &mut expected, 256, false, None)
+                    .unwrap();
+                assert!(expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
         }
     }
 }

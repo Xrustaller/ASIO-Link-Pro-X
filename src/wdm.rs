@@ -318,16 +318,16 @@ impl Bus {
                 self.monitor.runs[i].observe(false, &[], f);
                 continue;
             };
-            for c in 0..d.channels {
-                let dst = (i * per + c) * f;
-                let start = i * per * f * 4 + c * d.codec.format.width();
-                d.codec.decode(
-                    &self.packet.audio()[start..(i + 1) * per * f * 4],
-                    &mut self.speakers[dst..dst + f],
-                    256,
-                    false,
-                    None,
-                )?;
+            let audio = &self.packet.audio()[begin * 4..(i + 1) * per * f * 4];
+            let samples = &mut self.speakers[begin..begin + d.channels * f];
+            if d.channels == 2 {
+                let (left, right) = samples.split_at_mut(f);
+                d.codec.decode_stereo(audio, left, right)?;
+            } else {
+                for (c, dst) in samples.chunks_exact_mut(f).enumerate() {
+                    d.codec
+                        .decode(&audio[c * d.codec.format.width()..], dst, 256, false, None)?;
+                }
             }
             self.monitor.runs[i].observe(true, &self.speakers[begin..begin + d.channels * f], f);
         }
