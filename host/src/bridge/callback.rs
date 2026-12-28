@@ -1,5 +1,6 @@
 use super::activity::row;
 use super::*;
+use asio_link_core::wdm::SharedCapture;
 
 /// All participants share one deadline, including work done before publishing
 /// the first request. The MIX accumulator is valid only after the first sum.
@@ -8,7 +9,7 @@ struct Cycle {
     started: Instant,
     clients_started: Option<Instant>,
     wdm: WdmAccess,
-    capture_active: bool,
+    capture_mask: u32,
 }
 
 #[derive(PartialEq, Eq)]
@@ -25,7 +26,7 @@ impl Cycle {
         }
         Some(multi::Capture {
             samples: &mut endpoint.as_mut()?.capture,
-            active: &mut self.capture_active,
+            channel_mask: &mut self.capture_mask,
         })
     }
 }
@@ -68,7 +69,7 @@ impl Client {
             started: callback_start,
             wdm: self.receive_inputs(meta.stamp, output, callback_start),
             clients_started: None,
-            capture_active: false,
+            capture_mask: 0,
         };
         self.publish_inputs(&mut cycle, source);
         match self.buffer_use {
@@ -364,10 +365,14 @@ impl Client {
         };
         let send = &endpoint.send;
         let start = self.period.map(|_| Instant::now());
-        let written = endpoint.bus.write_shared(
+        let shared = (cycle.capture_mask != 0).then_some(SharedCapture {
+            samples: &endpoint.capture,
+            channel_mask: cycle.capture_mask,
+        });
+        let written = endpoint.bus.write_masked(
             &self.host_input,
             output,
-            cycle.capture_active.then_some(endpoint.capture.as_slice()),
+            shared,
             cycle.meta.stamp,
             |packet| send.exchange(packet, cycle.started),
         );

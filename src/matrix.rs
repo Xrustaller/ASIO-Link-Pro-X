@@ -94,7 +94,7 @@ impl Matrix {
 
     /// Destinations connected within the 32-channel WDM bank. Build this
     /// when compiling a profile, never by scanning routes in the callback.
-    pub(crate) fn destination_mask32(&self) -> u32 {
+    pub fn destination_mask32(&self) -> u32 {
         let mut mask = 0;
         for &(_, dst, gain) in &self.connections {
             if dst >= 32 {

@@ -41,8 +41,8 @@ impl Remote {
         ];
         // Output routing is independent of the client's input and LOOPER plans.
         // A routed client can still have no connections to the MIX bank.
-        let silent_capture = capture.iter().all(Matrix::is_empty);
-        let passthrough = silent_capture
+        let capture_mask = capture[0].destination_mask32() | capture[1].destination_mask32();
+        let passthrough = capture.iter().all(Matrix::is_empty)
             && inputs[0].is_identity(channels)
             && inputs[1].is_empty()
             && speakers.iter().all(Matrix::is_empty);
@@ -52,8 +52,8 @@ impl Remote {
             owner: None,
             pipe,
             passthrough,
-            silent_capture,
-            silent_capture_sent: false,
+            capture_mask,
+            capture_initialized: false,
             inputs,
             speakers,
             capture,
@@ -367,7 +367,7 @@ impl Remote {
             for (sample, contribution) in self.host_output.iter_mut().zip(&self.direct_output) {
                 *sample += *contribution
             }
-            if !self.silent_capture {
+            if self.capture_mask != 0 {
                 self.capture[0]
                     .render(pipe.frames, &self.host_input, &mut self.wdm_scratch)
                     .map_err(|_| Error::BadBuffers)?;
@@ -378,9 +378,6 @@ impl Remote {
                         &mut self.scratch[..WDM_CHANNELS * pipe.frames],
                     )
                     .map_err(|_| Error::BadBuffers)?;
-                for (sample, contribution) in self.wdm_scratch.iter_mut().zip(&self.scratch) {
-                    *sample += *contribution
-                }
             }
             pipe.send(pipe.output_offset(), &self.host_output);
         }
@@ -396,23 +393,35 @@ impl Remote {
                 }
             }
         }
-        if !self.silent_capture {
-            pipe.send(pipe.mix_offset(), &self.wdm_scratch);
-        } else if !self.silent_capture_sent {
-            // Legacy hosts read this bank unconditionally. Clear it once per
-            // owner instead of sending self.wdm_scratch, which may contain SPEAKERS.
+        // Routes are fixed for the lifetime of this owner. Initialize every
+        // plane once so legacy hosts can still read the entire bank.
+        if self.capture_mask != 0 {
+            let mask = if self.capture_initialized {
+                self.capture_mask
+            } else {
+                u32::MAX
+            };
+            for range in mix_ranges(mask, pipe.frames) {
+                let words = pipe.bank(pipe.mix_offset() + range.start, range.len());
+                let inputs = &self.wdm_scratch[range.clone()];
+                let outputs = &self.scratch[range];
+                for ((word, input), output) in words.iter().zip(inputs).zip(outputs) {
+                    word.store((input + output).to_bits(), Relaxed);
+                }
+            }
+        } else if !self.capture_initialized {
+            // Without MIX routes the scratch buffer can still hold SPEAKERS.
             for sample in pipe.bank(pipe.mix_offset(), self.wdm_scratch.len()) {
                 sample.store(0, Relaxed);
             }
-            self.silent_capture_sent = true;
         }
-        // Publish this hint only with a completed block, never on enable or
-        // cancellation. Older hosts still receive the cleared MIX bank above.
+        self.capture_initialized = true;
+        // Publish the mask with its samples, never on enable or cancellation.
         let flags = self.capability_flags()
-            | if self.silent_capture {
+            | if self.capture_mask == 0 {
                 SILENT_CAPTURE
             } else {
-                0
+                HAS_CAPTURE_MASK | (u64::from(self.capture_mask) << CAPTURE_MASK_SHIFT)
             };
         pipe.put(CLIENT_FLAGS, flags);
         pipe.put(FINISHED, sequence);

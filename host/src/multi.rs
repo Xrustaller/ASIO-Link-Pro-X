@@ -54,6 +54,11 @@ const CANCELLED: u64 = 2;
 const SILENT_CAPTURE: u64 = 4;
 // A live owner keeps a named event open. Older clients leave this bit clear.
 const OWNER_EVENT: u64 = 8;
+// The upper half describes the MIX lanes of this completed return. A v4
+// client without the hint may have written any channel in the full bank.
+const HAS_CAPTURE_MASK: u64 = 16;
+const CAPTURE_MASK_SHIFT: u32 = 32;
+
 const LOOP_ACTIVE: usize = 15;
 // NOTICES packs [sample rate:24 | block frames:24 | ASIO flags:16].
 // A zero in either format field means that value did not change.
@@ -351,6 +356,31 @@ impl Pipe {
     }
 }
 
+fn returned_channels(flags: u64) -> u32 {
+    if flags & SILENT_CAPTURE != 0 {
+        0
+    } else if flags & HAS_CAPTURE_MASK != 0 {
+        (flags >> CAPTURE_MASK_SHIFT) as u32
+    } else {
+        u32::MAX
+    }
+}
+
+/// Transfer adjacent selected channels together. Widen before shifting
+/// so that a run ending at channel 32 can be removed in one step.
+fn mix_ranges(mask: u32, frames: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut remaining = u64::from(mask);
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
+        }
+        let first = remaining.trailing_zeros();
+        let end = first + (remaining >> first).trailing_ones();
+        remaining &= u64::MAX << end;
+        Some(first as usize * frames..end as usize * frames)
+    })
+}
+
 /// Shared callback metadata for every peer in a single buffer switch.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Callback {
@@ -366,7 +396,7 @@ type LocalRender = Box<dyn FnMut(Block, &[f64], &mut [f64]) -> bool + Send>;
 /// Leave the previous contents untouched until a client actually contributes.
 pub(crate) struct Capture<'a> {
     pub samples: &'a mut [f64],
-    pub active: &'a mut bool,
+    pub channel_mask: &'a mut u32,
 }
 
 pub(crate) struct Peer {
@@ -774,12 +804,19 @@ impl Peer {
             if let Some(dst) = looper.filter(|_| pipe.get(LOOP_ACTIVE) == 1) {
                 pipe.receive(pipe.loop_out_offset(), dst, true);
             }
-            if let Some(dst) = capture.filter(|_| flags & SILENT_CAPTURE == 0) {
-                if !*dst.active {
+            let mask = returned_channels(flags);
+            if let Some(dst) = capture.filter(|_| mask != 0) {
+                if *dst.channel_mask == 0 {
                     dst.samples.fill(0.);
-                    *dst.active = true;
                 }
-                pipe.receive(pipe.mix_offset(), dst.samples, true)
+                for range in mix_ranges(mask, pipe.frames) {
+                    pipe.receive(
+                        pipe.mix_offset() + range.start,
+                        &mut dst.samples[range],
+                        true,
+                    );
+                }
+                *dst.channel_mask |= mask;
             }
             false
         } else {
@@ -802,8 +839,8 @@ pub struct Remote {
     owner: Option<ClientOwner>,
     pipe: Pipe,
     passthrough: bool,
-    silent_capture: bool,
-    silent_capture_sent: bool,
+    capture_mask: u32,
+    capture_initialized: bool,
     inputs: [Matrix; 2],
     speakers: [Matrix; 2],
     capture: [Matrix; 2],

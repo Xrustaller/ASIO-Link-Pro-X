@@ -343,6 +343,31 @@ fn sparse_mix_combines_both_banks_and_clears_the_previous_peer_return() {
                 assert_eq!(outcome, Outcome::Complete);
                 assert_eq!(bus.capture_samples(), samples);
                 assert_eq!(bus.capture_peaks(), &peaks);
+
+                // Poison every unmarked lane, including local destinations.
+                // A masked return must still produce exactly the same packet.
+                let mut sparse = [0.75; 32 * FRAMES];
+                sparse[16 * FRAMES..17 * FRAMES].copy_from_slice(&peer[16 * FRAMES..17 * FRAMES]);
+                let shared = SharedCapture {
+                    samples: &sparse,
+                    channel_mask: if enabled { 1 << 16 } else { 0 },
+                };
+                let masked = bus
+                    .write_masked(&host, &driver, Some(shared), 2, |buffer| {
+                        assert_eq!(&buffer[HEADER..], &packet);
+                        reply(buffer)
+                    })
+                    .unwrap();
+                assert_eq!(masked, Outcome::Complete);
+                assert!(bus
+                    .capture_samples()
+                    .iter()
+                    .zip(samples)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert_eq!(
+                    bus.capture_peaks().map(f32::to_bits),
+                    peaks.map(f32::to_bits)
+                );
             }
         }
     }

@@ -54,6 +54,7 @@ fn measure_direct_roundtrip() {
         let input = vec![0.25; channels * frames];
         let mut output = vec![0.; input.len()];
         let mut capture = vec![0.; 32 * frames];
+        let mut mask = u32::MAX;
         let mut times = [0; 9];
         // Nine trials per stage. Index 4 after sorting is the median.
         let mut stage_ns = [[0u128; 9]; 3];
@@ -81,7 +82,7 @@ fn measure_direct_roundtrip() {
                     &mut output,
                     Some(Capture {
                         samples: &mut capture,
-                        active: &mut true
+                        channel_mask: &mut mask
                     }),
                     None
                 ));
@@ -103,6 +104,58 @@ fn measure_direct_roundtrip() {
                 stage_times[4] / 512
             })
         );
+    }
+}
+
+#[test]
+#[ignore = "local timing of an additional ASIO client without audio devices"]
+fn measure_mix_roundtrip() {
+    for frames in [64, 256, 512] {
+        for lanes in [2, 32] {
+            let mut profile = direct_profile(32);
+            for channel in 0..lanes {
+                profile
+                    .set(asio_link_core::oas::Route {
+                        group: 3,
+                        bank: 1,
+                        row: channel,
+                        column: channel,
+                        level: crate::UNITY_GAIN,
+                    })
+                    .unwrap();
+            }
+            let mut peer = Peer::new(32, frames, 48000., Some(0)).unwrap();
+            let mut remote = Remote::open(peer.key, 32, frames, 48000., &profile).unwrap();
+            let input = vec![0.25; 32 * frames];
+            let mut output = vec![0.; input.len()];
+            let mut mix = output.clone();
+            let mut times = [0; 9];
+            let repeats = 65536 / frames;
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..repeats {
+                    peer.publish(&input, None, Callback::default(), None);
+                    assert!(remote
+                        .process(|_, src, dst| dst.copy_from_slice(src))
+                        .unwrap());
+                    assert!(!peer.collect(
+                        start,
+                        &mut output,
+                        Some(Capture {
+                            samples: &mut mix,
+                            channel_mask: &mut 0,
+                        }),
+                        None
+                    ));
+                }
+                *time = start.elapsed().as_nanos() / repeats as u128;
+                let split = usize::from(lanes) * frames;
+                assert_eq!(&mix[..split], &input[..split]);
+                assert!(mix[split..].iter().all(|&x| x == 0.));
+            }
+            times.sort_unstable();
+            println!("32,{frames},mix{lanes},{}", times[4]);
+        }
     }
 }
 
@@ -267,13 +320,14 @@ fn direct_and_routed_returns_share_no_stale_audio() {
             assert_eq!(bits(&output), bits(&expected));
             output.fill(0.125);
             let mut capture = vec![0.125; 32 * BLOCK_FRAMES];
+            let mut mask = u32::MAX;
             let mut feedback = vec![0.; LOOP_CHANNELS * BLOCK_FRAMES];
             assert!(!peer.collect(
                 Instant::now(),
                 &mut output,
                 Some(Capture {
                     samples: &mut capture,
-                    active: &mut true
+                    channel_mask: &mut mask
                 }),
                 Some(&mut feedback)
             ));
@@ -303,7 +357,7 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
     let mut output = input;
     let mut mix = [0.75; 32 * BLOCK_FRAMES];
     for (block, contributions) in [0, 2, 0, 1].into_iter().enumerate() {
-        let mut active = false;
+        let mut mask = 0;
         let prior = mix;
         direct.publish(&input, None, Callback::default(), None);
         assert!(passthrough.process(|_, _, _| {}).unwrap());
@@ -312,11 +366,11 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
             &mut output,
             Some(Capture {
                 samples: &mut mix,
-                active: &mut active
+                channel_mask: &mut mask
             }),
             None
         ));
-        assert!(!active);
+        assert_eq!(mask, 0);
         assert_eq!(mix, prior);
         for i in 0..contributions {
             peer.publish(&input, None, Callback::default(), None);
@@ -326,11 +380,11 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
                 &mut output,
                 Some(Capture {
                     samples: &mut mix,
-                    active: &mut active
+                    channel_mask: &mut mask
                 }),
                 None
             ));
-            assert!(active);
+            assert_eq!(mask, 1);
             assert_eq!(mix[0], 0.125 * (i + 1) as f64, "block {block}");
             assert!(mix[1..].iter().all(|&x| x == 0.));
         }
@@ -341,18 +395,90 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
     let mut next = Remote::open(direct.key, 32, BLOCK_FRAMES, 48000., &return_profile()).unwrap();
     direct.publish(&input, None, Callback::default(), None);
     assert!(next.process(|_, _, out| out[0] = 0.5).unwrap());
-    let mut active = false;
+    let mut mask = 0;
     assert!(!direct.collect(
         Instant::now(),
         &mut output,
         Some(Capture {
             samples: &mut mix,
-            active: &mut active
+            channel_mask: &mut mask
         }),
         None
     ));
-    assert!(active);
+    assert_eq!(mask, 1);
     assert_eq!(mix[0], 0.5);
+}
+
+#[test]
+fn mix_returns_union_both_banks_and_preserve_legacy_clients() {
+    const FRAMES: usize = 64;
+    let make_peer = |routes: &[(u8, u8)]| {
+        let mut profile = direct_profile(2);
+        for &(bank, row) in routes {
+            profile
+                .set(asio_link_core::oas::Route {
+                    group: 3,
+                    bank,
+                    row,
+                    column: 0,
+                    level: crate::UNITY_GAIN,
+                })
+                .unwrap();
+        }
+        let peer = Peer::new(2, FRAMES, 48000., Some(0)).unwrap();
+        // A previous owner left audio in every MIX channel.
+        peer.pipe.send(peer.pipe.mix_offset(), &[0.75; 32 * FRAMES]);
+        let remote = Remote::open(peer.key, 2, FRAMES, 48000., &profile).unwrap();
+        (peer, remote)
+    };
+    let mut first = make_peer(&[(0, 0), (1, 31)]);
+    let mut second = make_peer(&[(1, 30), (1, 31)]);
+    first.0.to_input = true;
+    let mut mix = [0.75; 32 * FRAMES];
+    for (include_first, legacy) in [(true, false), (false, false), (true, true)] {
+        let mut mask = 0;
+        let mut collect = |(peer, remote): &mut (Peer, Remote)| {
+            peer.publish(&[0.125; 2 * FRAMES], None, Callback::default(), None);
+            assert!(remote.process(|_, _, out| out.fill(0.25)).unwrap());
+            // A legacy host reads every plane even on the first return.
+            let mut raw = [0.; 32 * FRAMES];
+            peer.pipe.receive(peer.pipe.mix_offset(), &mut raw, false);
+            assert!(raw[FRAMES..30 * FRAMES].iter().all(|&x| x == 0.));
+            if legacy {
+                // Emulate the flags a legacy client publishes after writing.
+                peer.pipe.put(CLIENT_FLAGS, OWNER_EVENT);
+            }
+            let capture = Some(Capture {
+                samples: &mut mix,
+                channel_mask: &mut mask,
+            });
+            let mut out = [0.; 2 * FRAMES];
+            if peer.to_input {
+                assert!(!peer.collect_input(Instant::now(), &mut out, capture, None, true));
+            } else {
+                assert!(!peer.collect(Instant::now(), &mut out, capture, None));
+            }
+        };
+        if include_first {
+            collect(&mut first);
+        }
+        collect(&mut second);
+        let expected = if legacy {
+            u32::MAX
+        } else {
+            0xc000_0000 | u32::from(include_first)
+        };
+        assert_eq!(mask, expected);
+        for (i, lane) in mix.as_chunks::<FRAMES>().0.iter().enumerate() {
+            let sample = match i {
+                0 if include_first => 0.125,
+                31 if include_first => 0.5,
+                30 | 31 => 0.25,
+                _ => 0.,
+            };
+            assert_eq!(lane, &[sample; FRAMES]);
+        }
+    }
 }
 
 #[test]
@@ -393,18 +519,18 @@ fn routed_silent_capture_clears_previous_owner_without_losing_speakers() {
         assert_ne!(peer.pipe.get(CLIENT_FLAGS) & SILENT_CAPTURE, 0);
         // A host without SILENT_CAPTURE support reads the bank regardless.
         assert!((first..first + mix.len()).all(|i| peer.pipe.get(i) == 0));
-        let mut active = false;
+        let mut mask = 0;
         let mut output = [0.; 32 * BLOCK_FRAMES];
         assert!(!peer.collect(
             Instant::now(),
             &mut output,
             Some(Capture {
                 samples: &mut mix,
-                active: &mut active,
+                channel_mask: &mut mask,
             }),
             None,
         ));
-        assert!(!active);
+        assert_eq!(mask, 0);
         assert!(mix.iter().all(|&x| x == 0.125));
         assert!(output[..BLOCK_FRAMES].iter().all(|&x| x == 0.25));
         client.pause();
@@ -1331,13 +1457,14 @@ fn pause_discards_only_unprocessed_returns() {
             // The destination already contains another client's contribution.
             let mut out = vec![0.125; input.len()];
             let mut mix = out.clone();
+            let mut mask = u32::MAX;
             let mut looping = vec![0.125; loop_in.len()];
             let missed = peer.collect(
                 Instant::now(),
                 &mut out,
                 Some(Capture {
                     samples: &mut mix,
-                    active: &mut true,
+                    channel_mask: &mut mask,
                 }),
                 Some(&mut looping),
             );
@@ -1412,6 +1539,7 @@ fn supported_sizes_and_rates() {
 fn missed_returns_exclude_paused_and_reject_stale_audio() {
     let mut peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
     let mut out = [0.; 128];
+    let mut mix = [0.; 32 * 64];
     for (claim, finish, miss) in [
         (0, false, false),
         (1, false, true),
@@ -1423,11 +1551,21 @@ fn missed_returns_exclude_paused_and_reject_stale_audio() {
         peer.publish(&[0.; 128], None, Callback::default(), None);
         if finish {
             peer.pipe.send(peer.pipe.output_offset(), &[0.5; 128]);
+            peer.pipe.send(peer.pipe.mix_offset(), &[0.25; 64]);
+            peer.pipe
+                .put(CLIENT_FLAGS, HAS_CAPTURE_MASK | (1 << CAPTURE_MASK_SHIFT));
             peer.pipe.put(FINISHED, peer.sequence);
         }
-        assert_eq!(peer.collect(Instant::now(), &mut out, None, None), miss);
+        let mut mask = 0;
+        let capture = Some(Capture {
+            samples: &mut mix,
+            channel_mask: &mut mask,
+        });
+        assert_eq!(peer.collect(Instant::now(), &mut out, capture, None), miss);
+        assert_eq!(mask, u32::from(finish && !miss));
     }
     assert_eq!(out, [0.5; 128]);
+    assert_eq!(mix[0], 0.25);
 }
 
 #[test]

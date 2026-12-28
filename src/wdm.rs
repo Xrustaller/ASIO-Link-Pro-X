@@ -83,6 +83,13 @@ pub struct Monitor {
     pub mismatched_hz: [Option<u32>; 16],
 }
 
+/// Planar sum of completed client returns. Only marked channels are valid.
+#[derive(Clone, Copy)]
+pub struct SharedCapture<'a> {
+    pub samples: &'a [f64],
+    pub channel_mask: u32,
+}
+
 pub struct Bus {
     monitor: Monitor,
     clock_reset: bool,
@@ -517,11 +524,26 @@ impl Bus {
         timestamp: u64,
         send: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<Outcome, &'static str> {
+        let shared = shared.map(|samples| SharedCapture {
+            samples,
+            channel_mask: u32::MAX,
+        });
+        self.write_masked(host, driver, shared, timestamp, send)
+    }
+
+    pub fn write_masked(
+        &mut self,
+        host: &[f64],
+        driver: &[f64],
+        shared: Option<SharedCapture<'_>>,
+        timestamp: u64,
+        send: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<Outcome, &'static str> {
         let frames = self.frames;
         let devices = self.packet.devices;
         let channels_per_device = 32 / devices;
         self.capture_peaks.fill(0.);
-        if shared.is_some_and(|s| s.len() != 32 * frames) {
+        if shared.is_some_and(|s| s.samples.len() != 32 * frames) {
             return Err("Invalid shared capture size");
         }
         // A shared session must keep negotiating MIX formats even if every
@@ -541,13 +563,7 @@ impl Bus {
             return Ok(Outcome::Deferred);
         }
         let second_bank = self.render_capture(host, driver)?;
-        // Matrix rendering clears holes. A peer can still supply any of the 32
-        // lanes, independently of this profile's local routes.
-        let routed = if shared.is_some() {
-            u32::MAX
-        } else {
-            self.routing.mix_mask
-        };
+        let routed = self.routing.mix_mask | shared.map_or(0, |s| s.channel_mask);
         // The native driver can only consume channels with a negotiated format.
         // Keep sending packets even when every endpoint is idle.
         let mut prepared = [0; 16];
@@ -669,33 +685,44 @@ impl Bus {
     fn mix_capture(
         &mut self,
         channels: std::ops::Range<usize>,
-        shared: Option<&[f64]>,
+        shared: Option<SharedCapture<'_>>,
         routed: u32,
         second_bank: bool,
     ) {
         let frames = self.frames;
+        let add_silence = self.shared || shared.is_some();
         for channel in channels {
             if routed & (1 << channel) == 0 {
                 continue;
             }
             let start = channel * frames;
             let lane = &mut self.capture[start..start + frames];
-            let mut peak = 0.0_f64;
             let extra = second_bank.then(|| &self.scratch[start..start + frames]);
-            for (i, x) in lane.iter_mut().enumerate() {
-                // Adding the empty bank's +0.0 also normalizes negative zero.
-                let mixed = *x + extra.map_or(0., |s| s[i]);
-                let sample = match shared {
-                    Some(s) => mixed + s[start + i],
-                    None if self.shared => mixed + 0., // preserve the sign of a formerly silent sum
-                    None => mixed,
-                };
-                peak = peak.max(sample.abs());
-                *x = crate::pcm::limit(sample);
-            }
-            self.capture_peaks[channel] = peak as f32;
+            let peer = shared
+                .filter(|s| s.channel_mask & (1 << channel) != 0)
+                .map(|s| &s.samples[start..start + frames]);
+            // Select the source planes once per channel. Adding an empty
+            // bank's +0.0 still matters for signed zero.
+            self.capture_peaks[channel] = match (extra, peer) {
+                (Some(b), Some(p)) => mix_lane(lane, |i, a| a + b[i] + p[i]),
+                (Some(b), None) if add_silence => mix_lane(lane, |i, a| a + b[i] + 0.),
+                (Some(b), None) => mix_lane(lane, |i, a| a + b[i]),
+                (None, Some(p)) => mix_lane(lane, |i, a| a + 0. + p[i]),
+                (None, None) => mix_lane(lane, |_, a| a + 0.),
+            };
         }
     }
+}
+
+#[inline]
+fn mix_lane(lane: &mut [f64], sum: impl Fn(usize, f64) -> f64) -> f32 {
+    let mut peak = 0.0_f64;
+    for (i, x) in lane.iter_mut().enumerate() {
+        let sample = sum(i, *x);
+        peak = peak.max(sample.abs());
+        *x = crate::pcm::limit(sample);
+    }
+    peak as f32
 }
 
 #[cfg(test)]
