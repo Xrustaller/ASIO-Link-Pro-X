@@ -770,6 +770,228 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
 }
 
 #[test]
+fn mix_only_refresh_requeries_formats_without_clearing_write_errors() {
+    let mut bus = mic_bus(false);
+    transfer(&mut bus, Direction::Read, |buffer| mix_reply(buffer, 48000));
+    transfer(&mut bus, Direction::Write, |buffer| {
+        buffer[FORMAT_CHANGED] = 1;
+        mix_reply(buffer, 48000)
+    });
+    assert_eq!(
+        transfer(&mut bus, Direction::Read, |_| unreachable!()),
+        Outcome::Deferred
+    );
+    assert_eq!(
+        transfer(&mut bus, Direction::Write, reported),
+        Outcome::Reported(1)
+    );
+
+    // The format notice and failed write reached the same service poll.
+    assert!(bus.take_clock_reset());
+    bus.refresh_formats();
+    assert!(bus.has_transfer_errors());
+    assert_eq!(bus.monitor().streams[1][1].code, 0x80000066);
+    let query = transfer(&mut bus, Direction::Read, |buffer| {
+        assert_eq!((buffer[8], buffer[12], buffer[16]), (0, 0, 2));
+        pcm_reply(buffer, 16, 2)
+    });
+    assert_eq!(query, Outcome::Complete);
+    assert!(bus.has_transfer_errors());
+
+    // MIX 02 changed from packed PCM24 to PCM16. Only this successful
+    // write can clear the pending write fault.
+    let mut out = [0.; 128];
+    out[16] = 1.;
+    bus.write(&[0.; 128], &out, 1, |buffer| {
+        assert_eq!(buffer[REQUEST_FORMATS + FORMAT_BYTES + 14], 16);
+        assert_eq!(&buffer[HEADER + 32..HEADER + 34], &i16::MAX.to_le_bytes());
+        pcm_reply(buffer, 16, 2)
+    })
+    .unwrap();
+    assert!(!bus.has_transfer_errors());
+    assert_eq!(bus.monitor().failed_writes, 1);
+    assert_eq!(
+        transfer(&mut bus, Direction::Read, |_| unreachable!()),
+        Outcome::Deferred
+    );
+}
+
+#[test]
+fn mix_only_requeries_format_before_first_pulse_on_reconnect() {
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let (devices, lanes) = layout.settings();
+        let devices = devices as usize;
+        let lanes = lanes as usize;
+        let mut bus = mic_bus_for(false, layout);
+        for bits in [24, 16, 32] {
+            let query = transfer(&mut bus, Direction::Read, |buffer| {
+                assert_eq!((buffer[8], buffer[12], buffer[16]), (0, 0, 2));
+                assert!(buffer[REQUEST_FORMATS..STATUS].iter().all(|&b| b == 0));
+                assert!(buffer[SPEAKER_FORMATS..].iter().all(|&b| b == 0));
+                pcm_reply_bits(buffer, devices, devices, bits)
+            });
+            assert_eq!(query, Outcome::Complete);
+            let mut out = [0.; 128];
+            out[16] = 1.;
+            bus.write(&[0.; 128], &out, 1, |buffer| {
+                // DRIVER OUT 5 -> MIX lane 3, either the second stereo pair
+                // or the third interleaved sample in the first 8-channel group.
+                let width = usize::from(bits / 8);
+                let device = 2 / lanes;
+                let offset = HEADER + device * lanes * 4 * 4 + (2 % lanes) * width;
+                assert_eq!(buffer[REQUEST_FORMATS + device * FORMAT_BYTES + 14], bits);
+                assert_eq!(
+                    &buffer[offset..offset + width],
+                    &[0xff, 0xff, 0xff, 0x7f][4 - width..]
+                );
+                pcm_reply_bits(buffer, devices, devices, bits)
+            })
+            .unwrap();
+            assert_eq!(bus.capture_samples()[8], 1.);
+            assert_eq!(bus.capture_peaks()[2], 1.);
+            assert_eq!(
+                transfer(&mut bus, Direction::Read, |_| unreachable!()),
+                Outcome::Deferred
+            );
+            bus.reset_transport();
+            assert!(bus.capture_samples().iter().all(|&s| s == 0.));
+            assert_eq!(bus.capture_peaks(), &[0.; 32]);
+        }
+    }
+}
+
+#[test]
+fn failed_query_after_reconnect_cannot_reuse_the_old_mix_format() {
+    let mut bus = mic_bus(false);
+    transfer(&mut bus, Direction::Read, |buffer| mix_reply(buffer, 48000));
+    bus.reset_transport();
+    assert!(!bus.has_transfer_errors());
+    assert_eq!(
+        transfer(&mut bus, Direction::Read, |_| None),
+        Outcome::Failed
+    );
+    assert!(bus.has_transfer_errors());
+    assert!(!bus.disconnected());
+
+    // The failed query did not establish the new port's bit depth. Send
+    // silence until a successful response advertises its PCM format.
+    let mut out = [0.; 128];
+    out[16] = 1.;
+    bus.write(&[0.; 128], &out, 1, |buffer| {
+        assert!(buffer[REQUEST_FORMATS..STATUS].iter().all(|&b| b == 0));
+        assert!(buffer[HEADER..].iter().all(|&b| b == 0));
+        pcm_reply(buffer, 16, 2)
+    })
+    .unwrap();
+    assert!(bus.has_transfer_errors());
+    assert_eq!(
+        transfer(&mut bus, Direction::Read, |_| unreachable!()),
+        Outcome::Deferred
+    );
+    bus.write(&[0.; 128], &out, 2, |buffer| {
+        assert_eq!(&buffer[HEADER + 32..HEADER + 34], &i16::MAX.to_le_bytes());
+        pcm_reply(buffer, 16, 2)
+    })
+    .unwrap();
+    assert!(!bus.has_transfer_errors());
+}
+
+#[test]
+fn reconnect_clears_live_state_but_keeps_session_totals_and_clock_settings() {
+    let mut bus = mic_bus(false);
+    bus.shared_speakers(true);
+    bus.strict_clock = true;
+    let mut profile = empty_profile();
+    profile.set_wdm_delay(2, 0, 1.).unwrap();
+    profile.set_wdm_delay(3, 0, 2.).unwrap();
+    bus.set_delays(Delays::prepare(&profile, 48000).unwrap())
+        .unwrap();
+
+    for direction in [Direction::Read, Direction::Write] {
+        transfer(&mut bus, direction, |_| None);
+        transfer(&mut bus, direction, |buffer| {
+            pcm_reply(buffer, 16, 3);
+            buffer[FORMAT_CHANGED] = 1;
+            buffer[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
+            for base in [SPEAKER_FORMATS, MIX_FORMATS] {
+                let rate = base + FORMAT_BYTES + 4;
+                buffer[rate..rate + 4].copy_from_slice(&44100u32.to_le_bytes());
+            }
+            Some(RESPONSE)
+        });
+    }
+    let before = bus.monitor();
+    assert_eq!(bus.speaker_samples()[0], 1.);
+    assert_eq!(before.mismatched_hz[1], Some(44100));
+    assert_eq!(before.mix_mismatched_hz[1], Some(44100));
+    assert!(before.invalid_formats > 0);
+
+    bus.reset_transport();
+    bus.reset_transport();
+    let after = bus.monitor();
+    assert_eq!((after.failed_reads, after.failed_writes), (1, 1));
+    assert_eq!(after.invalid_formats, before.invalid_formats);
+    assert_eq!(after.devices, 16);
+    assert_eq!(after.runs[0].starts, 1);
+    assert_eq!(after.runs[2].silent_runs, 1);
+    assert!(after
+        .runs
+        .iter()
+        .all(|r| !r.running && r.first.is_none() && r.frames == 0));
+    assert!(after
+        .streams
+        .iter()
+        .flatten()
+        .all(|s| s.code == 0 && s.latency_ms(48000., 0.).is_none()));
+    assert_eq!(after.mismatched_hz, [None; 16]);
+    assert_eq!(after.mix_mismatched_hz, [None; 16]);
+    assert!(bus.speaker_samples().iter().all(|&s| s == 0.));
+    assert!(!bus.take_clock_reset());
+
+    transfer(&mut bus, Direction::Read, |buffer| {
+        assert_eq!((buffer[8], buffer[12], buffer[16]), (1, 1, 0));
+        assert_eq!(buffer[0x60], 1);
+        assert_eq!(&buffer[0x20..0x24], &(-48i32).to_le_bytes());
+        buffer[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
+        buffer[FORMAT_CHANGED] = 1;
+        pcm_reply(buffer, 16, 1)
+    });
+    assert!(bus.take_clock_reset());
+    assert_eq!(bus.monitor().runs[0].first, Some(0));
+    assert_eq!(bus.monitor().runs[0].starts, 2);
+    transfer(&mut bus, Direction::Write, |buffer| {
+        assert_eq!(&buffer[0x20..0x24], &96i32.to_le_bytes());
+        pcm_reply(buffer, 16, 1)
+    });
+}
+
+#[test]
+fn reconnect_starts_a_fresh_failure_window_in_both_directions() {
+    let mut bus = mic_bus(true);
+    for _ in 0..24_000 {
+        transfer(&mut bus, Direction::Read, |_| None);
+        transfer(&mut bus, Direction::Write, reported);
+    }
+    assert!(bus.disconnected());
+    bus.reset_transport();
+    assert!(!bus.disconnected());
+    assert!(!bus.has_transfer_errors());
+    transfer(&mut bus, Direction::Read, |_| None);
+    transfer(&mut bus, Direction::Write, reported);
+    assert!(bus.has_transfer_errors());
+    assert!(!bus.disconnected());
+    assert_eq!(bus.monitor().failed_reads, 24_001);
+    assert_eq!(bus.monitor().failed_writes, 24_001);
+    transfer(&mut bus, Direction::Read, |_| Some(RESPONSE));
+    assert!(bus.has_transfer_errors());
+    transfer(&mut bus, Direction::Write, |_| Some(RESPONSE));
+    assert!(!bus.has_transfer_errors());
+}
+
+#[test]
 fn mix_only_delivers_the_first_pulse_when_routes_resume_after_idle() {
     for layout in [
         LegacyDeviceLayout::SixteenStereo,

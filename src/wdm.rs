@@ -239,6 +239,36 @@ impl Bus {
         self.shared = enabled;
     }
 
+    /// Ask for current formats on the next block, including in MIX-only mode.
+    /// A Windows endpoint changing format does not reset the ASIO clock.
+    pub fn refresh_formats(&mut self) {
+        self.negotiated = false;
+    }
+
+    /// Begin a fresh WDM connection with the same layout and ASIO format.
+    /// Keep routes, delays and session totals. Even MIX-only needs a new
+    /// format query before it can encode the first block for this driver.
+    pub fn reset_transport(&mut self) {
+        self.negotiated = false;
+        self.clock_reset = false;
+        self.failed_frames = [0; 2];
+        self.mix_formats.fill([0; FORMAT_BYTES]);
+        self.packet.clear();
+        self.speakers.fill(0.);
+        self.capture.fill(0.);
+        self.capture_peaks.fill(0.);
+        self.scratch.fill(0.);
+
+        self.monitor.streams.fill([StreamStatus::default(); 16]);
+        self.monitor.mismatched_hz.fill(None);
+        self.monitor.mix_mismatched_hz.fill(None);
+        for run in &mut self.monitor.runs[..self.monitor.devices] {
+            run.observe(false, &[], self.frames);
+            run.frames = 0;
+            run.first = None;
+        }
+    }
+
     fn request(
         &mut self,
         write: bool,
@@ -418,6 +448,11 @@ impl Bus {
             }
         }
         Ok(outcome)
+    }
+
+    /// Either direction has an unresolved transfer failure, even a transient one.
+    pub fn has_transfer_errors(&self) -> bool {
+        self.failed_frames != [0, 0]
     }
 
     /// A stopped endpoint or a sample-rate mismatch is not a broken transport.

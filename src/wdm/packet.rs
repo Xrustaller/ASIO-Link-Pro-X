@@ -88,6 +88,10 @@ impl Packet {
         &self.bytes
     }
 
+    pub(super) fn clear(&mut self) {
+        self.bytes.fill(0);
+    }
+
     pub fn audio(&mut self) -> &mut [u8] {
         &mut self.bytes[HEADER..]
     }
