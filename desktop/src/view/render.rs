@@ -99,6 +99,63 @@ fn compact_fonts_keep_their_device_height() {
         }
     }
 }
+// A conservative logical bounding box only. The DC still applies the exact
+// (possibly disjoint) clip to all primitives that survive this cheap test.
+#[derive(Clone, Copy)]
+struct Clip(Option<RECT>);
+
+impl Clip {
+    unsafe fn read(dc: HDC, l: Layout) -> Self {
+        let mut r = RECT::default();
+        if GetClipBox(dc, &mut r) == RGN_ERROR
+            || r.left >= r.right
+            || r.top >= r.bottom
+            || (r.left <= 0 && r.top <= 0 && r.right >= l.w && r.bottom >= l.h)
+        {
+            return Self(None);
+        }
+        // Guard rounding between logical and physical pixel coordinates.
+        r.left -= 2;
+        r.top -= 2;
+        r.right += 2;
+        r.bottom += 2;
+        Self(Some(r))
+    }
+
+    fn row(self, y: i32, z: i32) -> bool {
+        self.0.is_none_or(|r| r.top < z && r.bottom > y)
+    }
+
+    fn wire(self, (x, y): Pt, (u, v): Pt) -> bool {
+        // Selected endpoints have radius five and a second line one pixel to the right.
+        self.0.is_none_or(|r| {
+            x.min(u) - 6 < r.right
+                && x.max(u) + 6 >= r.left
+                && y.min(v) - 6 < r.bottom
+                && y.max(v) + 6 >= r.top
+        })
+    }
+}
+
+#[test]
+fn clip_keeps_crossings_and_selected_endpoints_near_an_edge() {
+    let clip = Clip(Some(RECT {
+        left: 100,
+        top: 100,
+        right: 120,
+        bottom: 120,
+    }));
+    assert!(clip.row(95, 101));
+    assert!(!clip.row(120, 144));
+    assert!(clip.wire((20, 200), (200, 20)));
+    assert!(clip.wire((95, 95), (32, 32)));
+    assert!(!clip.wire((30, 104), (91, 135)));
+    assert!(!clip.wire((112, 130), (55, 188)));
+    let full = Clip(None);
+    assert!(full.row(0, 40));
+    assert!(full.wire((0, 0), (12, 14)));
+}
+
 pub(crate) unsafe fn draw_frame(dc: HDC, l: Layout, a: &App, meters_only: bool, height: i32) {
     let now = std::time::Instant::now();
     let saved = SaveDC(dc);
@@ -109,14 +166,15 @@ pub(crate) unsafe fn draw_frame(dc: HDC, l: Layout, a: &App, meters_only: bool, 
     if !meters_only {
         draw_header(&mut d, l, a);
     }
-    draw_channels(&mut d, l, a, now, meters_only);
+    let clip = Clip::read(dc, l);
+    draw_channels(&mut d, l, a, now, meters_only, clip);
     if !meters_only {
         let recorder = recording(a);
         draw_controls(&mut d, l, a, recorder);
         draw_footer(&mut d, l, a, recorder);
     }
     // Keep routes and the drag preview above all labels and controls.
-    draw_routes(&mut d, l, a);
+    draw_routes(&mut d, l, a, clip);
     draw_channel_hint(&mut d, l, a, now);
 }
 
@@ -223,11 +281,15 @@ unsafe fn draw_channels(
     a: &App,
     now: std::time::Instant,
     meters_only: bool,
+    clip: Clip,
 ) {
     let (dc, w) = (d.dc, l.w);
     let mut labels = Vec::with_capacity(Layout::rows(a).map(|g| usize::from(a.count(g))).sum());
     for g in Layout::rows(a) {
         let (y, z) = l.row(g, a);
+        if !clip.row(y, z) {
+            continue;
+        }
         let compact = Layout::compact(g, z - y);
         let channels = l.channel_row(g, a);
         let c = if matches!(g, 4 | 5) {
@@ -395,6 +457,9 @@ unsafe fn draw_channels(
     let _ = SetBkColor(dc, color(0x111923));
     for g in Layout::rows(a) {
         let (y, z) = l.row(g, a);
+        if !clip.row(y, z) {
+            continue;
+        }
         let area = if matches!(g, WINDOWS_IN | WINDOWS_OUT) {
             (29, y, WINDOWS_LABEL_END, z)
         } else {
@@ -667,7 +732,7 @@ unsafe fn draw_footer(d: &mut Canvas, l: Layout, a: &App, recorder: Recording) {
     d.label((17, h - 44, right - 153, h), &status, status_ink, 0, false);
     d.label((right - 145, h - 44, right, h), state, ink, 1, true);
 }
-unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
+unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App, clip: Clip) {
     let w = l.w;
     let grid = layout::RoutingGrid::new(l, a);
     if a.flow {
@@ -715,6 +780,9 @@ unsafe fn draw_routes(d: &mut Canvas, l: Layout, a: &App) {
             let Some([t, u]) = grid.endpoints(r) else {
                 continue;
             };
+            if !clip.wire(t, u) {
+                continue;
+            }
             if Some(r) == a.selected {
                 selected = Some((r, t, u));
             } else {
