@@ -374,6 +374,162 @@ fn sparse_mix_combines_both_banks_and_clears_the_previous_peer_return() {
 }
 
 #[test]
+fn mix_sums_each_local_bank_before_adding_the_masked_return() {
+    use asio_link_core::oas::Route;
+
+    const FRAMES: usize = 5;
+    let host = [0.5, -0., -0.5, f64::NAN, 1.5];
+    // At 2^53 a quarter sample rounds away. The large pair must cancel
+    // inside HOST OUT before the half-gain HOST IN contribution is added.
+    let large = (1_u64 << 53) as f64;
+    let driver = [
+        [0., -0., 0.75, f64::INFINITY, 0.75],
+        [large, -0., 0., 0., 0.],
+        [-large, -0., 0., 0., 0.],
+    ];
+    let mut peer = [f64::NAN; 32 * FRAMES];
+    peer[..FRAMES].copy_from_slice(&[0.125, 0., 0.25, 0., -0.25]);
+    let mut profile = empty_profile();
+    for (bank, row, column, level) in [
+        (0, 0, 0, 128),
+        (1, 0, 0, 256),
+        (0, 7, 0, 256),
+        (1, 8, 0, 256),
+        (1, 31, 31, 256), // No such source in the supplied block.
+    ] {
+        profile
+            .set(Route {
+                group: 3,
+                bank,
+                row,
+                column,
+                level,
+            })
+            .unwrap();
+    }
+    let mut bus = Bus::new(
+        LegacyDeviceLayout::SixteenStereo,
+        &profile,
+        FRAMES,
+        48000,
+        32,
+    )
+    .unwrap();
+    bus.use_native_packets();
+    let reply = |packet: &mut [u8]| pcm_reply(packet, 16, 16);
+    bus.read(&mut [], &mut [], 0, reply).unwrap();
+    for fan_in in [false, true] {
+        if fan_in {
+            for column in [1, 2] {
+                profile
+                    .set(Route {
+                        group: 3,
+                        bank: 1,
+                        row: 0,
+                        column,
+                        level: 256,
+                    })
+                    .unwrap();
+            }
+            bus.swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
+                .unwrap();
+        }
+        for enabled in [false, true] {
+            let shared = enabled.then_some(SharedCapture {
+                samples: &peer,
+                channel_mask: 1,
+            });
+            let result = bus
+                .write_masked(&host, driver.as_flattened(), shared, 1, reply)
+                .unwrap();
+            assert_eq!(result, Outcome::Complete);
+            let mut expected = [[0.0_f64; FRAMES]; 32];
+            expected[0] = if enabled {
+                [0.375, 0., 0.75, 0., 1.]
+            } else {
+                [0.25, -0., 0.5, 0., 1.]
+            };
+            expected[7] = [0.5, 0., -0.5, 0., 1.];
+            expected[8] = [0., 0., 0.75, 1., 0.75];
+            let mut peaks = [0.0_f32; 32];
+            peaks[0] = if enabled { 1.25 } else { 1.5 };
+            peaks[7] = 1.5;
+            peaks[8] = f32::INFINITY;
+            assert_eq!(bus.capture_peaks(), &peaks);
+            for (lane, samples) in bus
+                .capture_samples()
+                .as_chunks::<FRAMES>()
+                .0
+                .iter()
+                .zip(expected)
+            {
+                assert_eq!(lane.map(f64::to_bits), samples.map(f64::to_bits));
+            }
+        }
+        // A muted group keeps its routes and must keep negotiating MIX.
+        // Restoring unity must deliver the very first block again.
+        let mut muted = profile.bytes().to_vec();
+        let gain = 2 * RECORD_BYTES + asio_link_core::oas::GROUP_GAIN;
+        muted[gain..gain + 4].fill(0);
+        let muted = asio_link_core::oas::Profile::parse(muted).unwrap();
+        let mut routes = Routing::prepare(&muted, 48000).unwrap();
+        bus.swap_routing(&mut routes).unwrap();
+        let result = bus.write(&host, driver.as_flattened(), 2, reply).unwrap();
+        assert_eq!(result, Outcome::Complete);
+        assert!(bus.capture_samples().iter().all(|&x| x == 0.));
+        assert_eq!(bus.capture_peaks(), &[0.; 32]);
+        bus.swap_routing(&mut routes).unwrap();
+        bus.write(&host, driver.as_flattened(), 3, reply).unwrap();
+        assert_eq!(bus.capture_samples()[0], 0.25);
+    }
+}
+
+#[test]
+fn shortening_the_host_out_mix_never_reuses_old_samples() {
+    use asio_link_core::oas::Route;
+
+    let mut bus = Bus::new(
+        LegacyDeviceLayout::FourEightChannel,
+        &empty_profile(),
+        2,
+        48000,
+        32,
+    )
+    .unwrap();
+    bus.use_native_packets();
+    let reply = |packet: &mut [u8]| pcm_reply(packet, 4, 4);
+    bus.read(&mut [], &mut [], 0, reply).unwrap();
+
+    // Both banks need the last MIX channel at first. After the change,
+    // HOST IN still feeds it, but the HOST OUT scratch ends at channel 1.
+    for destination in [31, 0] {
+        let mut profile = empty_profile();
+        for (bank, row, level) in [(0, 31, 256), (1, destination, 128)] {
+            profile
+                .set(Route {
+                    group: 3,
+                    bank,
+                    row,
+                    column: 0,
+                    level,
+                })
+                .unwrap();
+        }
+        bus.swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
+            .unwrap();
+        bus.write(&[0.25, 0.], &[1., -1.], 1, reply).unwrap();
+        let last = if destination == 31 {
+            [0.75, -0.5]
+        } else {
+            [0.25, 0.]
+        };
+        assert_eq!(&bus.capture_samples()[62..], &last);
+        assert_eq!(bus.capture_peaks()[31], last[0] as f32);
+    }
+    assert_eq!(&bus.capture_samples()[..2], &[0.5, -0.5]);
+}
+
+#[test]
 fn single_bank_mix_matches_two_banks_through_route_and_format_changes() {
     use asio_link_core::oas::Route;
 
@@ -411,8 +567,8 @@ fn single_bank_mix_matches_two_banks_through_route_and_format_changes() {
             }
             bus.swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
                 .unwrap();
-            // Source 32 is absent. Its routes force both matrices to render
-            // without contributing a sample to the reference sum.
+            // Source 32 is absent. Non-unity routes force both matrices to
+            // render without contributing a sample to the reference sum.
             for bank in 0..2 {
                 profile
                     .set(Route {
@@ -420,7 +576,7 @@ fn single_bank_mix_matches_two_banks_through_route_and_format_changes() {
                         bank,
                         row: 31,
                         column: 31,
-                        level: 256,
+                        level: 128,
                     })
                     .unwrap();
             }

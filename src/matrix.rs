@@ -107,6 +107,22 @@ impl Matrix {
         mask
     }
 
+    /// One unity source per destination can be borrowed directly by WDM.
+    /// A gain or a second contribution needs the ordered matrix sum.
+    pub(crate) fn direct_sources32(&self) -> Option<[Option<u8>; 32]> {
+        let mut sources = [None; 32];
+        for &(src, dst, gain) in &self.connections {
+            if dst >= sources.len() {
+                break;
+            }
+            if gain != 1. || sources[dst].is_some() {
+                return None;
+            }
+            sources[dst] = Some(u8::try_from(src).ok()?);
+        }
+        Some(sources)
+    }
+
     // OAS has 64 sources. Keep the public Matrix API valid for arbitrary
     // source indices without allocating scratch space on the audio thread.
     fn already_metered(&self, seen: u64, source_channel: usize, route_index: usize) -> bool {

@@ -156,6 +156,15 @@ impl Delays {
     }
 }
 
+/// With both banks active HOST IN goes into MIX first. HOST OUT can be
+/// borrowed directly unless it needs gain or a separate ordered sum.
+enum CapturePlan {
+    HostInOnly,
+    HostOutOnly,
+    DirectOutputs([Option<u8>; 32]),
+    RenderedOutputs(usize),
+}
+
 /// Compiled without touching the live packet or its negotiated formats.
 pub struct Routing {
     delays: Delays,
@@ -164,13 +173,24 @@ pub struct Routing {
     from_host: Matrix,
     from_driver: Matrix,
     mix_mask: u32,
+    capture_plan: CapturePlan,
 }
 
 impl Routing {
     pub fn prepare(profile: &Profile, rate: u32) -> Result<Self, &'static str> {
         let from_host = Matrix::from_profile(profile, 3, 0, true)?;
         let from_driver = Matrix::from_profile(profile, 3, 1, true)?;
+        let capture_plan = if from_host.is_empty() {
+            CapturePlan::HostOutOnly
+        } else if from_driver.is_empty() {
+            CapturePlan::HostInOnly
+        } else if let Some(sources) = from_driver.direct_sources32() {
+            CapturePlan::DirectOutputs(sources)
+        } else {
+            CapturePlan::RenderedOutputs(from_driver.destination_count().min(32))
+        };
         Ok(Self {
+            capture_plan,
             delays: Delays::prepare(profile, rate)?,
             to_host: Matrix::from_profile(profile, 2, 0, false)?,
             to_driver: Matrix::from_profile(profile, 2, 1, false)?,
@@ -562,7 +582,7 @@ impl Bus {
             self.monitor.mix_mismatched_hz.fill(None);
             return Ok(Outcome::Deferred);
         }
-        let second_bank = self.render_capture(host, driver)?;
+        self.render_capture(host, driver)?;
         let routed = self.routing.mix_mask | shared.map_or(0, |s| s.channel_mask);
         // The native driver can only consume channels with a negotiated format.
         // Keep sending packets even when every endpoint is idle.
@@ -583,7 +603,7 @@ impl Bus {
                 first_channel..first_channel + *channels,
                 shared,
                 routed,
-                second_bank,
+                driver,
             );
             let Some(stream_format) = device else {
                 self.packet.set_mix_format(i, &[0; FORMAT_BYTES]);
@@ -628,7 +648,7 @@ impl Bus {
                     i * channels_per_device + channels..(i + 1) * channels_per_device,
                     shared,
                     routed,
-                    second_bank,
+                    driver,
                 );
             }
             self.capture_peaks.fill(0.);
@@ -643,7 +663,7 @@ impl Bus {
                         i * channels_per_device + channels..i * channels_per_device + delivered,
                         shared,
                         routed,
-                        second_bank,
+                        driver,
                     );
                 }
                 self.capture_peaks
@@ -657,29 +677,29 @@ impl Bus {
         Ok(outcome)
     }
 
-    /// Render straight into the MIX buffer when only one bank contributes.
-    /// Only a two-bank mix may read scratch, which also holds SPEAKERS data.
-    fn render_capture(&mut self, host: &[f64], driver: &[f64]) -> Result<bool, &'static str> {
+    fn render_capture(&mut self, host: &[f64], driver: &[f64]) -> Result<(), &'static str> {
         let frames = self.frames;
         let routing = &self.routing;
-        // Keep the normal render order and validation for incomplete channels.
-        if host.len().is_multiple_of(frames) && driver.len().is_multiple_of(frames) {
-            if routing.from_host.is_empty() {
-                routing
-                    .from_driver
-                    .render(frames, driver, &mut self.capture)?;
-                return Ok(false);
-            }
-            if routing.from_driver.is_empty() {
-                routing.from_host.render(frames, host, &mut self.capture)?;
-                return Ok(false);
-            }
+        // Validate even the unused bank, preserving the original error order.
+        if !host.len().is_multiple_of(frames) || !driver.len().is_multiple_of(frames) {
+            routing.from_host.render(frames, host, &mut self.capture)?;
+            return Err("Partial channel");
         }
-        routing.from_host.render(frames, host, &mut self.capture)?;
-        routing
-            .from_driver
-            .render(frames, driver, &mut self.scratch[..32 * frames])?;
-        Ok(true)
+        let (matrix, samples) = match routing.capture_plan {
+            CapturePlan::HostOutOnly => (&routing.from_driver, driver),
+            _ => (&routing.from_host, host),
+        };
+        // Clear all channels after the last route in one pass.
+        let len = matrix.destination_count().min(32) * frames;
+        let (routed, silence) = self.capture.split_at_mut(len);
+        matrix.render(frames, samples, routed)?;
+        silence.fill(0.);
+        if let CapturePlan::RenderedOutputs(channels) = routing.capture_plan {
+            routing
+                .from_driver
+                .render(frames, driver, &mut self.scratch[..channels * frames])?;
+        }
+        Ok(())
     }
 
     fn mix_capture(
@@ -687,7 +707,7 @@ impl Bus {
         channels: std::ops::Range<usize>,
         shared: Option<SharedCapture<'_>>,
         routed: u32,
-        second_bank: bool,
+        driver: &[f64],
     ) {
         let frames = self.frames;
         let add_silence = self.shared || shared.is_some();
@@ -697,7 +717,17 @@ impl Bus {
             }
             let start = channel * frames;
             let lane = &mut self.capture[start..start + frames];
-            let extra = second_bank.then(|| &self.scratch[start..start + frames]);
+            let extra = match &self.routing.capture_plan {
+                CapturePlan::HostInOnly | CapturePlan::HostOutOnly => None,
+                CapturePlan::DirectOutputs(sources) => sources[channel].and_then(|src| {
+                    let offset = usize::from(src) * frames;
+                    driver.get(offset..offset + frames)
+                }),
+                // Past the rendered prefix, scratch may still hold SPEAKERS.
+                CapturePlan::RenderedOutputs(count) => {
+                    (channel < *count).then(|| &self.scratch[start..start + frames])
+                }
+            };
             let peer = shared
                 .filter(|s| s.channel_mask & (1 << channel) != 0)
                 .map(|s| &s.samples[start..start + frames]);
