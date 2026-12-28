@@ -153,22 +153,46 @@ pub(crate) fn check_tools(model: &mut App, managed: bool) {
 #[test]
 #[ignore = "isolated mock ASIO owner"]
 fn wdm_failure_survives_replacement_and_clean_stop() {
+    use asio_link_host::i18n::{self, Language};
     use asio_link_host::vad::{Fault, RecoveryStatus, TransferWaits};
     let mut model = App::new();
     let mut failed = Live::simulated(model.profile.clone());
     failed.mock().silence().unwrap();
     assert!(failed.tick(&model.profile));
+    // A synchronous stall can precede any pending I/O or transfer error.
+    failed.activity.wdm_waits = Some(TransferWaits {
+        max_submit_us: 9217,
+        slow_transfers: 3,
+        ..Default::default()
+    });
+    assert!(WdmSummary::failure(&failed).is_some());
     failed.activity.wdm_waits = Some(TransferWaits {
         pending: 23,
         timeouts: 7,
         cancel_requests: 7,
         retired: 1,
+        max_submit_us: 9217,
+        slow_transfers: 3,
+        guarded: true,
     });
     failed.activity.timing.max_wdm_read = 22654;
     failed.activity.timing.max_wdm_write = 177;
     failed.activity.wdm.as_mut().unwrap().failed_reads = 7;
     model.live = Some(failed);
     let active = asio_status(&model);
+    let language = i18n::language();
+    let labels = [
+        ("ru", "9217 мкс", "WDM в отдельном потоке"),
+        ("en", "9217 µs", "Separate WDM thread"),
+    ];
+    for (code, time, isolation) in labels {
+        i18n::set_language(Language::from_code(code).unwrap());
+        let report = wdm_diagnostics(&model);
+        assert!(report.contains(time));
+        assert!(report.contains(&local_format!(FMT_WDM_SUBMIT, 9217, 3)));
+        assert!(report.contains(&format!("{isolation} · {}", tr!(ON))));
+    }
+    i18n::set_language(language);
     let session = model.live.as_mut().unwrap();
     session.activity.wdm_recovery = Some(RecoveryStatus {
         reconnecting: true,
@@ -208,6 +232,14 @@ fn wdm_failure_survives_replacement_and_clean_stop() {
     assert_eq!(asio_status(&model), active);
     assert!(!wdm_diagnostics(&model).contains("0x80070005"));
     drop(live::detach(&mut model));
+    for (code, time, isolation) in labels {
+        i18n::set_language(Language::from_code(code).unwrap());
+        let report = wdm_diagnostics(&model);
+        assert!(report.contains(time));
+        assert!(report.contains(&local_format!(FMT_WDM_SUBMIT, 9217, 3)));
+        assert!(!report.contains(isolation));
+    }
+    i18n::set_language(language);
     let saved = wdm_diagnostics(&model);
     assert!(saved.contains(&local_format!(FMT_WDM_RECOVERY, 3, 1)));
     assert!(saved.contains(&local_format!(FMT_WDM_WAITS, 23, 7, 7, 1)));
@@ -224,12 +256,16 @@ fn wdm_failure_survives_replacement_and_clean_stop() {
     assert!(current.tick(&model.profile));
     current.activity.wdm_waits = Some(TransferWaits {
         pending: 18,
+        max_submit_us: 17,
         ..Default::default()
     });
     let report = wdm_diagnostics(&model);
     assert!(report.starts_with(&saved));
     assert!(report.contains(tr!(WDM_CURRENT_SESSION)));
     assert!(report.contains(&local_format!(FMT_WDM_WAITS, 18, 0, 0, 0)));
+    assert!(report.contains(&local_format!(FMT_WDM_SUBMIT, 17, 0)));
+    assert_eq!(report.matches(tr!(WDM_ISOLATION)).count(), 1);
+    assert!(report.contains(&format!("{} · {}", tr!(WDM_ISOLATION), tr!(OFF))));
     drop(live::detach(&mut model));
     assert_eq!(wdm_diagnostics(&model), saved);
 }

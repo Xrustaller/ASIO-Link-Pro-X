@@ -45,12 +45,23 @@ fn with_stereo_frames<const KIND: i32, R>(
     frames: usize,
     run: impl FnOnce(&Standalone, &Device) -> R,
 ) -> R {
+    let link = wdm.then(|| MemoryPort::link(48000, frames).unwrap());
+    with_stereo_link::<KIND, _>(width, usage, link, frames, run)
+}
+
+fn with_stereo_link<const KIND: i32, R>(
+    width: usize,
+    usage: BufferUse,
+    link: Option<vad::Link>,
+    frames: usize,
+    run: impl FnOnce(&Standalone, &Device) -> R,
+) -> R {
     let (table, device) = simulated_device(48000, frames);
     let mut table = Box::new(*table);
     table[asio_slot::GET_CHANNELS] = stereo as Ptr;
     table[asio_slot::GET_CHANNEL_INFO] = kind::<KIND> as Ptr;
     let mut profile = routes(width);
-    if wdm {
+    if link.is_some() {
         for (group, bank) in [(1, 1), (2, 0), (3, 1)] {
             profile
                 .set(Route {
@@ -73,11 +84,8 @@ fn with_stereo_frames<const KIND: i32, R>(
             }
         }
         let mut bridge = Bridge::new(device.get().cast(), profile, width).unwrap();
-        if wdm {
-            bridge.bind_link(
-                LegacyDeviceLayout::SixteenStereo,
-                MemoryPort::link(48000, frames).unwrap(),
-            );
+        if let Some(link) = link {
+            bridge.bind_link(LegacyDeviceLayout::SixteenStereo, link);
         }
         let stream = Standalone::open_with(bridge, null_mut(), usage).unwrap();
         assert_eq!(
@@ -631,6 +639,116 @@ fn wdm_reconnect_keeps_the_same_daw_and_first_sample() {
                     }
                 }
                 assert!(resumed, "WDM port did not reopen");
+            });
+        });
+    }
+}
+
+#[test]
+#[ignore = "owns the process-wide simulated ASIO callback"]
+fn guarded_wdm_stall_keeps_the_same_daw() {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+    const FRAMES: usize = 64;
+    const BLOCKS: usize = 64;
+    struct SlowSpeakers {
+        reads: usize,
+        entered: mpsc::Sender<thread::ThreadId>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl vad::Port for SlowSpeakers {
+        fn invoke(
+            &mut self,
+            code: u32,
+            packet: &mut [u8],
+            block: Option<Instant>,
+        ) -> std::result::Result<usize, vad::Fault> {
+            if code == vad::TRANSFER && packet[16] == 0 {
+                self.reads += 1;
+                match self.reads {
+                    // The initial direct call triggers automatic isolation.
+                    1 => thread::sleep(Duration::from_millis(8)),
+                    2 => {
+                        self.entered.send(thread::current().id()).unwrap();
+                        // Only the test can release this call. The timeout
+                        // prevents a broken guard from hanging the suite.
+                        self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            vad::Port::invoke(&mut MemoryPort(48000, FRAMES), code, packet, block)
+        }
+    }
+
+    for embedded in [false, true] {
+        let (entered, worker) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let link = vad::Link::adaptive_probe(Box::new(SlowSpeakers {
+            reads: 0,
+            entered,
+            release,
+        }))
+        .unwrap();
+        with_stereo_link::<19, _>(2, BufferUse::Mixer, Some(link), FRAMES, |stream, device| {
+            stream.update(stereo_with_wdm()).unwrap();
+            let switch = |half| unsafe { ((*device.callback).switch)(half, 1) };
+            switch(0);
+            let waits = stream.poll().unwrap().wdm_waits.unwrap();
+            assert!(waits.guarded && waits.slow_transfers > 0);
+            // A preempted worker may skip a stale request. Wait for an
+            // explicit acknowledgement before attaching the DAW.
+            let mut half = 1;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                switch(half as i32);
+                half ^= 1;
+                if let Ok(id) = worker.recv_timeout(Duration::from_millis(2)) {
+                    assert_ne!(id, thread::current().id());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "WDM worker never entered the port"
+                );
+            }
+            let before = stream.poll().unwrap().wdm.unwrap().failed_reads;
+            with_passthrough_daw(stream, embedded, BLOCKS, |key| {
+                for block in 0..BLOCKS {
+                    // Feed the simulated ASIO buffers directly. The WDM mock
+                    // runs on another thread with independent test signals.
+                    let samples: [f32; FRAMES] =
+                        std::array::from_fn(|i| (block * FRAMES + i + 1) as f32 / 8192.);
+                    let expected = [samples, samples.map(|x| -x)];
+                    for (lane, input) in expected.iter().enumerate() {
+                        let buffer = unsafe { &mut *device.samples[lane][half].get() };
+                        buffer[..FRAMES].copy_from_slice(input);
+                    }
+                    switch(half as i32);
+                    for (lane, input) in expected.iter().enumerate() {
+                        let output = unsafe { &*device.samples[BUS_WIDTH + lane][half].get() };
+                        assert_eq!(
+                            &output[..FRAMES],
+                            input,
+                            "embedded={embedded}, block {block}, lane {lane}"
+                        );
+                    }
+                    half ^= 1;
+                }
+                let (report, deferred) = stream.poll_for_restart(None).unwrap();
+                assert!(!report.reset && deferred.is_none());
+                assert_eq!(stream.peer_status(key), Some(multi::CLAIM_ACTIVE));
+                assert_eq!(
+                    report.daw_progress,
+                    Some((multi::CLAIM_ACTIVE, BLOCKS as u64))
+                );
+                assert_eq!(report.timing.missed, 0);
+                assert_eq!(report.wdm.unwrap().failed_reads, before + BLOCKS as u64);
+                unblock.send(()).expect("blocked transfer timed out");
             });
         });
     }

@@ -174,7 +174,11 @@ impl WdmSummary {
                 || summary.invalid_formats != 0
                 || summary.recovery.is_some()
                 || summary.waits.is_some_and(|waits| {
-                    waits.timeouts != 0 || waits.cancel_requests != 0 || waits.retired != 0
+                    waits.timeouts != 0
+                        || waits.cancel_requests != 0
+                        || waits.retired != 0
+                        || waits.slow_transfers != 0
+                        || waits.guarded
                 })
                 || session.activity.reset_reason == Some(asio_link_host::ResetReason::Wdm)
         })
@@ -184,6 +188,11 @@ impl WdmSummary {
         use asio_link_host::local_format;
         let mut text = local_format!(FMT_WDM_MAXIMUM, self.max_read_us, self.max_write_us);
         if let Some(waits) = self.waits {
+            text.push_str(&local_format!(
+                FMT_WDM_SUBMIT,
+                waits.max_submit_us,
+                waits.slow_transfers
+            ));
             text.push_str(&local_format!(
                 FMT_WDM_WAITS,
                 waits.pending,
@@ -221,13 +230,16 @@ impl WdmSummary {
 }
 
 fn current_wdm(session: &Live) -> Option<String> {
+    use asio_link_host::tr;
     let summary = WdmSummary::read(session)?;
     let stats = session.activity.wdm.as_ref()?;
-    let mut text = format!(
-        "{}\n{}\n",
-        summary.report(),
-        asio_link_host::tr!(WDM_FIRST_SIGNAL)
-    );
+    let mut text = summary.report();
+    // Isolation is a live state. Only the counters belong in a saved report.
+    if let Some(waits) = summary.waits.filter(|_| session.started) {
+        let state = if waits.guarded { tr!(ON) } else { tr!(OFF) };
+        text.push_str(&format!("\n{} · {state}", tr!(WDM_ISOLATION)));
+    }
+    text.push_str(&format!("\n{}\n", tr!(WDM_FIRST_SIGNAL)));
     // Row one carries MIX OUT. Driver errors set the high bit of the status word.
     const MIX_STREAMS: usize = 1;
     const WDM_ERROR: u32 = 1 << 31;

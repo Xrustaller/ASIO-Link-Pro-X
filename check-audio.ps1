@@ -31,6 +31,7 @@ try {
     $isolatedHostTests = @(
         'probe::mixer_tests::windows_stall_cannot_interrupt_the_daw'
         'probe::mixer_tests::wdm_reconnect_keeps_the_same_daw_and_first_sample'
+        'probe::mixer_tests::guarded_wdm_stall_keeps_the_same_daw'
         'media::resample::tests::drift_and_first_impulse'
         'warm::tests::first_sample_after_idle'
     )

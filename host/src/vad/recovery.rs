@@ -49,6 +49,9 @@ impl TransferWaits {
             timeouts: self.timeouts.saturating_add(other.timeouts),
             cancel_requests: self.cancel_requests.saturating_add(other.cancel_requests),
             retired: self.retired.saturating_add(other.retired),
+            max_submit_us: self.max_submit_us.max(other.max_submit_us),
+            slow_transfers: self.slow_transfers.saturating_add(other.slow_transfers),
+            guarded: other.guarded,
         }
     }
 }

@@ -1,5 +1,6 @@
 //! ASIOVADPRO x64, DLL 1800286f0..180029190 and SYS 140001008.
 //! Discovery reads SetupAPI and the service layout. Opening is always explicit.
+mod guard;
 mod pending;
 mod recovery;
 pub(crate) use recovery::Recovery;
@@ -161,6 +162,10 @@ pub struct TransferWaits {
     pub timeouts: u64,
     pub cancel_requests: u64,
     pub retired: u64,
+    /// Time inside DeviceIoControl before success, failure or ERROR_IO_PENDING.
+    pub max_submit_us: u64,
+    pub slow_transfers: u64,
+    pub guarded: bool,
 }
 
 /// Per ASIO session. A pending attempt does not suspend ASIO or its clients.
@@ -186,6 +191,18 @@ pub(crate) trait Port: Send {
     /// Only TRANSFER belongs to an ASIO block. Control commands run outside it.
     fn invoke(&mut self, code: u32, data: &mut [u8], block_start: Option<Instant>)
         -> Result<usize>;
+
+    fn guarded_transfer(
+        &mut self,
+        data: &mut [u8],
+        block: Instant,
+        deadline: Instant,
+    ) -> Result<usize> {
+        if Instant::now() >= deadline {
+            return Err(Fault::Busy);
+        }
+        self.invoke(TRANSFER, data, Some(block))
+    }
 }
 
 // Only one request per port. Keep both kernel-visible addresses stable even
@@ -246,12 +263,20 @@ impl Request {
         unsafe { WaitForSingleObject(self.event(), timeout_ms) == WAIT_OBJECT_0 }
     }
 
-    fn completed_in_block(&self, block_start: Instant, period: Duration) -> bool {
+    fn completed_in_block(
+        &self,
+        block_start: Instant,
+        period: Duration,
+        limit: Option<Instant>,
+    ) -> bool {
         if self.signalled(0) {
             return true;
         }
         let now = Instant::now();
-        let deadline = now + probe_budget(period, now.saturating_duration_since(block_start));
+        // A guarded request shares one deadline with the worker wake-up.
+        let deadline = limit.unwrap_or_else(|| {
+            now + probe_budget(period, now.saturating_duration_since(block_start))
+        });
         while Instant::now() < deadline {
             std::hint::spin_loop();
             if self.signalled(0) {
@@ -333,11 +358,21 @@ impl WindowsPort {
         })
     }
 
+    #[cfg(test)]
     fn wait_pending(&mut self, block: Option<Instant>, cancel: fn(&Request)) -> Result<()> {
+        self.wait_pending_until(block, cancel, None)
+    }
+
+    fn wait_pending_until(
+        &mut self,
+        block: Option<Instant>,
+        cancel: fn(&Request),
+        limit: Option<Instant>,
+    ) -> Result<()> {
         let request = self.request.as_ref().ok_or(Fault::Busy)?;
         if let Some(started) = block {
             self.waits.pending = self.waits.pending.saturating_add(1);
-            if request.completed_in_block(started, self.period) {
+            if request.completed_in_block(started, self.period, limit) {
                 return Ok(());
             }
             // The caller's block ends here. Only our private packet remains
@@ -373,6 +408,27 @@ impl Port for WindowsPort {
     }
 
     fn invoke(&mut self, code: u32, data: &mut [u8], block: Option<Instant>) -> Result<usize> {
+        self.submit(code, data, block, None)
+    }
+
+    fn guarded_transfer(
+        &mut self,
+        data: &mut [u8],
+        block: Instant,
+        deadline: Instant,
+    ) -> Result<usize> {
+        self.submit(TRANSFER, data, Some(block), Some(deadline))
+    }
+}
+
+impl WindowsPort {
+    fn submit(
+        &mut self,
+        code: u32,
+        data: &mut [u8],
+        block: Option<Instant>,
+        deadline: Option<Instant>,
+    ) -> Result<usize> {
         debug_assert_eq!(code == TRANSFER, block.is_some());
         let output = matches!(code, ATTACH | TRANSFER);
         let size = u32::try_from(data.len()).map_err(|_| Fault::Packet)?;
@@ -392,7 +448,13 @@ impl Port for WindowsPort {
                 hEvent: request.event(),
                 ..Default::default()
             };
-            if let Err(e) = DeviceIoControl(
+            let submitted = block.map(|_| Instant::now());
+            // Preparing a large MIX packet can outlive its block. Check again
+            // here, immediately before the operation becomes visible to SYS.
+            if matches!((submitted, deadline), (Some(now), Some(end)) if now >= end) {
+                return Err(Fault::Busy);
+            }
+            let result = DeviceIoControl(
                 handle,
                 code,
                 Some(packet_ptr),
@@ -401,11 +463,18 @@ impl Port for WindowsPort {
                 if output { size } else { 0 },
                 Some(&mut done),
                 Some(overlapped),
-            ) {
+            );
+            if let Some(submitted) = submitted {
+                self.waits.max_submit_us = self
+                    .waits
+                    .max_submit_us
+                    .max(submitted.elapsed().as_micros() as u64);
+            }
+            if let Err(e) = result {
                 if e.code() != ERROR_IO_PENDING.to_hresult() {
                     return Err(e.into());
                 }
-                self.wait_pending(block, Request::cancel)?;
+                self.wait_pending_until(block, Request::cancel, deadline)?;
             }
             GetOverlappedResult(handle, overlapped, &mut done, false)?;
         }
@@ -477,6 +546,11 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    #[cfg(test)]
+    pub(crate) fn adaptive_probe(port: Box<dyn Port>) -> Result<Self> {
+        Self::attach(Box::new(guard::Guard::adaptive_probe(port)?))
+    }
+
     pub(crate) fn open() -> Result<(LegacyDeviceLayout, Self)> {
         let (layout, port) = Self::open_port()?;
         Ok((
@@ -493,10 +567,9 @@ impl Link {
             .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
             .custom_flags(0x40000080) // FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL
             .open(interface.path)?;
-        Ok((
-            interface.layout,
-            Box::new(WindowsPort::new(Request::new(file)?)?),
-        ))
+        let port = WindowsPort::new(Request::new(file)?)?;
+        let guarded = guard::Guard::native(Box::new(port))?;
+        Ok((interface.layout, Box::new(guarded)))
     }
 
     pub(crate) fn with_opener(
@@ -656,7 +729,7 @@ mod tests {
 
     // A real overlapped pipe read exercises the same Windows completion and
     // cancellation machinery without touching the installed audio driver.
-    fn pending_read() -> (WindowsPort, File) {
+    pub(super) fn pending_read() -> (WindowsPort, File) {
         use windows::Win32::{Storage::FileSystem::*, System::Pipes::*};
         let name = format!(r"\\.\pipe\asio-test-{:?}", GUID::new().unwrap());
         unsafe {
@@ -854,6 +927,7 @@ mod tests {
                 timeouts: 1,
                 cancel_requests: 1,
                 retired: 1,
+                ..Default::default()
             }
         );
         assert_eq!(stalled.prepare(12, Duration::ZERO), Err(Fault::Busy));
