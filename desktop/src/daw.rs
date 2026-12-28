@@ -9,6 +9,9 @@ use std::{
 };
 use windows::{core::GUID, Win32::System::Threading::*};
 pub const TIMER: usize = 74;
+const DAW_POLL_MS: u32 = 250;
+// A DAW may release and reopen ASIO while its process remains alive.
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
 mod profile;
 mod setup;
 mod startup;
@@ -27,30 +30,32 @@ pub struct Session {
     dir: PathBuf,
     released: Option<Instant>,
     resume: bool,
-    pending: Option<startup::Pending>,
+    pending: Option<startup::PendingStartup>,
 }
-pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
+
+pub unsafe fn load(mixer: &mut App, pid: u32) -> windows::core::Result<bool> {
     let handle = OpenProcess(
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
         false,
         pid,
     )?;
     let owner = OwnedHandle::from_raw_handle(handle.0);
-    let mut name = vec![0u16; 32768];
-    let mut len = name.len() as u32;
+    // Reserve the Win32 extended path limit, including the terminating NUL.
+    let mut image_path = vec![0u16; 32_768];
+    let mut path_len = image_path.len() as u32;
     QueryFullProcessImageNameW(
         handle,
         PROCESS_NAME_FORMAT(0),
-        PWSTR(name.as_mut_ptr()),
-        &mut len,
+        PWSTR(image_path.as_mut_ptr()),
+        &mut path_len,
     )?;
-    let exe = PathBuf::from(OsString::from_wide(&name[..len as usize]));
-    let key = profile_key(&exe).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let exe = PathBuf::from(OsString::from_wide(&image_path[..path_len as usize]));
+    let host_key = profile_key(&exe).map_err(|_| windows::core::Error::from(E_FAIL))?;
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(E_FAIL)?)
         .join("AsioLinkRust")
         .join("Hosts")
-        .join(key);
-    a.daw = Some(Session {
+        .join(host_key);
+    mixer.daw = Some(Session {
         pid,
         owner,
         exe,
@@ -59,19 +64,22 @@ pub unsafe fn load(a: &mut App, pid: u32) -> windows::core::Result<bool> {
         resume: false,
         pending: None,
     });
-    let auto = tool::load(a, false);
-    profiles::startup(a, None, auto);
-    Ok(restore_selected(a, saved_driver(a)))
+    let auto_start = tool::load(mixer, false);
+    profiles::startup(mixer, None, auto_start);
+    Ok(restore_selected(mixer, saved_driver(mixer)))
 }
+
+// The primary mixer has already routed the input. Its invitation needs a
+// unity diagonal so the client sees each host channel exactly once.
 pub fn direct(width: usize) -> Document {
     let mut main = asio_link_core::oas::Profile::empty();
-    for i in 0..width as u8 {
+    for channel in 0..width as u8 {
         main.set(Route {
-            group: 1,
+            group: DRIVER_IN,
             bank: 0,
-            row: i,
-            column: i,
-            level: 256,
+            row: channel,
+            column: channel,
+            level: asio_link_core::oas::UNITY,
         })
         .unwrap();
     }
@@ -80,133 +88,152 @@ pub fn direct(width: usize) -> Document {
         extra: Vec::new(),
     }
 }
-pub fn publish(a: &App, l: &mut live::Live, persist: bool) -> Result<(), String> {
-    let Some(d) = &a.daw else { return Ok(()) };
-    let s = l.stream();
-    let key = s
+
+pub fn publish(mixer: &App, live: &mut live::Live, persist: bool) -> Result<(), String> {
+    let Some(session) = &mixer.daw else {
+        return Ok(());
+    };
+    let stream = live.stream();
+    let key = stream
         .add_realtime_daw_with_retries(
-            a.prefs.hz == 0,
-            a.prefs.frames == 0,
-            20,
-            Duration::from_millis(2),
+            mixer.prefs.hz == 0,
+            mixer.prefs.frames == 0,
+            live::GRAPH_RETRIES,
+            live::GRAPH_RETRY_INTERVAL,
         )
-        .map_err(|e| asio_link_host::local_format!(FMT_ASIO_ERROR, e = e))?;
+        .map_err(|error| asio_link_host::local_format!(FMT_ASIO_ERROR, e = error))?;
     let invite = Invite {
         key,
-        rate: s.rate(),
-        frames: s.frames() as u32,
-        channels: s.width() as u32,
-        profile: direct(s.width()),
+        rate: stream.rate(),
+        frames: stream.frames() as u32,
+        channels: stream.width() as u32,
+        profile: direct(stream.width()),
     };
     let ticket = invite
-        .publish_daw_with(&d.exe, d.pid, || {
-            if persist && !l.awaiting_return {
-                save(a, l.wdm)?;
+        .publish_daw_with(&session.exe, session.pid, || {
+            if persist && !live.awaiting_return {
+                save(mixer, live.wdm)?;
             }
             Ok(())
         })
-        .map_err(|e| e.to_string())?;
-    l.primary = Some(ticket);
+        .map_err(|error| error.to_string())?;
+    live.primary = Some(ticket);
     Ok(())
 }
+
 pub fn title() -> HSTRING {
     let mut caption = String::from(concat!("ASIO Link Pro X v", env!("CARGO_PKG_VERSION")));
-    app(|a| {
-        if let Some(name) = a.daw.as_ref().and_then(|d| d.exe.file_name()) {
+    app(|mixer| {
+        if let Some(name) = mixer
+            .daw
+            .as_ref()
+            .and_then(|session| session.exe.file_name())
+        {
             caption.push_str(" - ");
             caption.push_str(&name.to_string_lossy());
         }
     });
     HSTRING::from(caption)
 }
-pub unsafe fn startup(win: HWND, auto: bool, since: Instant) -> windows::core::Result<()> {
-    if SetTimer(Some(win), TIMER, 250, None) == 0 {
+
+pub unsafe fn startup(
+    window: HWND,
+    auto_start: bool,
+    started_at: Instant,
+) -> windows::core::Result<()> {
+    if SetTimer(Some(window), TIMER, DAW_POLL_MS, None) == 0 {
         return Err(windows::core::Error::from_thread());
     }
-    startup::start(win, auto, since)
+    startup::start(window, auto_start, started_at)
 }
-unsafe fn show_mixer(win: HWND, auto: bool) {
+
+unsafe fn show_mixer(window: HWND, auto_start: bool) {
     // A DAW may release its ASIO device whenever another window takes focus.
-    let mode = app(|a| {
-        if auto && a.prefs.minimized {
-            if tray::available(win) {
+    let mode = app(|mixer| {
+        if auto_start && mixer.prefs.minimized {
+            if tray::available(window) {
                 SW_HIDE
             } else {
                 SW_SHOWMINNOACTIVE
             }
-        } else if !auto || a.prefs.focus {
+        } else if !auto_start || mixer.prefs.focus {
             SW_SHOWNORMAL
         } else {
             SW_SHOWNOACTIVATE
         }
     });
-    let _ = ShowWindow(win, mode);
-    if !auto {
-        needs_setup(win);
-    }
-}
-pub unsafe fn resume(win: HWND, pid: usize) {
-    let restart = app(|a| {
-        let Some(d) = a.daw.as_mut() else {
-            return false;
-        };
-        if !d.resume
-            || d.pid as usize != pid
-            || a.switching
-            || a.live.is_some()
-            || WaitForSingleObject(HANDLE(d.owner.as_raw_handle()), 0) != WAIT_TIMEOUT
-        {
-            return false;
-        }
-        d.resume = false;
-        true
-    });
-    if restart {
-        launch_primary(win);
+    let _ = ShowWindow(window, mode);
+    if !auto_start {
+        needs_setup(window);
     }
 }
 
-pub unsafe fn tick(win: HWND) {
-    let end = app(|a| {
-        let d = a.daw.as_mut()?;
-        if WaitForSingleObject(HANDLE(d.owner.as_raw_handle()), 0) == WAIT_OBJECT_0 {
-            return Some(true);
+pub unsafe fn resume(window: HWND, pid: usize) {
+    let restart = app(|mixer| {
+        let Some(session) = mixer.daw.as_mut() else {
+            return false;
+        };
+        if !session.resume
+            || session.pid as usize != pid
+            || mixer.switching
+            || mixer.live.is_some()
+            || WaitForSingleObject(HANDLE(session.owner.as_raw_handle()), 0) != WAIT_TIMEOUT
+        {
+            return false;
         }
-        let state = a.live.as_ref().and_then(|l| {
-            l.primary
+        session.resume = false;
+        true
+    });
+    if restart {
+        launch_primary(window);
+    }
+}
+
+pub unsafe fn tick(window: HWND) {
+    enum CloseReason {
+        ProcessExited,
+        DeviceReleased,
+    }
+    let close_reason = app(|mixer| {
+        let session = mixer.daw.as_mut()?;
+        if WaitForSingleObject(HANDLE(session.owner.as_raw_handle()), 0) == WAIT_OBJECT_0 {
+            return Some(CloseReason::ProcessExited);
+        }
+        let state = mixer.live.as_ref().and_then(|live| {
+            live.primary
                 .as_ref()
-                .and_then(|t| l.stream().peer_status(t.key))
+                .and_then(|ticket| live.stream().peer_status(ticket.key))
         });
-        if state == Some(2) {
-            return (d.released.get_or_insert_with(Instant::now).elapsed()
-                >= Duration::from_secs(2))
-            .then_some(false);
+        if state == Some(live::DAW_RELEASED) {
+            return (session.released.get_or_insert_with(Instant::now).elapsed() >= RELEASE_GRACE)
+                .then_some(CloseReason::DeviceReleased);
         }
-        d.released = None;
+        session.released = None;
         None
     });
-    let Some(exited) = end else { return };
-    let _ = KillTimer(Some(win), TIMER);
+    let Some(reason) = close_reason else { return };
+    let exited = matches!(reason, CloseReason::ProcessExited);
+    let _ = KillTimer(Some(window), TIMER);
     // Let init return promptly even while a modal confirmation is open.
-    needs_setup(win);
-    if app(|a| a.live.is_some()) {
-        live::stop(win)
+    needs_setup(window);
+    if app(|mixer| mixer.live.is_some()) {
+        live::stop(window)
     }
     if exited {
-        app(|a| a.daw = None);
+        app(|mixer| mixer.daw = None);
     }
-    if app(|a| a.dirty()) {
-        let _ = ShowWindow(win, SW_RESTORE);
+    if app(|mixer| mixer.dirty()) {
+        let _ = ShowWindow(window, SW_RESTORE);
     }
-    if !close_window(win) && !exited {
+    if !close_window(window) && !exited {
         // Keep the unsaved document and process handle, not the hardware.
-        app(|a| {
-            if let Some(d) = a.daw.as_mut() {
-                d.released = None;
-                d.resume = true;
+        app(|mixer| {
+            if let Some(session) = mixer.daw.as_mut() {
+                session.released = None;
+                session.resume = true;
             }
         });
-        setup::clear_request(win);
-        let _ = SetTimer(Some(win), TIMER, 250, None);
+        setup::clear_request(window);
+        let _ = SetTimer(Some(window), TIMER, DAW_POLL_MS, None);
     }
 }

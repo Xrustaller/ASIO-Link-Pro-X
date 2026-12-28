@@ -3,35 +3,35 @@ use super::*;
 use asio_link_host::{local_format, tr, wasapi::PortStatus};
 
 fn status_text(rate: u32, status: Option<PortStatus>, detail: bool) -> (String, u32) {
-    let Some(s) = status else {
+    let Some(stream) = status else {
         let text = match rate {
             0 => "—".to_owned(),
             _ => local_format!(FMT_WINDOWS_RATE, rate),
         };
         return (text, DIM);
     };
-    let (mut text, color) = if s.online {
+    let (mut text, color) = if stream.online {
         (
             format!(
                 "{} · {}",
-                local_format!(FMT_WINDOWS_RATE, s.rate),
-                local_format!(FMT_WINDOWS_LATENCY, s.latency_ms)
+                local_format!(FMT_WINDOWS_RATE, stream.rate),
+                local_format!(FMT_WINDOWS_LATENCY, stream.latency_ms)
             ),
             MINT,
         )
     } else {
         (tr!(DISCONNECTED).to_owned(), 0xff9385)
     };
-    if s.drops == 0 {
+    if stream.drops == 0 {
         return (text, color);
     }
     text.push_str(" · ");
     if detail {
-        text.push_str(&local_format!(FMT_DROPPED_BLOCKS, s.drops));
+        text.push_str(&local_format!(FMT_DROPPED_BLOCKS, stream.drops));
     } else {
-        text.push_str(&format!("↓{}", s.drops));
+        text.push_str(&format!("↓{}", stream.drops));
     }
-    (text, if s.online { 0xffc460 } else { color })
+    (text, if stream.online { 0xffc460 } else { color })
 }
 
 #[test]
@@ -47,29 +47,30 @@ fn unknown_device_rate_is_hidden_until_the_stream_opens() {
     }
 }
 
-pub(super) fn hint(a: &App, pin: Pin) -> Option<String> {
-    let endpoint = a.windows_port(pin)?;
-    let (mut status, _) = status_text(endpoint.rate, a.windows_status(pin), true);
-    if pin.0 == WINDOWS_OUT && a.windows.exclusive_outputs[usize::from(pin.1 / 2)] {
+pub(super) fn hint(model: &App, pin: Pin) -> Option<String> {
+    let endpoint = model.windows_port(pin)?;
+    let (mut status, _) = status_text(endpoint.rate, model.windows_status(pin), true);
+    if pin.0 == WINDOWS_OUT && model.windows.exclusive_outputs[usize::from(pin.1 / LANES_PER_SLOT)]
+    {
         status.push_str(" · ");
         status.push_str(tr!(WINDOWS_EXCLUSIVE));
     }
     Some(format!(
         "{} · {} · {}",
-        pin_text(pin, a.tab(), a.wdm_width()),
+        pin_text(pin, model.tab(), model.wdm_width()),
         status,
         endpoint.name
     ))
 }
 
-pub(super) fn meter(a: &App, pin: Pin, now: std::time::Instant) -> WindowsMeter {
-    let (Some(live), Some(status)) = (&a.live, a.windows_status(pin)) else {
+pub(super) fn meter(model: &App, pin: Pin, now: std::time::Instant) -> WindowsMeter {
+    let (Some(live), Some(status)) = (&model.live, model.windows_status(pin)) else {
         return WindowsMeter {
-            lost: a.failed_stream.is_some(),
+            lost: model.failed_stream.is_some(),
             ..Default::default()
         };
     };
-    let lane = usize::from(pin.1 % 2);
+    let lane = usize::from(pin.1 % LANES_PER_SLOT);
     if !status.online || lane >= status.channels {
         return WindowsMeter {
             lost: true,
@@ -79,25 +80,30 @@ pub(super) fn meter(a: &App, pin: Pin, now: std::time::Instant) -> WindowsMeter 
     live.windows_meter(pin, status.peaks[lane], now)
 }
 
-pub(super) unsafe fn labels(d: &mut Canvas, a: &App, group: u32, channels: layout::ChannelRow) {
-    for i in (0..channels.count).step_by(2) {
-        let pin = Pin(group, i);
-        let Some(endpoint) = a.windows_port(pin) else {
+pub(super) unsafe fn labels(
+    canvas: &mut Canvas,
+    model: &App,
+    group: u32,
+    channels: layout::ChannelRow,
+) {
+    for first_lane in (0..channels.count).step_by(usize::from(LANES_PER_SLOT)) {
+        let pin = Pin(group, first_lane);
+        let Some(endpoint) = model.windows_port(pin) else {
             continue;
         };
-        let (left, top, _, bottom) = channels.windows_slot(i / 2);
-        let right = channels.cell(i).0 - 4;
+        let (left, top, _, bottom) = channels.windows_slot(first_lane / LANES_PER_SLOT);
+        let right = channels.cell(first_lane).0 - 4;
         let middle = (top + bottom) / 2;
-        let (status, color) = status_text(endpoint.rate, a.windows_status(pin), false);
-        d.line((left, top + 1), (left, bottom - 1), 0x364659);
-        d.label(
+        let (status, color) = status_text(endpoint.rate, model.windows_status(pin), false);
+        canvas.line((left, top + 1), (left, bottom - 1), 0x364659);
+        canvas.label(
             (left + 6, top - 1, right, middle),
-            &format!("{:02} · {}", i / 2 + 1, endpoint.name),
+            &format!("{:02} · {}", first_lane / LANES_PER_SLOT + 1, endpoint.name),
             TEXT,
             0,
             false,
         );
-        d.label(
+        canvas.label(
             (left + 6, middle, right, bottom + 1),
             &status,
             color,

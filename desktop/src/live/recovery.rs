@@ -1,17 +1,22 @@
 use super::*;
 // Recreate buffers on the controlling thread only. Hold the old DAW callback
 // until the next invitation is published, even when hardware callbacks stop.
-// Keep WASAPI streams alive across the restart.
-pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
-    meters::stop(win);
-    let _ = KillTimer(Some(win), TIMER);
-    let (mut old, profile, id, channels) = app(|a| {
-        a.switching = true;
-        (detach(a).unwrap(), a.profile.clone(), a.driver, a.channels)
+// Keep the warm-up streams alive while the device and its routes are rebuilt.
+pub(super) unsafe fn reopen(window: HWND, why: &str, target: Option<DriverId>) {
+    meters::stop(window);
+    let _ = KillTimer(Some(window), TIMER);
+    let (mut old, profile, id, channels) = app(|mixer| {
+        mixer.switching = true;
+        (
+            detach(mixer).unwrap(),
+            mixer.profile.clone(),
+            mixer.driver,
+            mixer.channels,
+        )
     });
     let mut warnings = Vec::new();
-    let recording = old.jobs[0].is_some();
-    let network = MediaRecovery::stop(win, &mut old, target.is_some(), &mut warnings);
+    let recording = old.jobs[RECORDING_JOB].is_some();
+    let network = MediaRecovery::stop(window, &mut old, target.is_some(), &mut warnings);
     let Live {
         clients,
         secondary_profile,
@@ -28,39 +33,43 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
         #[cfg(test)]
         mock_open,
         awaiting_return,
-        mut deferred,
-        mut previous,
+        mut deferred_reset,
+        mut previous_reset,
         ..
     } = old;
     let daw_restart = primary.is_some();
     drop(primary); // release the per-process invitation path before republishing
-    let prior = match &owner {
-        Owner::Device(device) => Some((device.rate() as u32, device.frames())),
+    let previous_format = match &owner {
+        StreamOwner::Device(device) => Some((device.rate() as u32, device.frames())),
         #[cfg(test)]
-        Owner::Mock(_) => None,
+        StreamOwner::Mock(_) => None,
     };
-    let mut owner: Option<Owner> = match owner {
-        Owner::Device(device) => {
+    let mut owner: Option<StreamOwner> = match owner {
+        StreamOwner::Device(device) => {
             drop(device);
             None
         }
         #[cfg(test)]
-        mock @ Owner::Mock(_) => Some(mock),
+        mock @ StreamOwner::Mock(_) => Some(mock),
     };
     drop(policy);
-    let mut build = |driver: Option<DriverId>, rollback: bool| -> Result<Live, String> {
-        let copy = profile.clone();
+    let mut open_driver = |driver: Option<DriverId>, rollback: bool| -> Result<Live, String> {
+        let profile_copy = profile.clone();
         let mut next = match owner.take() {
             #[cfg(test)]
-            Some(Owner::Mock(mut probe)) => {
+            Some(StreamOwner::Mock(mut probe)) => {
                 if mock_open.is_some_and(|open| !open(&mut probe))
                     || (target.is_some() && driver == Some(DriverId::zeroed()))
                 {
-                    owner = Some(Owner::Mock(probe));
+                    owner = Some(StreamOwner::Mock(probe));
                     return Err("Mock driver unavailable".into());
                 }
                 Live::new(
-                    Owner::Mock(Box::new(probe.reopen(copy).map_err(|e| format!("{e:?}"))?)),
+                    StreamOwner::Mock(Box::new(
+                        probe
+                            .reopen(profile_copy)
+                            .map_err(|error| format!("{error:?}"))?,
+                    )),
                     wdm,
                 )
             }
@@ -68,25 +77,29 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
                 drop(device);
                 let driver =
                     driver.ok_or_else(|| asio_link_host::tr!(NO_DRIVER_SELECTED).to_owned())?;
-                let (name, mut prefs) = app(|a| {
+                let (name, mut prefs) = app(|mixer| {
                     (
-                        a.drivers
+                        mixer
+                            .drivers
                             .iter()
-                            .find(|d| d.id == driver)
-                            .map_or_else(|| "ASIO".into(), |d| d.name.clone()),
-                        a.prefs.clone(),
+                            .find(|driver_entry| driver_entry.id == driver)
+                            .map_or_else(
+                                || "ASIO".into(),
+                                |driver_entry| driver_entry.name.clone(),
+                            ),
+                        mixer.prefs.clone(),
                     )
                 });
-                if let Some((hz, frames)) = prior.filter(|_| rollback) {
+                if let Some((hz, frames)) = previous_format.filter(|_| rollback) {
                     prefs.hz = hz;
                     prefs.frames = frames;
                 }
                 open(
-                    win,
+                    window,
                     Preset {
                         id: driver,
                         channels,
-                        profile: copy,
+                        profile: profile_copy,
                     },
                     &name,
                     wdm,
@@ -95,35 +108,35 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
                 )?
             }
         };
-        if let Some(p) = loop_profile.as_ref() {
+        if let Some(looper_profile) = loop_profile.as_ref() {
             next.stream()
-                .looper(Some(p))
-                .map_err(|e| format!("{e:?}"))?;
+                .looper(Some(looper_profile))
+                .map_err(|error| format!("{error:?}"))?;
             next.looping = true;
         }
         if tone || through {
             next.stream()
                 .test_signal(tone, through)
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(|error| format!("{error:?}"))?;
             next.tone = tone;
             next.through = through;
         }
-        app(|a| next.confirm_start(a, false))?;
+        app(|mixer| next.confirm_start(mixer, false))?;
         Ok(next)
     };
     let mut switched = false;
     let result = match (target, id) {
-        (Some(requested), Some(previous)) => match build(Some(requested), false) {
+        (Some(requested), Some(previous)) => match open_driver(Some(requested), false) {
             Ok(next) => {
                 switched = true;
                 Ok(next)
             }
-            Err(e) => {
-                warnings.push(e.clone());
-                build(Some(previous), true).map_err(|err| format!("{e} · {err}"))
+            Err(error) => {
+                warnings.push(error.clone());
+                open_driver(Some(previous), true).map_err(|err| format!("{error} · {err}"))
             }
         },
-        (None, previous) => build(previous, false),
+        (None, previous) => open_driver(previous, false),
         _ => Err(asio_link_host::tr!(NO_DRIVER_SELECTED).into()),
     };
     match result {
@@ -131,7 +144,7 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             next.loop_profile = loop_profile;
             next.wave = wave;
             network.resume(&mut next, secondary_profile, &mut warnings);
-            next.restore_clients(clients, deferred.as_ref(), &mut warnings);
+            next.restore_clients(clients, deferred_reset.as_ref(), &mut warnings);
             if recording {
                 warnings.insert(
                     0,
@@ -153,45 +166,45 @@ pub(super) unsafe fn reopen(win: HWND, why: &str, target: Option<DriverId>) {
             next.warm = warm;
             next.recovered = !daw_restart;
             next.awaiting_return = switched || awaiting_return;
-            if let Some(old) = deferred.as_mut() {
+            if let Some(reset) = deferred_reset.as_mut() {
                 if target.is_some() {
-                    old.release_primary();
-                } else if let Some(prior) = previous.as_mut() {
-                    old.retain_active_primary(prior);
+                    reset.release_primary();
+                } else if let Some(prior_reset) = previous_reset.as_mut() {
+                    reset.retain_active_primary(prior_reset);
                 }
-                old.replacement(next.stream().rate() as u32, next.stream().frames() as u32);
+                reset.replacement(next.stream().rate() as u32, next.stream().frames() as u32);
             }
             if daw_restart && target.is_none() {
-                next.previous = deferred.take();
+                next.previous_reset = deferred_reset.take();
             }
-            app(|a| {
-                a.failed_stream = None;
-                a.live = Some(next);
-                a.finish_switch();
-                a.note = warnings.join(" · ");
+            app(|mixer| {
+                mixer.failed_stream = None;
+                mixer.live = Some(next);
+                mixer.finish_switch();
+                mixer.note = warnings.join(" · ");
                 if switched {
-                    a.driver = target;
+                    mixer.driver = target;
                 }
             });
         }
-        Err(e) => {
-            let _ = KillTimer(Some(win), TIMER);
+        Err(error) => {
+            let _ = KillTimer(Some(window), TIMER);
             if daw_restart {
-                daw::needs_setup(win);
+                daw::needs_setup(window);
             }
-            devices::stop_outputs(win, warm, None);
-            app(|a| {
-                a.switching = false;
-                poll::failed_reopen(a, wdm);
-                a.note = format!("{}. {e}", stopped_message(why, recording));
+            devices::stop_outputs(window, warm, None);
+            app(|mixer| {
+                mixer.switching = false;
+                poll::failed_reopen(mixer, wdm);
+                mixer.note = format!("{}. {error}", stopped_message(why, recording));
                 if recording && !warnings.is_empty() {
-                    a.note.push_str(" · ");
-                    a.note.push_str(&warnings.join(" · "));
+                    mixer.note.push_str(" · ");
+                    mixer.note.push_str(&warnings.join(" · "));
                 }
             });
         }
     }
-    drop(deferred);
+    drop(deferred_reset);
 }
 
 // A failed endpoint may be retried only if its disconnect coincided with
@@ -201,7 +214,12 @@ struct MediaRecovery {
 }
 
 impl MediaRecovery {
-    unsafe fn stop(win: HWND, live: &mut Live, manual: bool, warnings: &mut Vec<String>) -> Self {
+    unsafe fn stop(
+        window: HWND,
+        live: &mut Live,
+        manual: bool,
+        warnings: &mut Vec<String>,
+    ) -> Self {
         let mut network = live.network;
         // A format reset takes precedence over a stall in the host report.
         // TCP can already have timed out before the watchdog fires. Require at
@@ -218,26 +236,26 @@ impl MediaRecovery {
         };
         // Snapshot both directions before closing either end of a local pair.
         let mut interrupted = [false; 4];
-        for (i, spec) in network.iter_mut().enumerate() {
-            let slot = i + 1;
+        for (endpoint_index, configuration) in network.iter_mut().enumerate() {
+            let slot = NETWORK_IN_JOB + endpoint_index;
             match &live.jobs[slot] {
-                Some(job) if job.status() != 3 => {}
+                Some(job) if job.status() != MEDIA_JOB_FAILED => {}
                 Some(job)
-                    if spec.is_some()
+                    if configuration.is_some()
                         && interrupted_since.is_some_and(|since| job.disconnected_since(since)) =>
                 {
-                    interrupted[i] = true;
+                    interrupted[endpoint_index] = true;
                 }
-                _ => *spec = None,
+                _ => *configuration = None,
             }
         }
-        if let Err(e) = devices::stop_record(win, live) {
-            warnings.push(e);
+        if let Err(error) = devices::stop_record(window, live) {
+            warnings.push(error);
         }
-        for (i, retry) in interrupted.into_iter().enumerate() {
-            if let Err(e) = devices::finish(live, i + 1) {
+        for (endpoint_index, retry) in interrupted.into_iter().enumerate() {
+            if let Err(error) = devices::finish(live, NETWORK_IN_JOB + endpoint_index) {
                 if !retry {
-                    warnings.push(e);
+                    warnings.push(error);
                 }
             }
         }
@@ -250,19 +268,27 @@ impl MediaRecovery {
         secondary_profile: Option<Profile>,
         warnings: &mut Vec<String>,
     ) {
-        if let Some(p) =
-            secondary_profile.filter(|_| self.endpoints[2..].iter().any(Option::is_some))
-        {
-            match next.stream().secondary(Some(&p)) {
-                Ok(()) => next.secondary_profile = Some(p),
-                Err(e) => warnings.push(format!("NETWORK 2 · {e:?}")),
+        if let Some(profile) = secondary_profile.filter(|_| {
+            self.endpoints[NETWORK_DIRECTIONS..]
+                .iter()
+                .any(Option::is_some)
+        }) {
+            match next.stream().secondary(Some(&profile)) {
+                Ok(()) => next.secondary_profile = Some(profile),
+                Err(error) => warnings.push(format!("NETWORK 2 · {error:?}")),
             }
         }
         // Bind both listeners before connecting local senders.
-        for i in [0, 2, 1, 3] {
-            if let Some(spec) = self.endpoints[i] {
-                if let Err(e) = next.start_network(i >= 2, spec) {
-                    warnings.push(format!("NETWORK {} · {e}", i / 2 + 1));
+        // Reopen both receivers before their senders to avoid dropping the first packets.
+        for endpoint_index in [0, 2, 1, 3] {
+            if let Some(configuration) = self.endpoints[endpoint_index] {
+                if let Err(error) =
+                    next.start_network(endpoint_index >= NETWORK_DIRECTIONS, configuration)
+                {
+                    warnings.push(format!(
+                        "NETWORK {} · {error}",
+                        endpoint_index / NETWORK_DIRECTIONS + 1
+                    ));
                 }
             }
         }
@@ -273,17 +299,17 @@ impl Live {
     fn restore_clients(
         &mut self,
         clients: Vec<asio_link_host::invite::Ticket>,
-        deferred: Option<&asio_link_host::DawReset>,
+        deferred_reset: Option<&asio_link_host::DawReset>,
         warnings: &mut Vec<String>,
     ) {
         for ticket in clients {
-            let input = deferred.is_some_and(|old| old.to_input(ticket.key));
-            if let Some((exe, data)) = ticket.into_client() {
-                let result = asio_link_core::oas::Document::parse(data)
+            let route_to_input = deferred_reset.is_some_and(|reset| reset.to_input(ticket.key));
+            if let Some((exe, profile_bytes)) = ticket.into_client() {
+                let result = asio_link_core::oas::Document::parse(profile_bytes)
                     .map_err(str::to_owned)
-                    .and_then(|profile| self.invite_client(&exe, profile, input));
-                if let Err(e) = result {
-                    warnings.push(e);
+                    .and_then(|profile| self.invite_client(&exe, profile, route_to_input));
+                if let Err(error) = result {
+                    warnings.push(error);
                 }
             }
         }

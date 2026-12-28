@@ -3,18 +3,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));
 
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+// Catalogs are immutable. Only the selected index changes, so no additional
+// data must be published alongside this atomic.
+static CURRENT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Language(usize);
 
 impl Language {
+    /// Keep the user's choice across upgrades. Unknown codes fall back to
+    /// English. With no saved or installer code, index 0 is Russian.
     pub fn preferred(saved: Option<&str>, installer: impl FnOnce() -> Option<String>) -> Self {
-        if let Some(lang) = saved.and_then(Self::from_code) {
-            return lang;
+        if let Some(language) = saved.and_then(Self::from_code) {
+            return language;
         }
-        let installed = installer();
-        match installed.as_deref().or(saved) {
+        let installer_code = installer();
+        match installer_code.as_deref().or(saved) {
             Some(code) => Self::from_code(code).unwrap_or_else(|| Self::from_code("en").unwrap()),
             None => Self::default(),
         }
@@ -26,22 +30,26 @@ impl Language {
             .position(|(tag, _)| tag.eq_ignore_ascii_case(code.trim()))
             .map(Self)
     }
+
     pub fn from_index(index: usize) -> Option<Self> {
         (index < LANGUAGES.len()).then_some(Self(index))
     }
+
     pub fn code(self) -> &'static str {
         LANGUAGES[self.0].0
     }
+
     pub fn index(self) -> usize {
         self.0
     }
 }
 
 pub fn language() -> Language {
-    Language(CURRENT.load(Ordering::Relaxed))
+    Language(CURRENT_INDEX.load(Ordering::Relaxed))
 }
+
 pub fn set_language(lang: Language) {
-    CURRENT.store(lang.index(), Ordering::Relaxed);
+    CURRENT_INDEX.store(lang.index(), Ordering::Relaxed);
 }
 
 #[macro_export]
@@ -53,11 +61,11 @@ macro_rules! tr {
 
 #[test]
 fn language_codes_roundtrip() {
-    for (i, (code, name)) in LANGUAGES.iter().enumerate() {
+    for (index, (code, name)) in LANGUAGES.iter().enumerate() {
         assert!(!name.trim().is_empty());
-        let lang = Language::from_index(i).unwrap();
-        assert_eq!(Language::from_code(code), Some(lang));
-        assert_eq!(lang.code(), *code);
+        let language = Language::from_index(index).unwrap();
+        assert_eq!(Language::from_code(code), Some(language));
+        assert_eq!(language.code(), *code);
     }
     assert_eq!(Language::from_code(" EN\n").unwrap().code(), "en");
     assert_eq!(Language::from_code("unknown"), None);

@@ -3,6 +3,8 @@
 use super::*;
 use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
 
+const OWNER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(crate) struct ClientOwner {
     key: Key,
     _event: OwnedHandle,
@@ -31,11 +33,12 @@ impl ClientOwner {
         // HANDOFF covers process exit between the two shared writes.
         pipe.word(CLAIM)
             .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |state| {
-                (matches!(state, 0 | 2) || uses_owner_event(pipe, state)).then_some(CLAIM_HANDOFF)
+                (matches!(state, CLAIM_FREE | CLAIM_RELEASED) || uses_owner_event(pipe, state))
+                    .then_some(CLAIM_HANDOFF)
             })
             .map_err(|_| Error::Busy)?;
         pipe.word(CLIENT_FLAGS).fetch_or(OWNER_EVENT, Release);
-        pipe.put(CLAIM, 3);
+        pipe.put(CLAIM, CLAIM_PAUSED);
         Ok(owner)
     }
 
@@ -43,7 +46,7 @@ impl ClientOwner {
         // Preserve the completed audio and its cancellation/capture flags.
         pipe.put(CLAIM, CLAIM_HANDOFF);
         pipe.word(CLIENT_FLAGS).fetch_and(!OWNER_EVENT, Release);
-        pipe.put(CLAIM, 2);
+        pipe.put(CLAIM, CLAIM_RELEASED);
     }
 
     pub(crate) fn disconnect_if_abandoned(&self, peer: &mut Peer) {
@@ -56,7 +59,9 @@ impl ClientOwner {
 }
 
 fn uses_owner_event(pipe: &Pipe, state: u64) -> bool {
-    state == CLAIM_HANDOFF || (matches!(state, 1 | 3) && pipe.get(CLIENT_FLAGS) & OWNER_EVENT != 0)
+    state == CLAIM_HANDOFF
+        || (matches!(state, CLAIM_ACTIVE | CLAIM_PAUSED)
+            && pipe.get(CLIENT_FLAGS) & OWNER_EVENT != 0)
 }
 
 impl Peer {
@@ -65,17 +70,19 @@ impl Peer {
         // Oldest first so paused clients cannot starve the rest of the list.
         let peer = peers
             .iter_mut()
-            .filter(|p| {
-                if p.primary
-                    || p.last_owner_check
-                        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+            .filter(|peer| {
+                if peer.primary
+                    || peer.last_owner_check.is_some_and(|last_check| {
+                        now.duration_since(last_check) < OWNER_CHECK_INTERVAL
+                    })
                 {
                     return false;
                 }
-                let state = p.state();
-                (state != 1 || p.missed_last_return) && uses_owner_event(&p.pipe, state)
+                let state = peer.state();
+                (state != CLAIM_ACTIVE || peer.missed_last_return)
+                    && uses_owner_event(&peer.pipe, state)
             })
-            .min_by_key(|p| p.last_owner_check)?;
+            .min_by_key(|peer| peer.last_owner_check)?;
         peer.last_owner_check = Some(now);
         Some(peer.key)
     }

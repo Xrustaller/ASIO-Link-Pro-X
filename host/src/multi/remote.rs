@@ -14,10 +14,11 @@ impl Remote {
         rate: f64,
         profile: &Profile,
     ) -> Result<Self> {
-        let mut r = Self::reserve(key, channels, frames, rate, profile)?;
-        r.enable()?;
-        Ok(r)
+        let mut remote = Self::reserve(key, channels, frames, rate, profile)?;
+        remote.enable()?;
+        Ok(remote)
     }
+
     pub fn reserve(
         key: Key,
         channels: usize,
@@ -26,10 +27,12 @@ impl Remote {
         profile: &Profile,
     ) -> Result<Self> {
         let pipe = Pipe::open(key, channels, frames, rate, false)?;
-        let n = pipe.n();
-        let input = |k| Matrix::shared_input(profile, 1, k).map_err(|_| Error::InvalidConfig);
+        let asio_samples = pipe.asio_samples();
+        // OAS groups 1, 2 and 3 cover physical inputs, SPEAKERS and MIX.
+        // Each pair of matrices uses HOST IN first, HOST OUT second.
+        let input = |bank| Matrix::shared_input(profile, 1, bank).map_err(|_| Error::InvalidConfig);
         let speaker =
-            |k| Matrix::from_profile(profile, 2, k, false).map_err(|_| Error::InvalidConfig);
+            |bank| Matrix::from_profile(profile, 2, bank, false).map_err(|_| Error::InvalidConfig);
         let inputs = [input(0)?, input(1)?];
         let speakers = [speaker(0)?, speaker(1)?];
         let capture = [
@@ -54,82 +57,97 @@ impl Remote {
             inputs,
             speakers,
             capture,
-            physical: zeros(n)?,
-            wdm: zeros(32 * frames)?,
-            scratch: zeros(n.max(32 * frames))?,
-            mix: zeros(n)?,
-            output: zeros(n)?,
-            direct: zeros(n)?,
+            physical: zeros(asio_samples)?,
+            wdm_scratch: zeros(WDM_CHANNELS * frames)?,
+            scratch: zeros(asio_samples.max(WDM_CHANNELS * frames))?,
+            host_input: zeros(asio_samples)?,
+            host_output: zeros(asio_samples)?,
+            direct_output: zeros(asio_samples)?,
             looper: None,
         };
         remote.owner = Some(ClientOwner::claim(&remote.pipe, key)?);
         remote.pipe.put(NOTICES, 0);
         Ok(remote)
     }
+
     pub fn capabilities(&self) -> Capabilities {
         self.pipe.capabilities()
     }
+
     pub fn is_closed(&self) -> bool {
         self.pipe.get(CLOSED) != 0
     }
+
     // Called only during serialized IASIO setup, never from a render callback.
-    pub fn request_change(&self, hz: u32, n: i32) -> bool {
-        if self.pipe.get(CLAIM) != 3 || self.is_closed() {
+    pub fn request_change(&self, hz: u32, frames: i32) -> bool {
+        if self.pipe.get(CLAIM) != CLAIM_PAUSED || self.is_closed() {
             return false;
         }
         let word = self.pipe.word(CHANGE);
-        let v = PENDING | ((hz as u64) << 32) | n as u32 as u64;
+        let request = PENDING | ((hz as u64) << 32) | frames as u32 as u64;
         if word
             .try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |old| {
-                matches!(old, 0 | DECLINED).then_some(v)
+                matches!(old, 0 | DECLINED).then_some(request)
             })
             .is_err()
         {
             return false;
         }
         let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline && word.load(Acquire) == v {
+        while Instant::now() < deadline && word.load(Acquire) == request {
             std::thread::sleep(Duration::from_millis(3));
         }
         // Withdraw an unclaimed request so a delayed UI cannot reset a later session.
         matches!(
-            word.compare_exchange(v, 0, std::sync::atomic::Ordering::AcqRel, Acquire),
+            word.compare_exchange(request, 0, std::sync::atomic::Ordering::AcqRel, Acquire),
             Err(BUSY)
         )
     }
+
     pub fn widths(&self) -> [i32; 2] {
-        let v = self.pipe.get(WIDTHS);
-        let counts = [v >> 32, v & 0xffffffff];
-        if v == 0 || counts.iter().any(|&n| n > self.pipe.channels as u64) {
+        let widths = self.pipe.get(WIDTHS);
+        let counts = [widths >> 32, widths & 0xffffffff];
+        if widths == 0
+            || counts
+                .iter()
+                .any(|&channels| channels > self.pipe.channels as u64)
+        {
             return [self.pipe.channels as i32; 2];
         }
-        counts.map(|n| n as i32)
+        counts.map(|channels| channels as i32)
     }
+
     pub fn answer_driver(&self, reset: impl FnOnce() -> bool) {
         let slot = self.pipe.word(CHANGE);
-        let v = slot.load(Acquire);
-        if v >= DECLINED || v & 7 != ASK {
+        let request = slot.load(Acquire);
+        if request >= DECLINED || request & DRIVER_STATE_MASK != ASK {
             return;
         }
         let reply = if reset() { ACCEPTED } else { REFUSED };
         let _ = slot.compare_exchange(
-            v,
-            (v & !7) | reply,
+            request,
+            (request & !DRIVER_STATE_MASK) | reply,
             std::sync::atomic::Ordering::AcqRel,
             Acquire,
         );
     }
+
     // Only on the IASIO control thread after halting and releasing the buffers.
     // A DAW may query the new format immediately when disposeBuffers returns.
     pub fn release_driver(&self) -> bool {
         let slot = self.pipe.word(CHANGE);
-        let v = slot.load(Acquire);
-        if v >= DECLINED || v & 7 != ACCEPTED {
+        let request = slot.load(Acquire);
+        if request >= DECLINED || request & DRIVER_STATE_MASK != ACCEPTED {
             return false;
         }
-        let released = (v & !7) | RELEASED;
+        let released = (request & !DRIVER_STATE_MASK) | RELEASED;
         if slot
-            .compare_exchange(v, released, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .compare_exchange(
+                request,
+                released,
+                std::sync::atomic::Ordering::AcqRel,
+                Acquire,
+            )
             .is_err()
         {
             return false;
@@ -144,48 +162,56 @@ impl Remote {
             .is_err()
             || self.is_closed()
     }
+
     pub fn take_notices(&self) -> u32 {
         self.take_events().0
     }
+
     pub fn take_events(&self) -> (u32, u32, i32) {
         let flags = self.pipe.word(NOTICES).swap(0, Acquire);
         (
-            (flags & 0xffff) as u32,
-            (flags >> 40) as u32,
-            ((flags >> 16) & 0xff_ffff) as i32,
+            (flags & NOTICE_FLAGS) as u32,
+            (flags >> NOTICE_RATE_SHIFT) as u32,
+            ((flags >> NOTICE_FRAMES_SHIFT) & u64::from(NOTICE_FIELD_MAX)) as i32,
         )
     }
+
     pub fn latency(&self) -> [i32; 2] {
         [
-            self.pipe.get(LATENCY) as i32,
-            self.pipe.get(LATENCY + 1) as i32,
+            self.pipe.get(INPUT_LATENCY) as i32,
+            self.pipe.get(OUTPUT_LATENCY) as i32,
         ]
     }
+
     pub fn set_looper(&mut self, profile: &Profile) -> Result<()> {
-        if self.local || self.pipe.get(CLAIM) != 3 {
+        if self.local || self.pipe.get(CLAIM) != CLAIM_PAUSED {
             return Err(Error::Busy);
         }
         self.looper = Some(Loop::new(profile, self.pipe.frames)?);
         self.passthrough = false;
         Ok(())
     }
+
     pub fn wake_handle(&self) -> Wake {
         Wake(self.pipe.request.clone())
     }
+
     fn capability_flags(&self) -> u64 {
         OWNER_EVENT | if self.looper.is_some() { HAS_LOOPER } else { 0 }
     }
+
     // A matching peer can only be found in the same loaded host library.
     // GRAPH serializes installation/removal against hardware callbacks.
     fn swap_render(&self, render: Option<LocalRender>) -> bool {
         let mut graph = crate::GRAPH.lock().unwrap_or_else(|e| e.into_inner());
         let Some(peer) = graph
             .as_mut()
-            .and_then(|g| g.client.as_mut())
-            .and_then(|c| {
-                c.peers
+            .and_then(|graph| graph.client.as_mut())
+            .and_then(|client| {
+                client
+                    .peers
                     .iter_mut()
-                    .find(|p| p.key == self.key && p.primary && !p.to_input)
+                    .find(|peer| peer.key == self.key && peer.primary && !peer.to_input)
             })
         else {
             return false;
@@ -198,7 +224,7 @@ impl Remote {
         &mut self,
         render: impl FnMut(Block, &[f64], &mut [f64]) -> bool + Send + 'static,
     ) -> bool {
-        if !self.passthrough || self.local || self.pipe.get(CLAIM) != 3 {
+        if !self.passthrough || self.local || self.pipe.get(CLAIM) != CLAIM_PAUSED {
             return false;
         }
         self.local = self.swap_render(Some(Box::new(render)));
@@ -216,25 +242,27 @@ impl Remote {
         if self.is_closed() {
             return Err(Error::Init);
         }
-        let p = &self.pipe;
-        let request = p.get(REQUEST);
+        let pipe = &self.pipe;
+        let request = pipe.get(REQUEST);
         // Resuming can release an unprocessed request. Keep its cancellation
         // across repeated pauses until a real return replaces it. LOOP_ACTIVE
         // belongs to the host and may still describe a completed return.
         let mut flags = self.capability_flags();
-        if request != p.get(FINISHED) || p.get(CLIENT_FLAGS) & CANCELLED != 0 {
+        if request != pipe.get(FINISHED) || pipe.get(CLIENT_FLAGS) & CANCELLED != 0 {
             flags |= CANCELLED;
         }
-        p.put(CLIENT_FLAGS, flags);
-        p.put(FINISHED, request);
-        p.put(CLAIM, 1);
+        pipe.put(CLIENT_FLAGS, flags);
+        pipe.put(FINISHED, request);
+        pipe.put(CLAIM, CLAIM_ACTIVE);
         Ok(())
     }
+
     pub fn pause(&mut self) {
-        self.pipe.put(CLAIM, 3);
+        self.pipe.put(CLAIM, CLAIM_PAUSED);
         self.detach();
         signal(&self.pipe.done)
     }
+
     // The host queues the last reset before closing the old pipe. Recheck
     // after observing CLOSED, even if it happened inside the DAW callback.
     // Give the worker one more turn to drain notices without returning audio.
@@ -249,114 +277,131 @@ impl Remote {
     pub fn process(&mut self, process: impl FnOnce(Block, &[f64], &mut [f64])) -> Result<bool> {
         self.process_until(|| false, process)
     }
+
     pub fn process_until(
         &mut self,
         stopped: impl Fn() -> bool,
         process: impl FnOnce(Block, &[f64], &mut [f64]),
     ) -> Result<bool> {
-        let p = &self.pipe;
+        let pipe = &self.pipe;
         let until = Instant::now() + Duration::from_millis(500);
-        let seq = loop {
-            if stopped() || p.get(NOTICES) != 0 {
+        let sequence = loop {
+            if stopped() || pipe.get(NOTICES) != 0 {
                 return Ok(false);
             }
-            if p.get(CLOSED) != 0 {
+            if pipe.get(CLOSED) != 0 {
                 return self.closed_result();
             }
-            let s = p.get(REQUEST);
-            if s != p.get(FINISHED) {
-                break s;
+            let request = pipe.get(REQUEST);
+            if request != pipe.get(FINISHED) {
+                break request;
             }
-            if !wait(&p.request, until) {
+            if !wait(&pipe.request, until) {
                 return Ok(false);
             }
         };
         if self.passthrough {
             // Preserve the empty SPEAKERS contribution, including signed zero.
-            for (word, x) in p.bank(BASE, self.mix.len()).iter().zip(&mut self.mix) {
-                *x = f64::from_bits(word.load(Relaxed)) + 0.;
+            for (word, sample) in pipe
+                .bank(BASE, self.host_input.len())
+                .iter()
+                .zip(&mut self.host_input)
+            {
+                *sample = f64::from_bits(word.load(Relaxed)) + 0.;
             }
         } else {
-            p.receive(BASE, &mut self.physical, false);
-            p.receive(BASE + p.n(), &mut self.wdm, false);
-            for (k, dst) in [&mut self.mix, &mut self.direct].into_iter().enumerate() {
-                self.inputs[k]
-                    .render(p.frames, &self.physical, dst)
+            pipe.receive(BASE, &mut self.physical, false);
+            pipe.receive(pipe.speakers_offset(), &mut self.wdm_scratch, false);
+            for (bank, dst) in [&mut self.host_input, &mut self.direct_output]
+                .into_iter()
+                .enumerate()
+            {
+                self.inputs[bank]
+                    .render(pipe.frames, &self.physical, dst)
                     .map_err(|_| Error::BadBuffers)?;
-                self.speakers[k]
-                    .render(p.frames, &self.wdm, &mut self.scratch[..p.n()])
+                self.speakers[bank]
+                    .render(
+                        pipe.frames,
+                        &self.wdm_scratch,
+                        &mut self.scratch[..pipe.asio_samples()],
+                    )
                     .map_err(|_| Error::BadBuffers)?;
-                for (x, y) in dst.iter_mut().zip(&self.scratch) {
-                    *x += *y
+                for (sample, contribution) in dst.iter_mut().zip(&self.scratch) {
+                    *sample += *contribution
                 }
             }
         }
-        let looping = p.get(LOOP_ACTIVE) == 1;
-        if let Some(l) = self.looper.as_mut().filter(|_| looping) {
-            p.receive(p.loop_in(), &mut l.last, false);
-            l.mix(p.frames, &mut self.mix, &mut self.direct);
+        let looping = pipe.get(LOOP_ACTIVE) == 1;
+        if let Some(looper) = self.looper.as_mut().filter(|_| looping) {
+            pipe.receive(pipe.loop_in_offset(), &mut looper.last, false);
+            looper.mix(pipe.frames, &mut self.host_input, &mut self.direct_output);
         }
-        self.output.fill(0.);
+        self.host_output.fill(0.);
         process(
             Block {
-                sequence: seq,
-                half: p.get(HALF) as i32,
-                reset: p.get(HALF) >> 32 == 1,
-                direct: p.get(DIRECT) as i32,
-                timestamp: p.get(STAMP),
-                position: p.get(POSITION),
+                sequence,
+                half: pipe.get(HALF) as i32,
+                // Older hosts used the high half as a reset indicator.
+                reset: pipe.get(HALF) >> 32 == 1,
+                direct: pipe.get(DIRECT) as i32,
+                timestamp: pipe.get(STAMP),
+                position: pipe.get(POSITION),
             },
-            &self.mix,
-            &mut self.output,
+            &self.host_input,
+            &mut self.host_output,
         );
-        if p.get(CLOSED) != 0 {
+        if pipe.get(CLOSED) != 0 {
             return self.closed_result();
         }
         if self.passthrough {
             // Identity routes have no LOOPER or capture dependencies. Fold
             // the silent direct return into the existing atomic publication.
-            for (word, x) in p
-                .bank(p.output(), self.output.len())
+            for (word, sample) in pipe
+                .bank(pipe.output_offset(), self.host_output.len())
                 .iter()
-                .zip(&self.output)
+                .zip(&self.host_output)
             {
-                word.store((x + 0.).to_bits(), Relaxed);
+                word.store((sample + 0.).to_bits(), Relaxed);
             }
         } else {
-            for (x, y) in self.output.iter_mut().zip(&self.direct) {
-                *x += *y
+            for (sample, contribution) in self.host_output.iter_mut().zip(&self.direct_output) {
+                *sample += *contribution
             }
             if !self.silent_capture {
                 self.capture[0]
-                    .render(p.frames, &self.mix, &mut self.wdm)
+                    .render(pipe.frames, &self.host_input, &mut self.wdm_scratch)
                     .map_err(|_| Error::BadBuffers)?;
                 self.capture[1]
-                    .render(p.frames, &self.output, &mut self.scratch[..32 * p.frames])
+                    .render(
+                        pipe.frames,
+                        &self.host_output,
+                        &mut self.scratch[..WDM_CHANNELS * pipe.frames],
+                    )
                     .map_err(|_| Error::BadBuffers)?;
-                for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
-                    *x += *y
+                for (sample, contribution) in self.wdm_scratch.iter_mut().zip(&self.scratch) {
+                    *sample += *contribution
                 }
             }
-            p.send(p.output(), &self.output);
+            pipe.send(pipe.output_offset(), &self.host_output);
         }
         if looping {
-            if let Some(l) = self.looper.as_mut() {
-                l.render(p.frames, &self.mix, &self.output);
-                p.send(p.loop_out(), &l.last);
+            if let Some(looper) = self.looper.as_mut() {
+                looper.render(pipe.frames, &self.host_input, &self.host_output);
+                pipe.send(pipe.loop_out_offset(), &looper.last);
             } else {
                 // The host may have sampled the previous owner's HAS_LOOPER
                 // before this client enabled. It still expects a fresh return.
-                for sample in p.bank(p.loop_out(), LOOP_CHANNELS * p.frames) {
+                for sample in pipe.bank(pipe.loop_out_offset(), LOOP_CHANNELS * pipe.frames) {
                     sample.store(0, Relaxed);
                 }
             }
         }
         if !self.silent_capture {
-            p.send(p.output() + p.n(), &self.wdm);
+            pipe.send(pipe.mix_offset(), &self.wdm_scratch);
         } else if !self.silent_capture_sent {
             // Legacy hosts read this bank unconditionally. Clear it once per
-            // owner instead of sending self.wdm, which may contain SPEAKERS.
-            for sample in p.bank(p.output() + p.n(), self.wdm.len()) {
+            // owner instead of sending self.wdm_scratch, which may contain SPEAKERS.
+            for sample in pipe.bank(pipe.mix_offset(), self.wdm_scratch.len()) {
                 sample.store(0, Relaxed);
             }
             self.silent_capture_sent = true;
@@ -369,12 +414,13 @@ impl Remote {
             } else {
                 0
             };
-        p.put(CLIENT_FLAGS, flags);
-        p.put(FINISHED, seq);
-        signal(&p.done);
+        pipe.put(CLIENT_FLAGS, flags);
+        pipe.put(FINISHED, sequence);
+        signal(&pipe.done);
         Ok(true)
     }
 }
+
 impl Drop for Remote {
     fn drop(&mut self) {
         self.detach();

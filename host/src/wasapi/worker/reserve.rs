@@ -12,21 +12,31 @@ pub(super) struct Reserve {
 impl Reserve {
     // At 20 ms per transfer, the old 20 ms target left only one ASIO
     // block for jitter. Keep another 4 ms for clock drift and scheduling.
-    const HEADROOM_MS: usize = 4;
+    pub(super) const HEADROOM_MS: usize = 4;
     const MAX_EXTRA_MS: usize = 60;
 
-    pub fn observe(&mut self, q: &Queue, rate: usize, packet: usize, starved: bool) -> bool {
-        let ms = rate.div_ceil(1000);
-        let previous = self.last_period.replace(packet).unwrap_or(packet);
+    pub fn observe(
+        &mut self,
+        queue: &Queue,
+        rate: usize,
+        packet_frames: usize,
+        starved: bool,
+    ) -> bool {
+        let frames_per_ms = rate.div_ceil(1000);
+        let previous = self
+            .last_period
+            .replace(packet_frames)
+            .unwrap_or(packet_frames);
         // Ignore an isolated double packet (a delayed Windows notification).
         // On startup the very first packet must already be safe to consume.
-        let regular = previous.min(packet);
-        let limit = (Self::MAX_EXTRA_MS * ms).min(q.capacity() / 2 - q.base);
-        let floor = (regular + Self::HEADROOM_MS * ms).saturating_sub(rate / 50);
-        let current = q.target() - q.base;
+        let regular = previous.min(packet_frames);
+        let limit = (Self::MAX_EXTRA_MS * frames_per_ms).min(queue.capacity() / 2 - queue.base);
+        let floor = (regular + Self::HEADROOM_MS * frames_per_ms)
+            .saturating_sub(Queue::reserve_frames(rate));
+        let current = queue.target() - queue.base;
         let mut next = current;
         if starved {
-            self.margin = (self.margin + Self::HEADROOM_MS * ms).min(limit);
+            self.margin = (self.margin + Self::HEADROOM_MS * frames_per_ms).min(limit);
             self.quiet = 0;
         }
         let desired = (floor + self.margin).min(limit);
@@ -34,14 +44,16 @@ impl Reserve {
             next = desired;
             self.quiet = 0;
         } else if (current > desired || self.margin != 0) && !starved {
-            self.quiet += packet;
+            self.quiet += packet_frames;
             // Lower the target, never discard audio to get there. Release a
             // temporary large period faster than a genuine starvation margin.
+            // Remove 1 ms every two quiet seconds after a period change.
+            // After starvation require 30 quiet seconds per step instead.
             if desired < current && self.quiet >= rate * 2 {
-                next = current.saturating_sub(ms).max(desired);
+                next = current.saturating_sub(frames_per_ms).max(desired);
                 self.quiet = 0;
             } else if self.margin != 0 && self.quiet >= rate * 30 {
-                self.margin = self.margin.saturating_sub(ms);
+                self.margin = self.margin.saturating_sub(frames_per_ms);
                 next = (floor + self.margin).min(limit);
                 self.quiet = 0;
             }
@@ -49,7 +61,7 @@ impl Reserve {
         if next == current {
             return false;
         }
-        q.set_extra(next);
+        queue.set_extra(next);
         true
     }
 }

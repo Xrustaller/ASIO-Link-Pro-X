@@ -1,3 +1,4 @@
+//! Prepare routing and buffer ownership outside the ASIO callback.
 use super::*;
 use asio_link_core::oas::Profile;
 use asio_link_core::{
@@ -10,25 +11,33 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+// Wire values from ASIOError used by IASIO::getChannelInfo.
+const ASE_NOT_PRESENT: i32 = -1000;
+const ASE_INVALID_PARAMETER: i32 = -998;
+const ASE_INVALID_MODE: i32 = -997;
+
 pub type Transfer = unsafe extern "system" fn(*mut u8, usize) -> i32;
 #[derive(Clone)]
 enum Transport {
     Callback(Transfer),
     Native(Arc<vad::Link>),
 }
+
 impl Transport {
-    unsafe fn exchange(&self, b: &mut [u8]) -> Option<usize> {
+    unsafe fn exchange(&self, packet: &mut [u8]) -> Option<usize> {
         match self {
-            Self::Callback(send) => usize::try_from(send(b.as_mut_ptr(), b.len())).ok(),
-            Self::Native(link) => link.exchange(b),
+            Self::Callback(send) => usize::try_from(send(packet.as_mut_ptr(), packet.len())).ok(),
+            Self::Native(link) => link.exchange(packet),
         }
     }
 }
+
 struct Endpoint {
     bus: Bus,
     send: Transport,
     capture: Vec<f64>,
 }
+
 #[link(name = "winmm")]
 extern "system" {
     pub(crate) fn timeGetTime() -> u32;
@@ -58,9 +67,13 @@ pub(super) struct ClientChannel {
     // u64 storage guarantees alignment for every ASIO sample type.
     data: [Vec<u64>; 2],
 }
+
 // ASIOTimeInfo flags are independent. Never read an unspecified field.
 const SYSTEM_TIME_VALID: u32 = 1;
 const SAMPLE_POSITION_VALID: u32 = 2;
+// Nanosecond timestamps can jitter. A backward jump beyond one second
+// indicates that the device restarted its clock.
+const CLOCK_REWIND_NS: i64 = 1_000_000_000;
 unsafe fn asio_counter(words: *const u32, index: usize) -> u64 {
     // ASIOTimeStamp and ASIOSamples are high DWORD first on Windows.
     (u64::from(words.add(index).read_unaligned()) << 32)
@@ -71,12 +84,13 @@ enum CallbackClock {
     Windows { stamp: u64, at: Instant },
     Driver { stamp: u64, at: Instant },
 }
+
 impl CallbackClock {
     // Sample Windows uptime once, outside the callback. Instant then tracks
     // sub-millisecond buffers and keeps advancing across timeGetTime rollover.
     fn windows(millis: u32, at: Instant) -> Self {
         Self::Windows {
-            stamp: u64::from(millis) * 1_000_000,
+            stamp: u64::from(millis) * 1_000_000, // Windows reports milliseconds, ASIO expects nanoseconds.
             at,
         }
     }
@@ -88,7 +102,7 @@ impl CallbackClock {
             let reset = match self {
                 Self::Driver {
                     stamp: previous, ..
-                } => previous.wrapping_sub(stamp) as i64 > 1_000_000_000,
+                } => previous.wrapping_sub(stamp) as i64 > CLOCK_REWIND_NS,
                 Self::Windows { .. } => false,
             };
             *self = Self::Driver { stamp, at: now };
@@ -111,9 +125,9 @@ pub(super) struct Client {
     pub(super) buffer_use: BufferUse,
     hardware_routes: HardwareRoutes,
     pub(super) hardware: Vec<f64>,
-    input: Matrix,
-    mix: Vec<f64>,
-    tmp: Vec<f64>,
+    input_routes: Matrix,
+    host_input: Vec<f64>,
+    decoded_channel: Vec<f64>,
     frames: usize,
     pub(super) callbacks: ClientCallbacks,
     endpoint: Option<Endpoint>,
@@ -128,6 +142,7 @@ pub(super) struct Client {
     meter_feed: Option<Arc<meter_feed::Feed>>,
     tool: Option<ToolSignal>,
 }
+
 mod callback;
 
 struct Settings {
@@ -146,9 +161,12 @@ pub struct Bridge {
     object: Ptr,
     settings: Mutex<Settings>,
     count: usize,
+    // Only the owner thread changes the session. A synchronous callback
+    // can query the bridge while a control call is in progress.
     session: UnsafeCell<Option<Session>>,
     transport: Option<(LegacyDeviceLayout, Transport)>,
 }
+
 impl Bridge {
     /// # Safety
     /// The caller provides a live x64 IASIO interface, observes its apartment
@@ -157,7 +175,7 @@ impl Bridge {
         if object.is_null() || count == 0 || count > i32::MAX as usize {
             return Err(Error::InvalidConfig);
         }
-        call!(object, 1, u32);
+        call!(object, asio_slot::ADD_REF, u32);
         Ok(Self {
             object,
             settings: Mutex::new(Settings {
@@ -169,12 +187,14 @@ impl Bridge {
             transport: None,
         })
     }
+
     /// # Safety
     /// Transport must be valid until the last release, synchronous and
     /// must never retain the packet address or call stream controls.
     pub unsafe fn transport(&mut self, layout: LegacyDeviceLayout, send: Transfer) {
         self.transport = Some((layout, Transport::Callback(send)))
     }
+
     /// Attach only to a newly constructed host. A busy VAD is left alone.
     pub fn attach_vad(&mut self) -> std::result::Result<LegacyDeviceLayout, vad::Fault> {
         if self.transport.is_some() || self.session.get_mut().is_some() {
@@ -184,9 +204,11 @@ impl Bridge {
         self.bind_link(layout, link);
         Ok(layout)
     }
+
     pub(crate) fn bind_link(&mut self, layout: LegacyDeviceLayout, link: vad::Link) {
         self.transport = Some((layout, Transport::Native(Arc::new(link))));
     }
+
     /// Serialize with lifecycle calls. Busy means nothing was committed.
     /// No driver calls, allocations or frees while the render graph is locked.
     pub fn update_profile(&self, profile: Profile) -> Result<()> {
@@ -216,8 +238,8 @@ impl Bridge {
                 let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
                 let endpoint = guard
                     .as_mut()
-                    .and_then(|g| g.client.as_mut())
-                    .and_then(|c| c.endpoint.as_mut())
+                    .and_then(|graph| graph.client.as_mut())
+                    .and_then(|client| client.endpoint.as_mut())
                     .ok_or(Error::Init)?;
                 endpoint
                     .bus
@@ -230,9 +252,10 @@ impl Bridge {
             settings.profile.copy_wdm_delays_from(&profile);
             return Ok(());
         }
-        let mut input =
+        // DRIVER IN (group 1) can feed either HOST IN or HOST OUT directly.
+        let mut to_host_in =
             Matrix::from_profile(&profile, 1, 0, false).map_err(|_| Error::InvalidConfig)?;
-        let mut output =
+        let mut to_host_out =
             Matrix::from_profile(&profile, 1, 1, false).map_err(|_| Error::InvalidConfig)?;
         if let Some(rate) = settings.active_rate {
             let mut hardware_routes = HardwareRoutes::prepare(&profile)?;
@@ -247,16 +270,19 @@ impl Bridge {
             let graph = guard.as_mut().ok_or(Error::Init)?;
             let client = graph.client.as_mut().ok_or(Error::Init)?;
             match (&mut client.endpoint, &mut routing) {
-                (Some(e), Some(r)) => e.bus.swap_routing(r).map_err(|_| Error::InvalidConfig)?,
+                (Some(endpoint), Some(prepared_routing)) => endpoint
+                    .bus
+                    .swap_routing(prepared_routing)
+                    .map_err(|_| Error::InvalidConfig)?,
                 (None, None) => (),
                 _ => return Err(Error::Init),
             }
             if let Some(ports) = &mut client.ports {
                 std::mem::swap(&mut ports.plan, &mut plan)
             }
-            std::mem::swap(&mut client.input, &mut input);
+            std::mem::swap(&mut client.input_routes, &mut to_host_in);
             std::mem::swap(&mut client.hardware_routes, &mut hardware_routes);
-            std::mem::swap(&mut graph.mix, &mut output);
+            std::mem::swap(&mut graph.input_to_output, &mut to_host_out);
             // A callback must never observe the old microphone connected to
             // the new profile's destinations, even for one ASIO block.
             if let Some(next) = windows {
@@ -267,11 +293,13 @@ impl Bridge {
         settings.profile = profile.into_owned();
         Ok(())
     }
+
     /// Register only after createBuffers. The key belongs to one client
     /// and is invalidated on removal or disposal of this buffer set.
     pub fn add_peer(&self, timeout_ms: u32) -> Result<multi::Key> {
         self.join_peer(Some(timeout_ms), PeerRole::Client { to_input: false })
     }
+
     fn join_peer(&self, timeout_ms: Option<u32>, role: PeerRole) -> Result<multi::Key> {
         let settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
         let rate = settings.active_rate.ok_or(Error::Init)?;
@@ -290,75 +318,89 @@ impl Bridge {
             PeerRole::Client { to_input } => peer.to_input = to_input,
         }
         let key = peer.key;
-        let [input, output] = self.device_latency().unwrap_or([-1, -1]);
-        peer.latency(input, output);
+        // Preserve the unknown-latency sentinel if the driver declines this query.
+        let [input_latency, output_latency] = self.device_latency().unwrap_or([-1, -1]);
+        peer.latency(input_latency, output_latency);
         let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
-        let c = guard
+        let client = guard
             .as_mut()
-            .and_then(|g| g.client.as_mut())
+            .and_then(|graph| graph.client.as_mut())
             .ok_or(Error::Init)?;
-        if let Some(tool) = &c.tool {
+        if let Some(tool) = &client.tool {
             peer.widths(tool.config.inputs, tool.config.outputs);
         }
-        if peer.primary && c.peers.iter().any(|p| p.primary) {
+        if peer.primary && client.peers.iter().any(|peer| peer.primary) {
             return Err(Error::Busy);
         }
-        c.peers.try_reserve(1).map_err(|_| Error::Allocation)?;
-        c.peers.push(peer);
-        if let Some(e) = &mut c.endpoint {
-            e.bus.shared_speakers(true)
+        client.peers.try_reserve(1).map_err(|_| Error::Allocation)?;
+        client.peers.push(peer);
+        if let Some(endpoint) = &mut client.endpoint {
+            endpoint.bus.shared_speakers(true)
         }
         Ok(key)
     }
+
     pub fn remove_peer(&self, key: multi::Key) -> Result<()> {
         let settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
         settings.active_rate.ok_or(Error::Init)?;
         let mut guard = GRAPH.try_lock().map_err(|_| Error::Busy)?;
-        let c = guard
+        let client = guard
             .as_mut()
-            .and_then(|g| g.client.as_mut())
+            .and_then(|graph| graph.client.as_mut())
             .ok_or(Error::Init)?;
-        let i = c
+        let peer_index = client
             .peers
             .iter()
-            .position(|p| p.key == key)
+            .position(|peer| peer.key == key)
             .ok_or(Error::InvalidConfig)?;
-        let peer = c.peers.remove(i);
-        if let Some(e) = &mut c.endpoint {
-            e.bus.shared_speakers(!c.peers.is_empty())
+        let peer = client.peers.remove(peer_index);
+        if let Some(endpoint) = &mut client.endpoint {
+            endpoint.bus.shared_speakers(!client.peers.is_empty())
         }
         drop(guard);
         drop(peer);
         Ok(())
     }
+
     pub fn raw(&self) -> Ptr {
         self.object
     }
+
     pub fn count(&self) -> i32 {
         self.count as i32
     }
+
     unsafe fn describe(&self) -> Result<Vec<Info>> {
-        let (mut ni, mut no) = (0, 0);
+        let (mut physical_inputs, mut physical_outputs) = (0, 0);
         check(
-            9,
-            call!(self.object,9,i32,*mut i32=>&mut ni,*mut i32=>&mut no),
+            asio_slot::GET_CHANNELS,
+            call!(
+                self.object, asio_slot::GET_CHANNELS, i32,
+                *mut i32 => &mut physical_inputs,
+                *mut i32 => &mut physical_outputs,
+            ),
         )?;
         let mut info = Vec::new();
         info.try_reserve_exact(self.count * 2)
             .map_err(|_| Error::Allocation)?;
+        // Keep the most recent physical channel format for virtual lanes.
+        // Before the first successful query, use ASIOSTInt32LSB (18).
         let (mut kind, mut group) = (18, 0);
-        for (input, n) in [(1, ni), (0, no)] {
+        for (input, physical_count) in [(1, physical_inputs), (0, physical_outputs)] {
             for index in 0..self.count as i32 {
-                let mut ch = Info {
+                let mut channel = Info {
                     input,
                     index,
                     ..Default::default()
                 };
-                if index < n && call!(self.object,18,i32,*mut Info=>&mut ch) == 0 {
-                    kind = ch.kind;
-                    group = ch.group;
+                if index < physical_count
+                    && call!(self.object, asio_slot::GET_CHANNEL_INFO, i32, *mut Info => &mut channel)
+                        == 0
+                {
+                    kind = channel.kind;
+                    group = channel.group;
                 } else {
-                    ch = Info {
+                    channel = Info {
                         input,
                         index,
                         kind,
@@ -367,45 +409,49 @@ impl Bridge {
                     };
                     let label =
                         format!("Link{}{}", if input == 1 { "In" } else { "Out" }, index + 1);
-                    ch.name[..label.len()].copy_from_slice(label.as_bytes());
+                    channel.name[..label.len()].copy_from_slice(label.as_bytes());
                 }
-                info.push(ch);
+                info.push(channel);
             }
         }
         Ok(info)
     }
+
     /// # Safety
     /// The destination must be a writable ASIOChannelInfo.
     pub unsafe fn info(&self, out: *mut Info) -> i32 {
         if out.is_null() {
-            return -998;
+            return ASE_INVALID_PARAMETER;
         }
-        let n = (*out).index;
-        if n < 0 || n >= self.count() {
-            return -1000;
+        let index = (*out).index;
+        if index < 0 || index >= self.count() {
+            return ASE_NOT_PRESENT;
         }
-        let Ok(mut desc) = self.describe() else {
-            return -997;
+        let Ok(mut descriptions) = self.describe() else {
+            return ASE_INVALID_MODE;
         };
-        *out = desc.swap_remove(n as usize + if (*out).input == 0 { self.count } else { 0 });
+        // describe() appends all output descriptors after the input bank.
+        *out = descriptions
+            .swap_remove(index as usize + if (*out).input == 0 { self.count } else { 0 });
         0
     }
+
     /// # Safety
-    /// Caller supplies n initialized descriptors, valid callbacks through
+    /// Caller supplies buffer_count initialized descriptors, valid callbacks through
     /// dispose, and serializes control operations outside callbacks.
     pub unsafe fn create(
         &self,
-        ptr: *mut Buffer,
-        n: i32,
+        buffers: *mut Buffer,
+        buffer_count: i32,
         frames: i32,
         callbacks: *const ClientCallbacks,
     ) -> Result<()> {
         if (*self.session.get()).is_some() {
             return Err(Error::Busy);
         }
-        if ptr.is_null()
-            || n <= 0
-            || n as usize > self.count * 2
+        if buffers.is_null()
+            || buffer_count <= 0
+            || buffer_count as usize > self.count * 2
             || frames <= 0
             || callbacks.is_null()
         {
@@ -415,7 +461,7 @@ impl Bridge {
         if callbacks.plain.is_none() && callbacks.timed.is_none() {
             return Err(Error::InvalidConfig);
         }
-        let descriptors = std::slice::from_raw_parts_mut(ptr, n as usize);
+        let descriptors = std::slice::from_raw_parts_mut(buffers, buffer_count as usize);
         self.create_buffers(descriptors, frames, callbacks, BufferUse::Client)
     }
 
@@ -429,31 +475,31 @@ impl Bridge {
         if descriptors.is_empty() || frames <= 0 {
             return Err(Error::InvalidConfig);
         }
-        let desc = self.describe()?;
+        let descriptions = self.describe()?;
         let mut channels: Vec<ClientChannel> = Vec::new();
         channels
             .try_reserve_exact(descriptors.len())
             .map_err(|_| Error::Allocation)?;
-        let f = frames as usize;
-        for b in descriptors.iter() {
-            let input = b.input == 1;
-            let index = b.index as usize;
-            if !matches!(b.input, 0 | 1)
+        let frames_per_channel = frames as usize;
+        for descriptor in descriptors.iter() {
+            let input = descriptor.input == 1;
+            let index = descriptor.index as usize;
+            if !matches!(descriptor.input, 0 | 1)
                 || index >= self.count
                 || channels
                     .iter()
-                    .any(|c| c.input == input && c.index == index)
+                    .any(|client| client.input == input && client.index == index)
             {
                 return Err(Error::InvalidConfig);
             }
-            let kind = desc[index + if input { 0 } else { self.count }].kind;
+            let kind = descriptions[index + if input { 0 } else { self.count }].kind;
             let format = Format::from_asio(kind).ok_or(Error::Unsupported(kind))?;
             let codec = Channel {
                 format,
                 stride: format.width(),
             };
             let words = match buffer_use {
-                BufferUse::Client => (f * codec.stride).div_ceil(8),
+                BufferUse::Client => (frames_per_channel * codec.stride).div_ceil(size_of::<u64>()),
                 BufferUse::Mixer => 0,
             };
             channels.push(ClientChannel {
@@ -464,8 +510,9 @@ impl Bridge {
             });
         }
         let mut settings = self.settings.try_lock().map_err(|_| Error::Busy)?;
-        let matrix = |k| {
-            Matrix::from_profile(&settings.profile, 1, k, false).map_err(|_| Error::InvalidConfig)
+        let matrix = |bank| {
+            Matrix::from_profile(&settings.profile, 1, bank, false)
+                .map_err(|_| Error::InvalidConfig)
         };
         let client = Client {
             channels,
@@ -473,13 +520,13 @@ impl Bridge {
             hardware: Vec::new(),
             input_meter_samples: 0,
             buffer_use,
-            input: matrix(0)?,
-            mix: zeros(f * self.count)?,
-            tmp: match buffer_use {
-                BufferUse::Client => zeros(f)?,
+            input_routes: matrix(0)?,
+            host_input: zeros(frames_per_channel * self.count)?,
+            decoded_channel: match buffer_use {
+                BufferUse::Client => zeros(frames_per_channel)?,
                 BufferUse::Mixer => Vec::new(),
             },
-            frames: f,
+            frames: frames_per_channel,
             callbacks,
             endpoint: None,
             peers: Vec::new(),
@@ -493,15 +540,15 @@ impl Bridge {
             meter_feed: None,
             tool: None,
         };
-        let output = matrix(1)?;
-        call!(self.object, 1, u32);
+        let to_host_out = matrix(1)?;
+        call!(self.object, asio_slot::ADD_REF, u32);
         let mut session = Session::open(
             self.object,
             None,
             frames,
             self.count,
             self.count,
-            output,
+            to_host_out,
             Some(client),
         )?;
         let endpoint = match self.transport.clone() {
@@ -509,34 +556,38 @@ impl Bridge {
                 let mut bus = Bus::new(
                     layout,
                     &settings.profile,
-                    f,
+                    frames_per_channel,
                     session.rate as u32,
                     self.count,
                 )
                 .map_err(|_| Error::InvalidConfig)?;
                 if let Transport::Native(link) = &send {
-                    link.prepare(f).map_err(|_| Error::Init)?;
+                    link.prepare(frames_per_channel).map_err(|_| Error::Init)?;
                     bus.use_native_packets();
                     session.vad = Some(link.clone());
                 }
                 Some(Endpoint {
                     bus,
                     send,
-                    capture: zeros(32 * f)?,
+                    // Both ASIOVADPRO layouts expose 32 capture lanes (16×2 or 4×8).
+                    capture: zeros(WDM_CHANNELS * frames_per_channel)?,
                 })
             }
             None => None,
         };
         {
             let mut guard = GRAPH.lock().unwrap_or_else(|e| e.into_inner());
-            let c = guard
+            let client = guard
                 .as_mut()
-                .and_then(|g| g.client.as_mut())
+                .and_then(|graph| graph.client.as_mut())
                 .ok_or(Error::Init)?;
-            c.endpoint = endpoint;
+            client.endpoint = endpoint;
             if buffer_use == BufferUse::Client {
-                for (d, l) in descriptors.iter_mut().zip(&mut c.channels) {
-                    d.halves = [l.data[0].as_mut_ptr().cast(), l.data[1].as_mut_ptr().cast()];
+                for (descriptor, channel) in descriptors.iter_mut().zip(&mut client.channels) {
+                    descriptor.halves = [
+                        channel.data[0].as_mut_ptr().cast(),
+                        channel.data[1].as_mut_ptr().cast(),
+                    ];
                 }
             }
         }
@@ -544,16 +595,19 @@ impl Bridge {
         *self.session.get() = Some(session);
         Ok(())
     }
+
     /// # Safety
     /// Control methods must be serialized and never invoked from the callback.
     pub unsafe fn start(&self) -> Result<()> {
         (*self.session.get()).as_mut().ok_or(Error::Init)?.start()
     }
+
     /// # Safety
     /// Same contract as start.
     pub unsafe fn stop(&self) -> Result<()> {
         (*self.session.get()).as_mut().ok_or(Error::Init)?.stop()
     }
+
     /// # Safety
     /// Same contract as start. Invalidates all client buffer pointers.
     pub unsafe fn dispose(&self) -> Result<()> {
@@ -563,11 +617,12 @@ impl Bridge {
         Ok(())
     }
 }
+
 impl Drop for Bridge {
     fn drop(&mut self) {
         drop(self.session.get_mut().take());
         unsafe {
-            call!(self.object, 2, u32);
+            call!(self.object, asio_slot::RELEASE, u32);
         }
     }
 }
@@ -585,31 +640,40 @@ pub struct ToolConfig {
     pub strict: bool,
     pub allow32: bool,
 }
+
 struct ToolSignal {
     config: ToolConfig,
     rate: f64,
     tone: bool,
     through: bool,
 }
+
 impl ToolSignal {
-    fn add(&self, pos: u64, f: usize, input: &[f64], output: &mut [f64]) {
+    fn add(&self, position: u64, frames: usize, input: &[f64], output: &mut [f64]) {
         // Tool 140008d90 generates a half-scale sine. Send IN to OUT
         // replaces it for matching channel numbers in the second pass.
-        for ch in 0..self.config.outputs {
-            let lane = &mut output[ch * f..(ch + 1) * f];
-            if self.through && ch < self.config.inputs {
-                for (y, x) in lane.iter_mut().zip(&input[ch * f..]) {
-                    *y += *x
+        const TEST_TONE_HZ: f64 = 440.;
+        const TEST_AMPLITUDE: f64 = 0.5;
+        for channel in 0..self.config.outputs {
+            let lane = &mut output[channel * frames..(channel + 1) * frames];
+            if self.through && channel < self.config.inputs {
+                for (output_sample, input_sample) in lane.iter_mut().zip(&input[channel * frames..])
+                {
+                    *output_sample += *input_sample
                 }
             } else if self.tone {
-                for (i, y) in lane.iter_mut().enumerate() {
-                    let n = (pos as u32).wrapping_add(i as u32);
-                    *y += 0.5 * (n as f64 * (std::f64::consts::TAU * 440. / self.rate)).sin()
+                for (offset, output_sample) in lane.iter_mut().enumerate() {
+                    // Match the original tone generator’s 32-bit sample counter.
+                    let sample_index = (position as u32).wrapping_add(offset as u32);
+                    *output_sample += TEST_AMPLITUDE
+                        * (sample_index as f64 * (std::f64::consts::TAU * TEST_TONE_HZ / self.rate))
+                            .sin()
                 }
             }
         }
     }
 }
+
 pub struct Standalone {
     meter_feed: Arc<meter_feed::Feed>,
     pub(crate) windows_monitor: std::cell::RefCell<crate::wasapi::Devices>,
@@ -621,6 +685,7 @@ pub struct Standalone {
     physical: [i32; 2],
     latency: std::cell::Cell<Option<[i32; 2]>>,
 }
+
 mod standalone;
 pub use standalone::DawReset;
 #[cfg(test)]
@@ -633,9 +698,10 @@ mod tool_tests {
         meter.record(&[0.25, 0., -0.5, 0.], 2);
         assert_eq!(&meter.0[..3], &[0.75, 0.5, 0.]);
     }
+
     #[test]
     fn stereo_tone_and_smaller_input() {
-        let mut t = ToolSignal {
+        let mut signal = ToolSignal {
             config: ToolConfig {
                 inputs: 1,
                 outputs: 2,
@@ -646,21 +712,21 @@ mod tool_tests {
             through: true,
         };
         let input = vec![0.25; 96000];
-        let mut out = vec![0.; 96000];
-        t.add(0, 48000, &input, &mut out);
-        assert!(out[..48000].iter().all(|v| *v == 0.25));
+        let mut output = vec![0.; 96000];
+        signal.add(0, 48000, &input, &mut output);
+        assert!(output[..48000].iter().all(|sample| *sample == 0.25));
         assert_eq!(
-            out[48000..]
+            output[48000..]
                 .windows(2)
-                .filter(|x| x[0] <= 0. && x[1] > 0.)
+                .filter(|pair| pair[0] <= 0. && pair[1] > 0.)
                 .count(),
             440
         );
-        assert!(out.iter().all(|v| v.abs() <= 0.5));
-        t.through = false;
+        assert!(output.iter().all(|sample| sample.abs() <= 0.5));
+        signal.through = false;
         let mut block = vec![0.; 512];
-        t.add(256, 256, &input, &mut block);
-        assert_eq!(block[..256], out[48256..48512]);
+        signal.add(256, 256, &input, &mut block);
+        assert_eq!(block[..256], output[48256..48512]);
     }
 }
 

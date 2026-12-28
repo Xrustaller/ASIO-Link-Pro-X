@@ -7,6 +7,7 @@ pub(crate) use tools::check_tools;
 pub(crate) use windows_audio::choose_devices;
 mod network;
 use network::network;
+pub(crate) use network::NetworkRecord;
 mod auxiliary;
 use auxiliary::{extra, read_profile};
 
@@ -21,25 +22,29 @@ pub(crate) use finalize::{
     FINISH_TIMER,
 };
 
+// asio_link_host::media::Job reports a compact status code for both FLAC and TCP workers.
+pub(crate) const JOB_ACTIVE: u8 = 1;
+pub(crate) const JOB_FAILED: u8 = 3;
+
 unsafe fn choose(win: HWND, title: &str, filter: &str, save: bool) -> Option<PathBuf> {
-    let mut buf = [0u16; 32768];
+    let mut path_buffer = [0u16; PATH_BUFFER_UNITS];
     let caption = HSTRING::from(title);
     let filter = HSTRING::from(filter);
     let folder = save
         .then(profiles::recording_dir)
         .flatten()
-        .map(|p| HSTRING::from(p.as_os_str()));
-    let mut d = OPENFILENAMEW {
+        .map(|path| HSTRING::from(path.as_os_str()));
+    let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: win,
         lpstrTitle: PCWSTR(caption.as_ptr()),
         lpstrInitialDir: folder
             .as_ref()
-            .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            .map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr())),
         lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
+        lpstrFile: PWSTR(path_buffer.as_mut_ptr()),
+        nMaxFile: path_buffer.len() as u32,
         Flags: OFN_EXPLORER
             | OFN_NOCHANGEDIR
             | OFN_PATHMUSTEXIST
@@ -51,49 +56,59 @@ unsafe fn choose(win: HWND, title: &str, filter: &str, save: bool) -> Option<Pat
         ..Default::default()
     };
     if !(if save {
-        GetSaveFileNameW(&mut d)
+        GetSaveFileNameW(&mut dialog)
     } else {
-        GetOpenFileNameW(&mut d)
+        GetOpenFileNameW(&mut dialog)
     })
     .as_bool()
     {
         return None;
     }
     let mut path = PathBuf::from(OsString::from_wide(
-        &buf[..buf.iter().position(|&x| x == 0)?],
+        &path_buffer[..path_buffer.iter().position(|&x| x == 0)?],
     ));
     if save && path.extension().is_none() {
         path.set_extension("flac");
     }
     Some(path)
 }
+
+// Driver control panels may dispatch window messages while open. Temporarily
+// move the session out of App so a reentrant callback cannot borrow it twice.
 pub(crate) fn control(op: impl FnOnce(&mut Live) -> Result<(), String>) -> Result<(), String> {
-    let Some(mut l) = app(|a| {
-        let l = a.live.take();
-        a.switching = l.is_some();
-        l
+    let Some(mut session) = app(|model| {
+        let session = model.live.take();
+        model.switching = session.is_some();
+        session
     }) else {
         return Err(asio_link_host::tr!(START_ASIO_FIRST).into());
     };
-    let result = op(&mut l);
-    app(|a| {
-        a.live = Some(l);
-        a.finish_switch();
+    let result = op(&mut session);
+    app(|model| {
+        model.live = Some(session);
+        model.finish_switch();
     });
     result
 }
-pub(crate) fn record_enabled(a: &App) -> bool {
-    !a.saving_flac()
-        && a.live
-            .as_ref()
-            .is_some_and(|l| l.jobs[0].is_some() || a.count(7) > 0)
+
+pub(crate) fn record_enabled(model: &App) -> bool {
+    !model.saving_flac()
+        && model.live.as_ref().is_some_and(|session| {
+            session.jobs[crate::live::RECORDING_JOB].is_some() || model.count(HOST_OUT) > 0
+        })
 }
+
 unsafe fn record(win: HWND) -> Result<(), String> {
-    if !app(|a| record_enabled(a)) {
+    if !app(|model| record_enabled(model)) {
         return Ok(());
     }
-    if app(|a| a.live.as_ref().is_some_and(|s| s.jobs[0].is_some())) {
-        return control(|l| stop_record(win, l));
+    if app(|model| {
+        model
+            .live
+            .as_ref()
+            .is_some_and(|running| running.jobs[crate::live::RECORDING_JOB].is_some())
+    }) {
+        return control(|session| stop_record(win, session));
     }
     let Some(path) = choose(
         win,
@@ -105,100 +120,106 @@ unsafe fn record(win: HWND) -> Result<(), String> {
     };
     if !path
         .extension()
-        .is_some_and(|v| v.eq_ignore_ascii_case("flac"))
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("flac"))
     {
         return Err(asio_link_host::tr!(USE_THE_FLAC_EXTENSION).into());
     }
-    control(|l| {
-        l.jobs[0] = Some(l.stream().record(&path).map_err(|e| e.to_string())?);
+    control(|session| {
+        session.jobs[crate::live::RECORDING_JOB] =
+            Some(session.stream().record(&path).map_err(|e| e.to_string())?);
         Ok(())
     })?;
     profiles::remember_recording(&path);
     Ok(())
 }
+
 // Retain the numbers only. Opening diagnostics after a recovery or language
 // change must never depend on the old driver's lifetime or locale.
 pub(crate) struct WdmSummary {
     rate: f64,
     frames: i32,
-    max_read: u64,
-    max_write: u64,
+    max_read_us: u64,
+    max_write_us: u64,
     waits: Option<asio_link_host::vad::TransferWaits>,
-    reads: u64,
-    writes: u64,
-    formats: u64,
+    failed_reads: u64,
+    failed_writes: u64,
+    invalid_formats: u64,
 }
 
 impl WdmSummary {
-    fn read(l: &Live) -> Option<Self> {
-        let stats = l.activity.wdm.as_ref().filter(|_| l.wdm)?;
-        let timing = l.activity.timing;
+    fn read(session: &Live) -> Option<Self> {
+        let stats = session.activity.wdm.as_ref().filter(|_| session.wdm)?;
+        let timing = session.activity.timing;
         Some(Self {
-            rate: l.stream().rate(),
-            frames: l.stream().frames(),
-            max_read: timing.max_wdm_read,
-            max_write: timing.max_wdm_write,
-            waits: l.activity.wdm_waits,
-            reads: stats.failed_reads,
-            writes: stats.failed_writes,
-            formats: stats.invalid_formats,
+            rate: session.stream().rate(),
+            frames: session.stream().frames(),
+            max_read_us: timing.max_wdm_read,
+            max_write_us: timing.max_wdm_write,
+            waits: session.activity.wdm_waits,
+            failed_reads: stats.failed_reads,
+            failed_writes: stats.failed_writes,
+            invalid_formats: stats.invalid_formats,
         })
     }
 
-    pub(crate) fn failure(l: &Live) -> Option<Self> {
+    pub(crate) fn failure(session: &Live) -> Option<Self> {
         // Pending I/O alone is normal for an overlapped device.
-        Self::read(l).filter(|s| {
-            s.reads != 0
-                || s.writes != 0
-                || s.formats != 0
-                || s.waits
-                    .is_some_and(|w| w.timeouts != 0 || w.cancel_requests != 0 || w.retired != 0)
-                || l.activity.reset_reason == Some(asio_link_host::ResetReason::Wdm)
+        Self::read(session).filter(|summary| {
+            summary.failed_reads != 0
+                || summary.failed_writes != 0
+                || summary.invalid_formats != 0
+                || summary.waits.is_some_and(|waits| {
+                    waits.timeouts != 0 || waits.cancel_requests != 0 || waits.retired != 0
+                })
+                || session.activity.reset_reason == Some(asio_link_host::ResetReason::Wdm)
         })
     }
 
     fn report(&self) -> String {
         use asio_link_host::local_format;
-        let mut text = local_format!(FMT_WDM_MAXIMUM, self.max_read, self.max_write);
-        if let Some(w) = self.waits {
+        let mut text = local_format!(FMT_WDM_MAXIMUM, self.max_read_us, self.max_write_us);
+        if let Some(waits) = self.waits {
             text.push_str(&local_format!(
                 FMT_WDM_WAITS,
-                w.pending,
-                w.timeouts,
-                w.cancel_requests,
-                w.retired
+                waits.pending,
+                waits.timeouts,
+                waits.cancel_requests,
+                waits.retired
             ));
         }
         text.push_str(&local_format!(
             FMT_WDM_ERRORS,
-            self.reads,
-            self.writes,
-            self.formats
+            self.failed_reads,
+            self.failed_writes,
+            self.invalid_formats
         ));
         text
     }
 }
 
-fn current_wdm(l: &Live) -> Option<String> {
-    let summary = WdmSummary::read(l)?;
-    let stats = l.activity.wdm.as_ref()?;
+fn current_wdm(session: &Live) -> Option<String> {
+    let summary = WdmSummary::read(session)?;
+    let stats = session.activity.wdm.as_ref()?;
     let mut text = format!(
         "{}\n{}\n",
         summary.report(),
         asio_link_host::tr!(WDM_FIRST_SIGNAL)
     );
-    for (i, r) in stats.runs[..stats.devices].iter().enumerate() {
+    // Row one carries MIX OUT. Driver errors set the high bit of the status word.
+    const MIX_STREAMS: usize = 1;
+    const WDM_ERROR: u32 = 1 << 31;
+    for (i, run_stats) in stats.runs[..stats.devices].iter().enumerate() {
         if let Some(hz) = stats.mix_mismatched_hz[i] {
             text.push_str(&format!(
                 "\nMIX OUT {:02}   {hz} Hz · ASIO {} Hz",
                 i + 1,
                 summary.rate
             ));
-        } else if stats.streams[1][i].code >= 0x80000000 {
+        } else if stats.streams[MIX_STREAMS][i].code >= WDM_ERROR {
             text.push_str(&format!(
                 "\nMIX OUT {:02}   0x{:08X}",
                 i + 1,
-                stats.streams[1][i].code
+                stats.streams[MIX_STREAMS][i].code
             ));
         }
         if let Some(hz) = stats.mismatched_hz[i] {
@@ -210,40 +231,40 @@ fn current_wdm(l: &Live) -> Option<String> {
             ));
             continue;
         }
-        if r.starts == 0 {
+        if run_stats.starts == 0 {
             continue;
         }
-        let t = r
+        let first_signal = run_stats
             .first
-            .map(|v| asio_link_host::local_format!(FMT_MS, v as f64 * 1000. / summary.rate))
+            .map(|frame| asio_link_host::local_format!(FMT_MS, frame as f64 * 1000. / summary.rate))
             .unwrap_or(asio_link_host::tr!(SILENCE).into());
         text.push_str(&asio_link_host::local_format!(
             FMT_STARTS_SILENT,
             i + 1,
-            if r.running {
+            if run_stats.running {
                 asio_link_host::tr!(ACTIVE)
             } else {
                 asio_link_host::tr!(PAUSED)
             },
-            t,
-            r.starts,
-            r.silent_runs
+            first_signal,
+            run_stats.starts,
+            run_stats.silent_runs
         ));
     }
     Some(text)
 }
 
-fn wdm_diagnostics(a: &App) -> String {
+fn wdm_diagnostics(model: &App) -> String {
     use asio_link_host::{local_format, tr};
-    let previous = a.last_wdm_failure.as_ref().map(|s| {
-        let title = local_format!(FMT_WDM_LAST_FAILURE, s.rate, s.frames);
-        format!("{title}\n{}", s.report())
+    let previous = model.last_wdm_failure.as_ref().map(|summary| {
+        let title = local_format!(FMT_WDM_LAST_FAILURE, summary.rate, summary.frames);
+        format!("{title}\n{}", summary.report())
     });
-    let Some(l) = a.live.as_ref().filter(|l| l.wdm) else {
+    let Some(session) = model.live.as_ref().filter(|session| session.wdm) else {
         return previous.unwrap_or_default();
     };
-    let warnings: Vec<_> = l.warnings.iter().cloned().collect();
-    let current = wdm_report(&warnings, current_wdm(l));
+    let warnings: Vec<_> = session.warnings.iter().cloned().collect();
+    let current = wdm_report(&warnings, current_wdm(session));
     match previous {
         Some(old) => format!("{old}\n\n{}\n{current}", tr!(WDM_CURRENT_SESSION)),
         None => current,
@@ -275,9 +296,9 @@ fn wdm_report_shows_failures_before_and_after_first_block() {
     assert_eq!(wdm_report(&[], Some("stats".into())), "stats");
 }
 
-fn module_status(a: &App) -> String {
+fn module_status(model: &App) -> String {
     use asio_link_host::tr;
-    let Some(l) = &a.live else {
+    let Some(session) = &model.live else {
         return tr!(ASIO_STOPPED).into();
     };
     let state = |on| {
@@ -287,33 +308,33 @@ fn module_status(a: &App) -> String {
             tr!(OFF)
         }
     };
-    let job = |i: usize| match &l.jobs[i] {
-        Some(j) if j.status() == 3 => tr!(ERROR_STATUS),
-        Some(j) if j.lost() != 0 => tr!(DROPS),
+    let job = |slot: usize| match &session.jobs[slot] {
+        Some(worker) if worker.status() == JOB_FAILED => tr!(ERROR_STATUS),
+        Some(worker) if worker.lost() != 0 => tr!(DROPS),
         Some(_) => state(true),
         None => state(false),
     };
     let mut report = format!(
         "ASIO     {}\nWDM     {}\n{}     {}\nLOOPER     {}\n\
          NETWORK IN / OUT     {} / {}\nNETWORK 2 IN / OUT     {} / {}\nFLAC     {}",
-        state(l.started),
-        state(l.wdm),
+        state(session.started),
+        state(session.wdm),
         tr!(ASIO_CLIENTS),
-        l.clients.len(),
-        state(l.looping),
-        job(1),
-        job(2),
-        job(3),
-        job(4),
-        job(0)
+        session.clients.len(),
+        state(session.looping),
+        job(live::NETWORK_IN_JOB),
+        job(live::NETWORK_OUT_JOB),
+        job(live::NETWORK2_IN_JOB),
+        job(live::NETWORK2_OUT_JOB),
+        job(live::RECORDING_JOB)
     );
     for (input, ports, title) in [
-        (true, &a.windows.inputs, tr!(WINDOWS_MIC)),
-        (false, &a.windows.outputs, tr!(WINDOWS_SPEAKER)),
+        (true, &model.windows.inputs, tr!(WINDOWS_MIC)),
+        (false, &model.windows.outputs, tr!(WINDOWS_SPEAKER)),
     ] {
         for (i, endpoint) in ports.iter().enumerate() {
             let Some(endpoint) = endpoint else { continue };
-            if let Some(reason) = l.stream().windows_failure(input, i) {
+            if let Some(reason) = session.stream().windows_failure(input, i) {
                 report.push_str(&format!(
                     "\n{title} {} · {} · {reason}",
                     i + 1,
@@ -328,45 +349,55 @@ fn module_status(a: &App) -> String {
 pub unsafe fn handle(win: HWND, act: Action) {
     let result = match act {
         Action::ResetNetwork => {
-            let ms = app(|a| a.delay(4, 0));
-            control(|l| l.network_delay(ms).map_err(|e| e.to_string()))
+            let ms = app(|model| model.delay(AUX_IN, 0));
+            control(|session| session.network_delay(ms).map_err(|e| e.to_string()))
         }
-        Action::ResetAsio => control(|l| {
-            let key = l.primary.as_ref().ok_or(asio_link_host::tr!(NO_HOST))?.key;
-            l.stream()
+        Action::ResetAsio => control(|session| {
+            let key = session
+                .primary
+                .as_ref()
+                .ok_or(asio_link_host::tr!(NO_HOST))?
+                .key;
+            session
+                .stream()
                 .request_daw_reset(key)
                 .map_err(|_| asio_link_host::tr!(HOST_NOT_READY).into())
         }),
-        Action::Net(g) => network(win, g),
+        Action::Net(group) => network(win, group),
         Action::Record => record(win),
         Action::Devices => {
             use tools::Command::*;
             match tools::select(win) {
                 Some(Status) => {
-                    let report = app(|a| module_status(a));
+                    let report = app(|model| module_status(model));
                     parameter::notice(win, asio_link_host::tr!(MODULE_STATUS), &report, false);
                     Ok(())
                 }
-                Some(Test) if app(|a| a.live.is_none()) => {
+                Some(Test) if app(|model| model.live.is_none()) => {
                     action(win, Action::Source);
                     Ok(())
                 }
-                Some(Rack(id)) if app(|a| a.live.is_none()) => app(|a| a.show_pair(id)),
+                Some(Rack(id)) if app(|model| model.live.is_none()) => {
+                    app(|model| model.show_pair(id))
+                }
                 Some(WindowsSound) => sound_panel(),
-                Some(AsioPanel) => control(|l| l.stream().panel().map_err(|e| format!("{e:?}"))),
+                Some(AsioPanel) => {
+                    control(|session| session.stream().panel().map_err(|e| format!("{e:?}")))
+                }
                 Some(Clients) => clients(win),
                 Some(Looper) => extra(win, false),
                 Some(Network2) => extra(win, true),
-                Some(Recovery) if !app(|a| live::daw_running(a)) => {
-                    let enabled = app(|a| a.live.as_ref().is_some_and(|l| l.recover));
+                Some(Recovery) if !app(|model| live::daw_running(model)) => {
+                    let enabled =
+                        app(|model| model.live.as_ref().is_some_and(|session| session.recover));
                     if enabled
                         || confirm(
                             win,
                             asio_link_host::tr!(AUTOMATICALLY_RESTART_ASIO_ON_RESET),
                         )
                     {
-                        control(|l| {
-                            l.recover = !enabled;
+                        control(|session| {
+                            session.recover = !enabled;
                             Ok(())
                         })
                     } else {
@@ -375,7 +406,7 @@ pub unsafe fn handle(win: HWND, act: Action) {
                 }
                 Some(KeepOpen) => keep_open(win),
                 Some(Diagnostics) => {
-                    let report = app(|a| wdm_diagnostics(a));
+                    let report = app(|model| wdm_diagnostics(model));
                     parameter::notice(win, asio_link_host::tr!(WDM_DIAGNOSTICS), &report, false);
                     Ok(())
                 }
@@ -391,29 +422,31 @@ pub unsafe fn handle(win: HWND, act: Action) {
 
 unsafe fn keep_open(win: HWND) -> Result<(), String> {
     use asio_link_host::warm;
-    let (mut items, ids): (Vec<String>, Vec<String>) = app(|a| {
-        a.live
+    let (mut items, ids): (Vec<String>, Vec<String>) = app(|model| {
+        model
+            .live
             .as_ref()
-            .map(|l| {
-                l.warm
+            .map(|session| {
+                session
+                    .warm
                     .iter()
-                    .map(|w| {
-                        let state = if w.failed() {
+                    .map(|output| {
+                        let state = if output.failed() {
                             asio_link_host::tr!(ERROR)
-                        } else if w.stopping() {
+                        } else if output.stopping() {
                             asio_link_host::tr!(WASAPI_STOPPING)
-                        } else if w.starting() {
+                        } else if output.starting() {
                             asio_link_host::tr!(WASAPI_STARTING)
                         } else {
                             asio_link_host::tr!(ACTIVE)
                         };
                         let label = asio_link_host::local_format!(
                             FMT_STOP_EMPTY_BUFFERS,
-                            w.name,
-                            w.empty(),
+                            output.name,
+                            output.empty(),
                             state = state
                         );
-                        (label, w.id().to_owned())
+                        (label, output.id().to_owned())
                     })
                     .unzip()
             })
@@ -429,18 +462,22 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
         if choice <= count {
             // Modal menus pump timers. A failed worker may have disappeared
             // since the menu opened, so never stop the next output by index.
-            return app(|a| {
-                let l = a
+            return app(|model| {
+                let session = model
                     .live
                     .as_ref()
                     .ok_or_else(|| asio_link_host::tr!(OUTPUT_LIST_CHANGED).to_owned())?;
                 if choice == count {
-                    for w in &l.warm {
-                        w.request_stop();
+                    for output in &session.warm {
+                        output.request_stop();
                     }
                     Ok(())
-                } else if let Some(w) = l.warm.iter().find(|w| w.id() == ids[choice]) {
-                    w.request_stop();
+                } else if let Some(output) = session
+                    .warm
+                    .iter()
+                    .find(|output| output.id() == ids[choice])
+                {
+                    output.request_stop();
                     Ok(())
                 } else {
                     Err(asio_link_host::tr!(OUTPUT_LIST_CHANGED).into())
@@ -449,27 +486,30 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
         }
     }
     let mut devices = warm::list().map_err(|e| e.to_string())?;
-    devices.retain(|d| app(|a| !a.output_busy(d)));
+    devices.retain(|device| app(|model| !model.output_busy(device)));
     if devices.is_empty() {
         return Err(asio_link_host::tr!(NO_OTHER_ACTIVE_ASIOVADPRO_OUTPUTS).into());
     }
-    let Some(i) = menu(win, devices.iter().map(|d| d.name.clone()).collect()) else {
+    let Some(i) = menu(
+        win,
+        devices.iter().map(|device| device.name.clone()).collect(),
+    ) else {
         return Ok(());
     };
-    let d = devices.swap_remove(i);
+    let device = devices.swap_remove(i);
     if !confirm(
         win,
-        &asio_link_host::local_format!(FMT_KEEP_OPEN_IN_WASAPI_SHARED_MODE, d.name),
+        &asio_link_host::local_format!(FMT_KEEP_OPEN_IN_WASAPI_SHARED_MODE, device.name),
     ) {
         return Ok(());
     }
-    app(|a| {
-        if !a.live.as_ref().is_some_and(|l| l.wdm) {
+    app(|model| {
+        if !model.live.as_ref().is_some_and(|session| session.wdm) {
             return Err(asio_link_host::tr!(AN_ASIO_WDM_SESSION_IS_REQUIRED).into());
         }
-        if !a.output_busy(&d) {
-            let w = warm::KeepOpen::start_async(d)?;
-            a.live.as_mut().unwrap().warm.push(w);
+        if !model.output_busy(&device) {
+            let output = warm::KeepOpen::start_async(device)?;
+            model.live.as_mut().unwrap().warm.push(output);
         }
         Ok(())
     })
@@ -477,11 +517,12 @@ unsafe fn keep_open(win: HWND) -> Result<(), String> {
 
 pub unsafe fn sound_panel() -> Result<(), String> {
     let mut dir = [0u16; 512];
-    let n = windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dir)) as usize;
-    if n == 0 || n >= dir.len() {
+    let length =
+        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dir)) as usize;
+    if length == 0 || length >= dir.len() {
         return Err(asio_link_host::tr!(SYSTEM_DIRECTORY_NOT_FOUND).into());
     }
-    let root = PathBuf::from(OsString::from_wide(&dir[..n]));
+    let root = PathBuf::from(OsString::from_wide(&dir[..length]));
     std::process::Command::new(root.join("control.exe"))
         .arg(root.join("mmsys.cpl"))
         .spawn()

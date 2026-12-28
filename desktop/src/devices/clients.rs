@@ -5,9 +5,12 @@ use std::{path::Path, time::Duration};
 // Owner thread only. As for the primary DAW, a running hardware callback
 // may briefly own GRAPH. Never repeat file publication or other side effects.
 fn client_control<T>(mut op: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
-    for _ in 0..20 {
+    // Bound contention waits to 20 sleeps (40 ms nominal), then try once more.
+    const RETRIES: usize = 20;
+    const RETRY_INTERVAL: Duration = Duration::from_millis(2);
+    for _ in 0..RETRIES {
         match op() {
-            Err(Error::Busy) => std::thread::sleep(Duration::from_millis(2)),
+            Err(Error::Busy) => std::thread::sleep(RETRY_INTERVAL),
             result => return result,
         }
     }
@@ -32,14 +35,14 @@ impl Live {
         profile: Document,
         to_input: bool,
     ) -> Result<(), String> {
-        let s = self.stream();
-        let key = client_control(|| s.add_realtime_peer_routed(to_input))
+        let stream = self.stream();
+        let key = client_control(|| stream.add_realtime_peer_routed(to_input))
             .map_err(|e| format!("{e:?}"))?;
         let invite = Invite {
             key,
-            rate: s.rate(),
-            channels: s.width() as u32,
-            frames: s.frames() as u32,
+            rate: stream.rate(),
+            channels: stream.width() as u32,
+            frames: stream.frames() as u32,
             profile,
         };
         match invite.publish(exe) {
@@ -48,7 +51,7 @@ impl Live {
                 Ok(())
             }
             Err(e) => {
-                let _ = client_control(|| s.remove_peer(key));
+                let _ = client_control(|| stream.remove_peer(key));
                 Err(e.to_string())
             }
         }
@@ -60,18 +63,22 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     // Both popups and the confirmation dialog pump messages. A reset can
     // repopulate the same row with a different client before either returns.
     let mut keys = Vec::new();
-    app(|a| {
-        if let Some(l) = &a.live {
-            for c in &l.clients {
-                let state = match l.stream().peer_status(c.key) {
+    app(|model| {
+        if let Some(session) = &model.live {
+            for client in &session.clients {
+                let state = match session.stream().peer_status(client.key) {
                     Some(1) => asio_link_host::tr!(RUNNING),
                     Some(2) => asio_link_host::tr!(DISCONNECTED),
                     Some(3) => asio_link_host::tr!(PAUSED),
                     Some(0) => asio_link_host::tr!(WAITING),
                     _ => asio_link_host::tr!(BUSY),
                 };
-                keys.push(c.key);
-                items.push(asio_link_host::local_format!(FMT_CLIENT_ROW, c.name, state));
+                keys.push(client.key);
+                items.push(asio_link_host::local_format!(
+                    FMT_CLIENT_ROW,
+                    client.name,
+                    state
+                ));
             }
         }
     });
@@ -82,9 +89,9 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     };
     if i > 0 && i != pick_new {
         let key = *keys.get(i - 1).ok_or(asio_link_host::tr!(SESSION_ENDED))?;
-        let on = app(|a| {
-            let l = a.live.as_ref()?;
-            client_control(|| l.stream().peer_input(key, None)).ok()
+        let on = app(|model| {
+            let session = model.live.as_ref()?;
+            client_control(|| session.stream().peer_input(key, None)).ok()
         })
         .ok_or(asio_link_host::tr!(CLIENT_UNAVAILABLE))?;
         match menu(
@@ -99,8 +106,8 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
             ],
         ) {
             Some(0) => {
-                return control(|l| {
-                    client_control(|| l.stream().peer_input(key, Some(!on)))
+                return control(|session| {
+                    client_control(|| session.stream().peer_input(key, Some(!on)))
                         .map(|_| ())
                         .map_err(|e| format!("{e:?}"))
                 })
@@ -111,7 +118,7 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
         if !confirm(win, asio_link_host::tr!(DISCONNECT_APPLICATION)) {
             return Ok(());
         }
-        return control(|l| l.disconnect_client(key));
+        return control(|session| session.disconnect_client(key));
     }
     let Some(exe) = choose(
         win,
@@ -121,11 +128,11 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     ) else {
         return Ok(());
     };
-    let key = app(|a| a.driver).and_then(|id| profiles::client_file(&exe, id).ok());
+    let key = app(|model| model.driver).and_then(|id| profiles::client_file(&exe, id).ok());
     let last = key
         .as_deref()
         .and_then(profiles::client_path)
-        .filter(|p| p.is_file());
+        .filter(|path| path.is_file());
     let selected = last.filter(|_| i != pick_new);
     let Some(path) = selected.or_else(|| {
         choose(
@@ -157,7 +164,7 @@ pub(super) unsafe fn clients(win: HWND) -> Result<(), String> {
     if !confirm(win, &prompt) {
         return Ok(());
     }
-    control(|l| l.invite_client(&exe, profile, false))?;
+    control(|session| session.invite_client(&exe, profile, false))?;
     if let Some(key) = key {
         profiles::save_client(&key, &path)
             .map_err(|e| asio_link_host::local_format!(FMT_CONNECTED_PROFILE_NOT_SAVED, e = e))?;

@@ -19,9 +19,15 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub fn reserve_frames(rate: usize) -> usize {
+        rate / 50 // 20 ms of device audio at the ASIO rate
+    }
+
     pub fn new(rate: u32, frames: usize) -> Self {
         // Leave one complete ASIO block and 20 ms of device audio in reserve.
-        let target = frames + rate as usize / 50;
+        let target = frames + Self::reserve_frames(rate as usize);
+        // Keep at least 150 ms for bursts. Power-of-two capacity lets both
+        // threads wrap the index with a mask, even after cursor overflow.
         let capacity = (target * 4)
             .max((rate as usize * 150).div_ceil(1000))
             .next_power_of_two();
@@ -78,9 +84,9 @@ impl Queue {
 
     pub fn fill(&self) -> usize {
         let read = self.read.load(Acquire);
-        let n = Self::distance(self.write.load(Acquire), read);
-        if n <= self.capacity() {
-            n
+        let available = Self::distance(self.write.load(Acquire), read);
+        if available <= self.capacity() {
+            available
         } else {
             0
         }
@@ -90,8 +96,8 @@ impl Queue {
         self.read.load(Acquire) & 1 != 0
     }
 
-    pub fn push(&self, n: usize, frame: impl FnMut(usize) -> [f32; 2]) -> bool {
-        self.push_at(self.writer(), n, frame)
+    pub fn push(&self, frames: usize, frame: impl FnMut(usize) -> [f32; 2]) -> bool {
+        self.push_at(self.writer(), frames, frame)
     }
 
     pub fn writer(&self) -> usize {
@@ -101,7 +107,7 @@ impl Queue {
     pub fn push_at(
         &self,
         start: usize,
-        n: usize,
+        frames: usize,
         mut frame: impl FnMut(usize) -> [f32; 2],
     ) -> bool {
         let read = self.read.load(Acquire);
@@ -109,11 +115,11 @@ impl Queue {
         if used > self.capacity() {
             return false; // Endpoint is resetting.
         }
-        if n > self.capacity() {
+        if frames > self.capacity() {
             self.drops.fetch_add(1, Relaxed);
             return false;
         }
-        if used > self.capacity() - n {
+        if used > self.capacity() - frames {
             // Restart from the newest packet rather than replaying audio from
             // before a stall. A concurrent reset or successful read wins.
             match self
@@ -123,24 +129,24 @@ impl Queue {
                 Ok(_) => {
                     self.drops.fetch_add(1, Relaxed);
                 }
-                Err(current) if Self::distance(start, current) > self.capacity() - n => {
+                Err(current) if Self::distance(start, current) > self.capacity() - frames => {
                     self.drops.fetch_add(1, Relaxed);
                     return false;
                 }
                 Err(_) => {}
             }
         }
-        if n > self.base {
-            self.large_packet.fetch_max(n, Relaxed);
+        if frames > self.base {
+            self.large_packet.fetch_max(frames, Relaxed);
         }
         let mask = self.data.len() - 1;
-        for i in 0..n {
-            let [l, r] = frame(i);
-            let bits = u64::from(l.to_bits()) | (u64::from(r.to_bits()) << 32);
+        for i in 0..frames {
+            let [left, right] = frame(i);
+            let bits = u64::from(left.to_bits()) | (u64::from(right.to_bits()) << 32);
             self.data[start.wrapping_add(i) & mask].store(bits, Relaxed);
         }
         self.write
-            .compare_exchange(start, start.wrapping_add(n), Release, Relaxed)
+            .compare_exchange(start, start.wrapping_add(frames), Release, Relaxed)
             .is_ok()
     }
 
@@ -157,14 +163,14 @@ impl Queue {
 
     // Decide once per render packet, before playing any converter tail.
     // Revoke priming on a trim just as the producer does on overflow.
-    pub fn trim_render(&self, n: usize) {
+    pub fn trim_render(&self, frames: usize) {
         let start = self.read.load(Acquire);
         let end = self.write.load(Acquire);
         let available = Self::distance(end, start);
         if available > self.capacity() {
             return;
         }
-        let skip = self.skip(available, self.target().max(n));
+        let skip = self.skip(available, self.target().max(frames));
         if skip == 0 {
             return;
         }
@@ -178,26 +184,31 @@ impl Queue {
         }
     }
 
-    pub fn pop(&self, n: usize, take: impl FnMut(usize, [f32; 2])) -> bool {
-        self.read_frames(n, true, take)
+    pub fn pop(&self, frames: usize, take: impl FnMut(usize, [f32; 2])) -> bool {
+        self.read_frames(frames, true, take)
     }
 
-    pub fn pop_render(&self, n: usize, take: impl FnMut(usize, [f32; 2])) -> bool {
-        self.read_frames(n, false, take)
+    pub fn pop_render(&self, frames: usize, take: impl FnMut(usize, [f32; 2])) -> bool {
+        self.read_frames(frames, false, take)
     }
 
-    fn read_frames(&self, n: usize, trim: bool, mut take: impl FnMut(usize, [f32; 2])) -> bool {
+    fn read_frames(
+        &self,
+        frames: usize,
+        trim: bool,
+        mut take: impl FnMut(usize, [f32; 2]),
+    ) -> bool {
         let start = self.read.load(Acquire);
         let end = self.write.load(Acquire);
         let available = Self::distance(end, start);
         if available > self.data.len() {
             return false; // Endpoint is resetting.
         }
-        let target = self.target().max(n);
+        let target = self.target().max(frames);
         if start & 1 == 0 && available < target {
             return false;
         }
-        if available < n {
+        if available < frames {
             // Drop only the incomplete tail observed before the gap. A newer
             // write may already be filling the next uninterrupted block.
             if self
@@ -217,7 +228,7 @@ impl Queue {
         };
         let first = (start >> 1).wrapping_add(skip);
         let mask = self.data.len() - 1;
-        for i in 0..n {
+        for i in 0..frames {
             let bits = self.data[first.wrapping_add(i) & mask].load(Relaxed);
             take(
                 i,
@@ -227,7 +238,7 @@ impl Queue {
                 ],
             );
         }
-        let next = (first.wrapping_add(n) << 1) | 1;
+        let next = (first.wrapping_add(frames) << 1) | 1;
         let committed = self
             .read
             .compare_exchange(start, next, Release, Relaxed)

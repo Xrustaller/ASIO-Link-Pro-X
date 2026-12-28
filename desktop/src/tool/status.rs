@@ -1,36 +1,47 @@
 use super::*;
 // Even an identical WM_SETTEXT can repaint a native control synchronously.
-unsafe fn refresh_text(w: HWND, id: i32, text: &str) {
+unsafe fn refresh_text(dialog_window: HWND, id: i32, text: &str) {
     let mut current = [0u16; 512];
-    let len = GetDlgItemTextW(w, id, &mut current) as usize;
+    let len = GetDlgItemTextW(dialog_window, id, &mut current) as usize;
     if len == current.len() - 1 || !current[..len].iter().copied().eq(text.encode_utf16()) {
-        let _ = SetDlgItemTextW(w, id, &HSTRING::from(text));
+        let _ = SetDlgItemTextW(dialog_window, id, &HSTRING::from(text));
     }
 }
-unsafe fn status(w: HWND, label: String) {
-    let (initial, saved, daw, unavailable) = app(|a| {
+
+unsafe fn status(dialog_window: HWND, label: String) {
+    let (initial, saved, daw, unavailable) = app(|model| {
         (
-            a.live.as_ref().filter(|l| l.wdm).map(|l| l.initial_flags),
-            a.prefs.flags(),
-            a.daw.is_some(),
-            [6, 8].map(|rack| a.live.is_some() && !a.has_pair(rack)),
+            model
+                .live
+                .as_ref()
+                .filter(|session| session.wdm)
+                .map(|session| session.initial_flags),
+            model.prefs.flags(),
+            model.daw.is_some(),
+            [LOOPER_TAB, NETWORK2_TAB].map(|rack| model.live.is_some() && !model.has_pair(rack)),
         )
     });
-    let pick = selected(w, 10);
-    let (pending, changing, missing) = app(|a| {
+    let pick = selected_index(dialog_window, control::DRIVER);
+    let (pending, changing, missing) = app(|model| {
         let id = pick
             .checked_sub(1)
-            .and_then(|i| a.drivers.get(i))
-            .map(|d| d.id);
+            .and_then(|i| model.drivers.get(i))
+            .map(|driver| driver.id);
         (
-            a.live
+            model
+                .live
                 .as_ref()
-                .is_some_and(|l| l.requested_driver().is_some()),
-            live::daw_running(a) && id.is_some() && id != a.driver,
-            a.live.is_none() && id.is_none(),
+                .is_some_and(|session| session.requested_driver().is_some()),
+            live::daw_running(model) && id.is_some() && id != model.driver,
+            model.live.is_none() && id.is_none(),
         )
     });
-    let error = app(|a| a.live.as_ref().and_then(|l| l.driver_error.clone()));
+    let error = app(|model| {
+        model
+            .live
+            .as_ref()
+            .and_then(|session| session.driver_error.clone())
+    });
     let text = if pending {
         Some(asio_link_host::tr!(WAITING_FOR_DAW_TO_RESTART_ASIO))
     } else if changing {
@@ -39,13 +50,17 @@ unsafe fn status(w: HWND, label: String) {
         error.as_deref()
     } else if missing {
         Some(asio_link_host::tr!(SELECT_ASIO_DRIVER_PROMPT))
-    } else if app(|a| {
-        a.daw
-            .as_ref()
-            .is_some_and(|d| (d.pid == std::process::id()) != checked(w, 33))
+    } else if app(|model| {
+        model.daw.as_ref().is_some_and(|driver| {
+            (driver.pid == std::process::id()) != is_checked(dialog_window, control::EMBEDDED)
+        })
     }) {
         Some(asio_link_host::tr!(RESTART_YOUR_DAW_TO_SWITCH_ENGINE_MODES))
-    } else if initial.is_some_and(|flags| (7..=10).any(|i| checked(w, flag_id(i)) != flags[i])) {
+    } else if initial.is_some_and(|flags| {
+        preferences::WDM_START_FLAGS
+            .into_iter()
+            .any(|i| is_checked(dialog_window, flag_id(i)) != flags[i])
+    }) {
         Some(if daw {
             asio_link_host::tr!(RESTART_ASIO_IN_YOUR_DAW_TO_APPLY)
         } else {
@@ -53,30 +68,31 @@ unsafe fn status(w: HWND, label: String) {
         })
     } else if unavailable
         .into_iter()
-        .enumerate()
-        .any(|(i, missing)| missing && !saved[5 + i] && checked(w, 25 + i as i32))
+        .zip(preferences::EXTRA_TAB_FLAGS)
+        .any(|(missing, flag)| missing && !saved[flag] && is_checked(dialog_window, flag_id(flag)))
     {
         Some(asio_link_host::tr!(STOP_ASIO_BEFORE_ADDING_A_NEW_TAB))
-    } else if [1, 3, 4]
+    } else if preferences::STARTUP_FLAGS
         .into_iter()
-        .any(|i| checked(w, flag_id(i)) != saved[i])
+        .any(|i| is_checked(dialog_window, flag_id(i)) != saved[i])
     {
         Some(asio_link_host::tr!(CHANGES_TAKE_EFFECT_ON_THE_NEXT_LAUNCH))
     } else {
         None
     };
     WARNING.set(text.is_some());
-    refresh_text(w, 70, text.unwrap_or(&label));
+    refresh_text(dialog_window, control::STATUS, text.unwrap_or(&label));
 }
-pub(super) unsafe fn refresh(w: HWND) {
-    let (active, running, tone, through, wave, label) = app(|a| match &a.live {
-        Some(l) => (
+
+pub(super) unsafe fn refresh(dialog_window: HWND) {
+    let (active, running, tone, through, wave, label) = app(|model| match &model.live {
+        Some(session) => (
             true,
-            l.started,
-            l.tone,
-            l.through,
-            l.wave.is_some(),
-            l.status(),
+            session.started,
+            session.tone,
+            session.through,
+            session.wave.is_some(),
+            session.status(),
         ),
         None => (
             false,
@@ -84,7 +100,7 @@ pub(super) unsafe fn refresh(w: HWND) {
             false,
             false,
             false,
-            if a.restoring_audio() {
+            if model.restoring_audio() {
                 asio_link_host::tr!(WASAPI_STOPPING)
             } else {
                 asio_link_host::tr!(ASIO_STOPPED)
@@ -92,11 +108,12 @@ pub(super) unsafe fn refresh(w: HWND) {
             .into(),
         ),
     });
-    let managed = app(|a| live::daw_running(a));
-    let pending = app(|a| {
-        a.live
+    let managed = app(|model| live::daw_running(model));
+    let pending = app(|model| {
+        model
+            .live
             .as_ref()
-            .is_some_and(|l| l.requested_driver().is_some())
+            .is_some_and(|session| session.requested_driver().is_some())
     });
     let init = if managed {
         asio_link_host::tr!(CONTROLLED_BY_DAW)
@@ -105,59 +122,67 @@ pub(super) unsafe fn refresh(w: HWND) {
     } else {
         asio_link_host::tr!(INITIALIZE_ASIO)
     };
-    refresh_text(w, 50, init);
-    for (id, value) in [(40, tone), (41, through), (42, wave)] {
-        check(w, id, value)
+    refresh_text(dialog_window, control::INITIALIZE, init);
+    for (id, value) in [
+        (control::ASIO_TONE, tone),
+        (control::MONITOR_INPUT, through),
+        (control::WDM_TONE, wave),
+    ] {
+        set_checked(dialog_window, id, value)
     }
-    for id in (10..=14)
-        .chain(20..=30)
-        .chain([32])
-        .chain(40..=42)
-        .chain(50..=55)
-        .chain([1])
+    for id in (control::DRIVER..=control::OUTPUTS)
+        .chain(control::WDM..=control::PCM32)
+        .chain([control::NETWORK])
+        .chain(control::ASIO_TONE..=control::WDM_TONE)
+        .chain(control::INITIALIZE..=control::RESET)
+        .chain([control::APPLY])
     {
         let enable = match id {
-            10 => !active || (managed && !pending),
-            1 => !pending,
-            22..=30 | 32 => true,
-            21 => !active && app(|a| a.daw.is_none()),
-            40..=42 => running && !managed,
-            50 => !running && !app(|a| a.restoring_audio()),
-            53 => active,
-            54 => true,
+            control::DRIVER => !active || (managed && !pending),
+            control::APPLY => !pending,
+            control::LOGIN..=control::PCM32 | control::NETWORK => true,
+            control::AUTO_START => !active && app(|model| model.daw.is_none()),
+            control::ASIO_TONE..=control::WDM_TONE => running && !managed,
+            control::INITIALIZE => !running && !app(|model| model.restoring_audio()),
+            control::ASIO_PANEL => active,
+            control::WINDOWS_SOUND => true,
             _ => !active,
         };
-        if let Ok(c) = GetDlgItem(Some(w), id) {
-            if IsWindowEnabled(c).as_bool() != enable {
-                let _ = EnableWindow(c, enable);
+        if let Ok(control) = GetDlgItem(Some(dialog_window), id) {
+            if IsWindowEnabled(control).as_bool() != enable {
+                let _ = EnableWindow(control, enable);
             }
         }
     }
-    status(w, label);
-    let (monitor, stages, errors) = app(|a| {
-        let Some(l) = a.live.as_ref().filter(|l| l.started) else {
+    status(dialog_window, label);
+    let (monitor, stages, errors) = app(|model| {
+        let Some(session) = model.live.as_ref().filter(|session| session.started) else {
             return ("—".to_string(), String::new(), String::new());
         };
-        let t = l.activity.timing;
+        let timing = session.activity.timing;
         let monitor = asio_link_host::local_format!(
             FMT_PROCESSING_TIMES,
-            t.processing,
-            t.max_processing,
-            t.clients,
-            t.max_clients
+            timing.processing,
+            timing.max_processing,
+            timing.clients,
+            timing.max_clients
         );
         let stages = asio_link_host::local_format!(
             FMT_STAGE_TIMES,
-            t.graph_wait,
-            t.wdm_read,
-            t.wdm_write,
-            t.output
+            timing.graph_wait,
+            timing.wdm_read,
+            timing.wdm_write,
+            timing.output
         );
-        let errors =
-            asio_link_host::local_format!(FMT_AUDIO_COUNTERS, t.overruns, t.missed, t.overloads);
+        let errors = asio_link_host::local_format!(
+            FMT_AUDIO_COUNTERS,
+            timing.overruns,
+            timing.missed,
+            timing.overloads
+        );
         (monitor, stages, errors)
     });
-    refresh_text(w, 74, &stages);
-    refresh_text(w, 73, &errors);
-    refresh_text(w, 71, &monitor);
+    refresh_text(dialog_window, control::STAGES, &stages);
+    refresh_text(dialog_window, control::COUNTERS, &errors);
+    refresh_text(dialog_window, control::TIMING, &monitor);
 }

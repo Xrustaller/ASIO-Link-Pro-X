@@ -17,18 +17,18 @@ pub fn transfer(
         match (add, gain == 1.) {
             (false, true) => dst.copy_from_slice(src),
             (false, false) => {
-                for (&x, y) in src.iter().zip(dst) {
-                    *y = gain * x;
+                for (&sample, output) in src.iter().zip(dst) {
+                    *output = gain * sample;
                 }
             }
             (true, true) => {
-                for (&x, y) in src.iter().zip(dst) {
-                    *y = x + *y;
+                for (&sample, output) in src.iter().zip(dst) {
+                    *output = sample + *output;
                 }
             }
             (true, false) => {
-                for (&x, y) in src.iter().zip(dst) {
-                    *y = gain * x + *y;
+                for (&sample, output) in src.iter().zip(dst) {
+                    *output = gain * sample + *output;
                 }
             }
         }
@@ -50,10 +50,12 @@ pub struct Matrix {
     // Stable destination order preserves the original sum order, including duplicates.
     connections: Vec<(usize, usize, f64)>,
 }
+
 impl Matrix {
     pub fn new(connections: Vec<(usize, usize, f64)>) -> Result<Self, &'static str> {
         Self::with_idle_gain(connections, 1.)
     }
+
     pub(crate) fn with_idle_gain(
         mut connections: Vec<(usize, usize, f64)>,
         idle_gain: f64,
@@ -72,13 +74,16 @@ impl Matrix {
             identity,
         })
     }
+
     /// Exactly one unity connection per channel, with no other routes.
     pub fn is_identity(&self, channels: usize) -> bool {
         self.identity && self.connections.len() == channels
     }
+
     pub fn is_empty(&self) -> bool {
         self.connections.is_empty()
     }
+
     /// Length of the destination prefix covering all routes (including holes).
     /// This does not bound the sources visited by render_metered for idle gain.
     pub fn destination_count(&self) -> usize {
@@ -86,6 +91,7 @@ impl Matrix {
             .last()
             .map_or(0, |&(_, dst, _)| dst.saturating_add(1))
     }
+
     /// Destinations connected within the 32-channel WDM bank. Build this
     /// when compiling a profile, never by scanning routes in the callback.
     pub(crate) fn destination_mask32(&self) -> u32 {
@@ -100,17 +106,19 @@ impl Matrix {
         }
         mask
     }
+
     // OAS has 64 sources. Keep the public Matrix API valid for arbitrary
     // source indices without allocating scratch space on the audio thread.
-    fn already_metered(&self, seen: u64, src: usize, before: usize) -> bool {
-        if src < 64 {
-            seen & (1u64 << src) != 0
+    fn already_metered(&self, seen: u64, source_channel: usize, route_index: usize) -> bool {
+        if source_channel < 64 {
+            seen & (1u64 << source_channel) != 0
         } else {
             self.connections
                 .iter()
-                .any(|&(s, d, g)| s == src && d < before && g != 0.)
+                .any(|&(s, d, g)| s == source_channel && d < route_index && g != 0.)
         }
     }
+
     pub fn render(
         &self,
         frames: usize,
@@ -119,6 +127,7 @@ impl Matrix {
     ) -> Result<(), &'static str> {
         self.render_inner(frames, input, output, None)
     }
+
     /// Mix a second bank into already rendered destinations without clearing holes.
     pub fn accumulate(
         &self,
@@ -148,6 +157,7 @@ impl Matrix {
         }
         Ok(())
     }
+
     /// Meters are retained until reset by the caller. Destination order
     /// determines which outgoing connection updates the source meter.
     pub fn render_metered(
@@ -159,6 +169,7 @@ impl Matrix {
     ) -> Result<(), &'static str> {
         self.render_inner(frames, input, output, Some(meters))
     }
+
     fn render_inner(
         &self,
         frames: usize,

@@ -1,29 +1,40 @@
 use super::*;
-pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
-    let Some((looping, running)) = app(|a| {
-        a.live
-            .as_ref()
-            .map(|l| (l.looping, l.jobs[3].is_some() || l.jobs[4].is_some()))
+pub(super) unsafe fn extra(win: HWND, use_network2: bool) -> Result<(), String> {
+    let Some((looping, running)) = app(|model| {
+        model.live.as_ref().map(|session| {
+            (
+                session.looping,
+                session.jobs[live::NETWORK2_IN_JOB].is_some()
+                    || session.jobs[live::NETWORK2_OUT_JOB].is_some(),
+            )
+        })
     }) else {
         return Ok(());
     };
-    if !second && looping {
-        return control(|l| {
-            l.stream().looper(None).map_err(|e| format!("{e:?}"))?;
-            l.looping = false;
-            l.loop_profile = None;
+    if !use_network2 && looping {
+        return control(|session| {
+            session
+                .stream()
+                .looper(None)
+                .map_err(|e| format!("{e:?}"))?;
+            session.looping = false;
+            session.loop_profile = None;
             Ok(())
         });
     }
-    if second && running {
-        return control(|l| {
-            let a = finish(l, 3);
-            let b = finish(l, 4);
-            a.and(b)
+    if use_network2 && running {
+        return control(|session| {
+            let stop_receive = finish(session, live::NETWORK2_IN_JOB);
+            let stop_send = finish(session, live::NETWORK2_OUT_JOB);
+            stop_receive.and(stop_send)
         });
     }
-    let rack = if second { 8 } else { 6 };
-    let current = if app(|a| a.has_pair(rack)) {
+    let rack = if use_network2 {
+        NETWORK2_TAB
+    } else {
+        LOOPER_TAB
+    };
+    let current = if app(|model| model.has_pair(rack)) {
         match menu(
             win,
             vec![
@@ -38,7 +49,7 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
         false
     };
     let bytes = if current {
-        app(|a| a.encode(false))?
+        app(|model| model.encode(false))?
     } else {
         let Some(path) = choose(
             win,
@@ -50,13 +61,13 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
         };
         read_profile(path)?
     };
-    let doc = Document::parse(bytes).map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE))?;
+    let document = Document::parse(bytes).map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE))?;
     // Legacy five-rack files only contain the first NETWORK pair.
     // Keep explicit import possible without silently using unrelated routes.
-    if doc.extra.is_empty()
+    if document.extra.is_empty()
         && !confirm(
             win,
-            if second {
+            if use_network2 {
                 asio_link_host::tr!(USE_NETWORK_ROUTES_FOR_NETWORK_2)
             } else {
                 asio_link_host::tr!(USE_NETWORK_ROUTES_FOR_LOOPER)
@@ -65,17 +76,20 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     {
         return Ok(());
     }
-    let p = doc
-        .auxiliary(second)
+    let profile = document
+        .auxiliary(use_network2)
         .map_err(|_| asio_link_host::tr!(THIS_OAS_LACKS_THE_REQUIRED_CHANNEL_PAIR))?;
-    if !second {
+    if !use_network2 {
         if !confirm(win, asio_link_host::tr!(ENABLE_LOOPER_FEEDBACK_IS_POSSIBLE)) {
             return Ok(());
         }
-        return control(|l| {
-            l.stream().looper(Some(&p)).map_err(|e| format!("{e:?}"))?;
-            l.looping = true;
-            l.loop_profile = Some(p);
+        return control(|session| {
+            session
+                .stream()
+                .looper(Some(&profile))
+                .map_err(|e| format!("{e:?}"))?;
+            session.looping = true;
+            session.loop_profile = Some(profile);
             Ok(())
         });
     }
@@ -89,38 +103,34 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     ) else {
         return Ok(());
     };
-    let addr = |g: u8| -> Result<_, String> {
-        let b = p
-            .group(u32::from(g))
-            .ok_or(asio_link_host::tr!(MISSING_GROUP))?;
-        let name = String::from_utf8_lossy(&b[0x8012..0x8092]);
-        let endpoint = net::address(name.split('\0').next().unwrap_or(""))
-            .map_err(|_| asio_link_host::tr!(INVALID_ADDRESS))?;
+    let read_endpoint = |group: u32| -> Result<_, String> {
+        let record = NetworkRecord(
+            profile
+                .group(group)
+                .ok_or(asio_link_host::tr!(MISSING_GROUP))?,
+        );
+        let endpoint =
+            net::address(&record.address()).map_err(|_| asio_link_host::tr!(INVALID_ADDRESS))?;
         if endpoint.port() == 0 {
             return Err(asio_link_host::tr!(PORT_IS_ZERO).into());
         }
-        Ok((endpoint, b))
+        Ok((endpoint, record))
     };
     let mut details = String::new();
-    let rx = if choice != 1 {
-        let (ep, b) = addr(4)?;
-        details.push_str(&asio_link_host::local_format!(FMT_RECEIVE_ON, ep = ep));
-        Some((
-            ep,
-            f64::from_le_bytes(b[0x80a0..0x80a8].try_into().unwrap()),
-            b[0x8011] != 0,
-        ))
+    let receive = if choice != 1 {
+        let (endpoint, record) = read_endpoint(AUX_IN)?;
+        details.push_str(&asio_link_host::local_format!(
+            FMT_RECEIVE_ON,
+            ep = endpoint
+        ));
+        Some((endpoint, record.delay_ms(), record.auto_sync()))
     } else {
         None
     };
-    let tx = if choice != 0 {
-        let (ep, b) = addr(5)?;
-        details.push_str(&asio_link_host::local_format!(FMT_SEND_TO, ep = ep));
-        Some((
-            ep,
-            u32::from_le_bytes(b[0x8098..0x809c].try_into().unwrap()),
-            u16::from_le_bytes(b[0x8094..0x8096].try_into().unwrap()),
-        ))
+    let send = if choice != 0 {
+        let (endpoint, record) = read_endpoint(AUX_OUT)?;
+        details.push_str(&asio_link_host::local_format!(FMT_SEND_TO, ep = endpoint));
+        Some((endpoint, record.rate_hz(), record.bit_depth() as u16))
     } else {
         None
     };
@@ -133,25 +143,27 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
     ) {
         return Ok(());
     }
-    control(|l| {
-        l.stream()
-            .secondary(Some(&p))
+    control(|session| {
+        session
+            .stream()
+            .secondary(Some(&profile))
             .map_err(|e| format!("{e:?}"))?;
         let result = (|| -> std::io::Result<()> {
-            if let Some((ep, ms, sync)) = rx {
-                l.start_network(true, Network::Input(ep, ms, sync))?
+            if let Some((endpoint, ms, sync)) = receive {
+                session.start_network(true, Network::Input(endpoint, ms, sync))?
             }
-            if let Some((ep, hz, bits)) = tx {
-                l.start_network(true, Network::Output(ep, hz, bits))?
+            if let Some((endpoint, hz, bits)) = send {
+                session.start_network(true, Network::Output(endpoint, hz, bits))?
             }
             Ok(())
         })();
+        // Both directions use the same secondary profile. Roll back a partial start.
         if result.is_err() {
-            let _ = l.stream().secondary(None);
-            l.jobs[3] = None;
-            l.jobs[4] = None;
+            let _ = session.stream().secondary(None);
+            session.jobs[live::NETWORK2_IN_JOB] = None;
+            session.jobs[live::NETWORK2_OUT_JOB] = None;
         } else {
-            l.secondary_profile = Some(p);
+            session.secondary_profile = Some(profile);
         }
         result.map_err(|e| e.to_string())
     })
@@ -159,12 +171,13 @@ pub(super) unsafe fn extra(win: HWND, second: bool) -> Result<(), String> {
 
 pub(super) fn read_profile(path: PathBuf) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut b = Vec::new();
+    let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| {
-            f.take((asio_link_core::oas::MAX_DOCUMENT_SIZE + 1) as u64)
-                .read_to_end(&mut b)
+        .and_then(|file| {
+            // One byte beyond the limit distinguishes oversized input from a valid full document.
+            file.take((asio_link_core::oas::MAX_DOCUMENT_SIZE + 1) as u64)
+                .read_to_end(&mut bytes)
         })
         .map_err(|e| e.to_string())?;
-    Ok(b)
+    Ok(bytes)
 }

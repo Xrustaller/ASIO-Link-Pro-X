@@ -23,6 +23,7 @@ impl AudioTask {
             .map(Self)
     }
 }
+
 impl Drop for AudioTask {
     fn drop(&mut self) {
         unsafe {
@@ -30,6 +31,7 @@ impl Drop for AudioTask {
         }
     }
 }
+
 type Plain = unsafe extern "system" fn(i32, i32);
 #[repr(C)]
 struct Descriptor {
@@ -37,6 +39,7 @@ struct Descriptor {
     index: i32,
     halves: [Ptr; 2],
 }
+
 #[repr(C)]
 struct Info {
     index: i32,
@@ -46,11 +49,13 @@ struct Info {
     kind: i32,
     name: [u8; 32],
 }
+
 struct Lane {
     input: bool,
     index: usize,
     data: [Vec<f64>; 2],
 }
+
 type Message = unsafe extern "system" fn(i32, i32, Ptr, *mut f64) -> i32;
 struct Buffers {
     rate: Option<unsafe extern "system" fn(f64)>,
@@ -59,15 +64,18 @@ struct Buffers {
     plain: Option<Plain>,
     timed: Option<Switch>,
 }
+
 struct Work {
     remote: Remote,
     buffers: Option<Arc<Mutex<Buffers>>>,
 }
+
 struct ClockState {
     latency: Mutex<[i32; 2]>,
     now: Mutex<(u64, u64)>,
     run: AtomicBool,
 }
+
 pub(super) struct Device {
     key: Key,
     caps: asio_link_host::multi::Capabilities,
@@ -81,6 +89,7 @@ pub(super) struct Device {
     awaiting_driver: AtomicBool,
     active: Mutex<Vec<(bool, usize)>>,
 }
+
 impl Device {
     // Format queries also work before init. Once the host retires the pipe,
     // the cached rate, buffer size, channel layout and clock are all stale.
@@ -121,12 +130,13 @@ impl Device {
     pub(super) fn release_buffers(&self) {
         self.halt();
         self.active.lock().unwrap().clear();
-        let mut w = self.work.lock().unwrap();
-        w.buffers = None;
-        if w.remote.release_driver() || w.remote.is_closed() {
+        let mut work = self.work.lock().unwrap();
+        work.buffers = None;
+        if work.remote.release_driver() || work.remote.is_closed() {
             self.retire_format();
         }
     }
+
     pub(super) fn halt(&self) {
         let mut thread = self.thread.lock().unwrap();
         self.clock.run.store(false, SeqCst);
@@ -136,6 +146,7 @@ impl Device {
         }
     }
 }
+
 impl Buffers {
     unsafe fn process<const LOCAL: bool>(
         &mut self,
@@ -154,40 +165,42 @@ impl Buffers {
                 message(3, 0, null_mut(), null_mut());
             }
         }
-        let h = block.half as usize;
+        let half = block.half as usize;
         for lane in &mut self.lanes {
-            let buf = &mut lane.data[h];
-            let len = buf.len();
+            let samples = &mut lane.data[half];
+            let len = samples.len();
             let start = len * lane.index;
             if lane.input {
                 let input = &src[start..start + len];
                 if LOCAL {
                     // Same signed-zero normalization as Remote::process_until.
-                    for (dst, sample) in buf.iter_mut().zip(input) {
+                    for (dst, sample) in samples.iter_mut().zip(input) {
                         *dst = *sample + 0.;
                     }
                 } else {
-                    buf.copy_from_slice(input)
+                    samples.copy_from_slice(input)
                 }
             } else {
-                buf.fill(0.)
+                samples.fill(0.)
             }
         }
         *clock.now.lock().unwrap() = (block.position, block.timestamp);
-        if let Some(cb) = self.timed {
+        if let Some(callback) = self.timed {
             // ASIOTime, including its reserved words and zeroed timeCode.
+            // The first two u64s are reserved. Swapping the halves below writes
+            // ASIO’s high-word-first timestamps into the little-endian buffer.
             let mut time = [0u64; 20];
             time[2] = 1f64.to_bits();
             time[3] = block.timestamp.rotate_left(32);
             time[4] = block.position.rotate_left(32);
             time[5] = rate.to_bits();
-            time[6] = 7;
-            cb(time.as_mut_ptr().cast(), block.half, block.direct);
-        } else if let Some(cb) = self.plain {
-            cb(block.half, block.direct)
+            time[6] = 0b111; // System time, sample position and sample rate are valid.
+            callback(time.as_mut_ptr().cast(), block.half, block.direct);
+        } else if let Some(callback) = self.plain {
+            callback(block.half, block.direct)
         }
         for lane in self.lanes.iter().filter(|l| !l.input) {
-            let data = &lane.data[h];
+            let data = &lane.data[half];
             let start = data.len() * lane.index;
             let output = &mut dst[start..start + data.len()];
             if LOCAL {
@@ -201,22 +214,23 @@ impl Buffers {
         true
     }
 }
+
 #[test]
 fn embedded_sparse_buffers_match_ipc() {
     thread_local! {static LANES: std::cell::Cell<[[*mut f64;2];2]> = const {std::cell::Cell::new([[null_mut();2];2])};}
-    unsafe extern "system" fn copy(h: i32, _: i32) {
+    unsafe extern "system" fn copy_half(half: i32, _: i32) {
         let [src, dst] = LANES.get();
-        std::ptr::copy_nonoverlapping(src[h as usize], dst[h as usize], 4);
+        std::ptr::copy_nonoverlapping(src[half as usize], dst[half as usize], 4);
     }
     let clock = ClockState {
         now: Mutex::new((0, 0)),
         latency: Mutex::new([0, 0]),
         run: AtomicBool::new(true),
     };
-    let mut b = Buffers {
+    let mut buffers = Buffers {
         rate: None,
         message: None,
-        plain: Some(copy),
+        plain: Some(copy_half),
         timed: None,
         lanes: vec![
             Lane {
@@ -232,7 +246,7 @@ fn embedded_sparse_buffers_match_ipc() {
         ],
     };
     let ptrs = |lane: &mut Lane| lane.data.each_mut().map(|v| v.as_mut_ptr());
-    LANES.set([ptrs(&mut b.lanes[0]), ptrs(&mut b.lanes[1])]);
+    LANES.set([ptrs(&mut buffers.lanes[0]), ptrs(&mut buffers.lanes[1])]);
     for half in [0, 1] {
         let block = Block {
             sequence: 1,
@@ -249,74 +263,90 @@ fn embedded_sparse_buffers_match_ipc() {
         let mut ipc = [0.; 8];
         let mut dst = [0.25; 8];
         unsafe {
-            assert!(b.process::<false>(block, &src, &mut ipc, 48000., &clock));
-            assert!(b.process::<true>(block, &src, &mut dst, 48000., &clock));
+            assert!(buffers.process::<false>(block, &src, &mut ipc, 48000., &clock));
+            assert!(buffers.process::<true>(block, &src, &mut dst, 48000., &clock));
         }
         assert_eq!(dst, ipc.map(|x| 0.25 + x));
-        assert_eq!(b.lanes[0].data[half as usize][0].to_bits(), 0);
+        assert_eq!(buffers.lanes[0].data[half as usize][0].to_bits(), 0);
         assert_eq!(*clock.now.lock().unwrap(), (456, 123));
     }
     LANES.set([[null_mut(); 2]; 2]);
 }
-unsafe fn device<'a>(p: This) -> &'a Device {
-    (*p).peer.as_ref().unwrap()
+
+unsafe fn device<'a>(this: This) -> &'a Device {
+    (*this).peer.as_ref().unwrap()
 }
-pub(super) unsafe extern "system" fn init(p: This, _: Ptr) -> i32 {
-    let d = device(p);
+
+pub(super) unsafe extern "system" fn init(this: This, _: Ptr) -> i32 {
+    let peer = device(this);
     // Secondary clients reserve a pipe in CreateInstance. Even the first
     // init may follow a format change while no worker is watching for resets.
-    let secondary = (*p).desktop && !(*p).primary;
-    let check_invite = (*p).desktop && (secondary || d.initialized.load(SeqCst));
-    if (check_invite && d.idle_for_init()) || d.ready().is_none() {
-        let invited = refresh(p).is_some();
-        if !device(p).confirm_format(secondary, invited) {
+    let secondary = (*this).desktop && !(*this).primary;
+    let check_invite = (*this).desktop && (secondary || peer.initialized.load(SeqCst));
+    if (check_invite && peer.idle_for_init()) || peer.ready().is_none() {
+        let invited = refresh(this).is_some();
+        if !device(this).confirm_format(secondary, invited) {
             return 0;
         }
     }
-    device(p).initialized.store(true, SeqCst);
+    device(this).initialized.store(true, SeqCst);
     1
 }
+
 unsafe extern "system" fn name(_: This, out: *mut u8) {
     text(out, "ASIO Link Pro X")
 }
-unsafe extern "system" fn channels(p: This, a: *mut i32, b: *mut i32) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn channels(this: This, inputs: *mut i32, outputs: *mut i32) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if a.is_null() || b.is_null() {
+    if inputs.is_null() || outputs.is_null() {
         return INVALID;
     }
-    [*a, *b] = d.channels;
+    [*inputs, *outputs] = peer.channels;
     0
 }
-unsafe extern "system" fn size(p: This, a: *mut i32, b: *mut i32, c: *mut i32, d: *mut i32) -> i32 {
-    let Some(dev) = device(p).ready() else {
+
+unsafe extern "system" fn size(
+    this: This,
+    minimum: *mut i32,
+    maximum: *mut i32,
+    preferred: *mut i32,
+    step: *mut i32,
+) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if [a, b, c, d].iter().any(|v| v.is_null()) {
+    if [minimum, maximum, preferred, step]
+        .iter()
+        .any(|v| v.is_null())
+    {
         return INVALID;
     }
-    *a = dev.caps.min;
-    *b = dev.caps.max;
-    *c = dev.frames;
-    *d = dev.caps.step;
+    *minimum = peer.caps.min;
+    *maximum = peer.caps.max;
+    *preferred = peer.frames;
+    *step = peer.caps.step;
     0
 }
-unsafe extern "system" fn rate(p: This, out: *mut f64) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn rate(this: This, out: *mut f64) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
     if out.is_null() {
         return INVALID;
     }
-    *out = d.rate;
+    *out = peer.rate;
     0
 }
-unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn can_rate(this: This, requested_rate: f64) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if r == d.rate || d.caps.supports(r) {
+    if requested_rate == peer.rate || peer.caps.supports(requested_rate) {
         0
     } else {
         NO_CLOCK
@@ -325,17 +355,17 @@ unsafe extern "system" fn can_rate(p: This, r: f64) -> i32 {
 
 // Initial creation and replacement must reserve the same routes. A failed
 // LOOPER setup drops the provisional claim before changing the live device.
-fn reserve(inv: Invite) -> Result<Remote, i32> {
+fn reserve(invitation: Invite) -> Result<Remote, i32> {
     let mut remote = Remote::reserve(
-        inv.key,
-        inv.channels as usize,
-        inv.frames as usize,
-        inv.rate,
-        &inv.profile.main,
+        invitation.key,
+        invitation.channels as usize,
+        invitation.frames as usize,
+        invitation.rate,
+        &invitation.profile.main,
     )
     .map_err(|e| mapped(Err(e)))?;
-    if inv.profile.has_looper() {
-        let aux = inv.profile.auxiliary(false).map_err(|_| INVALID)?;
+    if invitation.profile.has_looper() {
+        let aux = invitation.profile.auxiliary(false).map_err(|_| INVALID)?;
         remote.set_looper(&aux).map_err(|e| mapped(Err(e)))?;
     }
     Ok(remote)
@@ -348,19 +378,19 @@ enum Refresh {
 
 // Only while idle, without a worker or outstanding DAW buffers.
 // None means the invitation was unavailable or could not be claimed.
-unsafe fn refresh(p: This) -> Option<Refresh> {
-    let inv = if (*p).primary {
+unsafe fn refresh(this: This) -> Option<Refresh> {
+    let invitation = if (*this).primary {
         Invite::daw()
     } else {
         Invite::current()
     }
     .ok()?;
-    if inv.key == device(p).key {
+    if invitation.key == device(this).key {
         return Some(Refresh::Current);
     }
-    let (key, rate, frames) = (inv.key, inv.rate, inv.frames);
-    let next = reserve(inv).ok()?;
-    let dev = (*p).peer.as_mut().unwrap();
+    let (key, rate, frames) = (invitation.key, invitation.rate, invitation.frames);
+    let next = reserve(invitation).ok()?;
+    let dev = (*this).peer.as_mut().unwrap();
     dev.key = key;
     dev.rate = rate;
     dev.frames = frames as i32;
@@ -372,29 +402,35 @@ unsafe fn refresh(p: This) -> Option<Refresh> {
     dev.awaiting_driver.store(false, SeqCst);
     Some(Refresh::Replaced(dev.rate, dev.frames))
 }
+
 // Only the primary, idle DAW can replace the negotiated stream. Never
 // change mappings underneath buffers held by the client or its audio thread.
-unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
-    let d = device(p);
-    if !d.can_configure() {
+unsafe fn request_format_change(this: This, requested_rate: f64, requested_frames: i32) -> i32 {
+    let peer = device(this);
+    if !peer.can_configure() {
         return INVALID_MODE;
     }
     {
-        let w = d.work.lock().unwrap();
-        if w.buffers.is_some() || !w.remote.request_change(hz as u32, n) {
+        let work = peer.work.lock().unwrap();
+        if work.buffers.is_some()
+            || !work
+                .remote
+                .request_change(requested_rate as u32, requested_frames)
+        {
             return INVALID_MODE;
         }
     }
     // The host accepted the change and is retiring this mapping. Only a
     // replacement (including a rollback) makes its format usable again.
-    d.retire_format();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    peer.retire_format();
+    const RECONFIGURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + RECONFIGURE_TIMEOUT;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let Some(Refresh::Replaced(rate, frames)) = refresh(p) else {
+        let Some(Refresh::Replaced(rate, frames)) = refresh(this) else {
             continue;
         };
-        return if rate == hz && frames == n {
+        return if rate == requested_rate && frames == requested_frames {
             0
         } else {
             NO_CLOCK
@@ -402,154 +438,166 @@ unsafe fn change(p: This, hz: f64, n: i32) -> i32 {
     }
     INVALID_MODE
 }
-unsafe extern "system" fn set_rate(p: This, r: f64) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn set_rate(this: This, requested_rate: f64) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if r == d.rate {
+    if requested_rate == peer.rate {
         return 0;
     }
-    if !d.caps.supports(r) {
+    if !peer.caps.supports(requested_rate) {
         return NO_CLOCK;
     }
-    change(p, r, d.frames)
+    request_format_change(this, requested_rate, peer.frames)
 }
-unsafe extern "system" fn position(p: This, n: *mut [u32; 2], t: *mut [u32; 2]) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn position(
+    this: This,
+    samples: *mut [u32; 2],
+    timestamp: *mut [u32; 2],
+) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if n.is_null() || t.is_null() {
+    if samples.is_null() || timestamp.is_null() {
         return INVALID;
     }
-    let (a, b) = *d.clock.now.lock().unwrap();
-    *n = [(a >> 32) as u32, a as u32];
-    *t = [(b >> 32) as u32, b as u32];
+    let (sample_position, time_ns) = *peer.clock.now.lock().unwrap();
+    *samples = asio_words(sample_position);
+    *timestamp = asio_words(time_ns);
     0
 }
-unsafe extern "system" fn info(p: This, ch: *mut Info) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn info(this: This, info: *mut Info) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    let Some(c) = ch.as_mut() else { return INVALID };
-    if !(0..d.channels[usize::from(c.input != 1)]).contains(&c.index) || !matches!(c.input, 0 | 1) {
+    let Some(channel) = info.as_mut() else {
+        return INVALID;
+    };
+    if !(0..peer.channels[usize::from(channel.input != 1)]).contains(&channel.index)
+        || !matches!(channel.input, 0 | 1)
+    {
         return -1000;
     }
-    c.kind = 20;
-    c.group = 0;
-    c.active = d
+    channel.kind = 20; // ASIOSTFloat64LSB matches the peer’s planar f64 buffers.
+    channel.group = 0;
+    channel.active = peer
         .active
         .lock()
         .unwrap()
-        .contains(&(c.input == 1, c.index as usize)) as i32;
-    c.name.fill(0);
+        .contains(&(channel.input == 1, channel.index as usize)) as i32;
+    channel.name.fill(0);
     text(
-        c.name.as_mut_ptr(),
+        channel.name.as_mut_ptr(),
         &format!(
             "Link{}{}",
-            if c.input == 1 { "In" } else { "Out" },
-            c.index + 1
+            if channel.input == 1 { "In" } else { "Out" },
+            channel.index + 1
         ),
     );
     0
 }
+
 unsafe extern "system" fn create(
-    p: This,
-    b: *mut Descriptor,
-    n: i32,
-    f: i32,
-    c: *const Callbacks,
+    this: This,
+    descriptors: *mut Descriptor,
+    buffer_count: i32,
+    frames: i32,
+    callbacks: *const Callbacks,
 ) -> i32 {
-    let Some(d) = device(p).ready() else {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if !d.can_configure() {
+    if !peer.can_configure() {
         return INVALID_MODE;
     }
-    if b.is_null()
-        || c.is_null()
-        || n <= 0
-        || n as i64 > i64::from(d.channels.iter().sum::<i32>())
-        || (f != d.frames && !d.caps.accepts(f))
+    if descriptors.is_null()
+        || callbacks.is_null()
+        || buffer_count <= 0
+        || buffer_count as i64 > i64::from(peer.channels.iter().sum::<i32>())
+        || (frames != peer.frames && !peer.caps.accepts(frames))
     {
         return INVALID;
     }
-    if d.work.lock().unwrap().buffers.is_some() {
+    if peer.work.lock().unwrap().buffers.is_some() {
         return INVALID_MODE;
     }
-    let timed = (*c).time;
-    let plain = if (*c).buffer.is_null() {
+    let timed = (*callbacks).time;
+    let plain = if (*callbacks).buffer.is_null() {
         None
     } else {
-        Some(std::mem::transmute::<Ptr, Plain>((*c).buffer))
+        Some(std::mem::transmute::<Ptr, Plain>((*callbacks).buffer))
     };
     if timed.is_none() && plain.is_none() {
         return INVALID;
     }
-    let desc = std::slice::from_raw_parts_mut(b, n as usize);
-    let channels = d.channels;
+    let channels_requested = std::slice::from_raw_parts_mut(descriptors, buffer_count as usize);
+    let channels = peer.channels;
     let mut used = [0u64; 2];
-    for (i, x) in desc.iter().enumerate() {
-        let side = usize::from(x.input != 1);
-        if !matches!(x.input, 0 | 1) || !(0..channels[side]).contains(&x.index) {
+    for (i, descriptor) in channels_requested.iter().enumerate() {
+        let side = usize::from(descriptor.input != 1);
+        if !matches!(descriptor.input, 0 | 1) || !(0..channels[side]).contains(&descriptor.index) {
             return INVALID;
         }
         // OAS supports 64 lanes. Keep larger custom host layouts compatible.
-        if x.index >= 64 {
-            if desc[..i]
+        if descriptor.index >= 64 {
+            if channels_requested[..i]
                 .iter()
-                .any(|other| other.input == x.input && other.index == x.index)
+                .any(|other| other.input == descriptor.input && other.index == descriptor.index)
             {
                 return INVALID;
             }
             continue;
         }
-        let bit = 1u64 << x.index;
+        let bit = 1u64 << descriptor.index;
         if used[side] & bit != 0 {
             return INVALID;
         }
         used[side] |= bit;
     }
-    if f != d.frames {
-        let rc = change(p, d.rate, f);
-        if rc != 0 {
-            return rc;
+    if frames != peer.frames {
+        let result_code = request_format_change(this, peer.rate, frames);
+        if result_code != 0 {
+            return result_code;
         }
     }
-    let d = device(p);
+    let peer = device(this);
     // A replacement session may have a different channel layout.
-    if d.channels != channels
-        && desc
+    if peer.channels != channels
+        && channels_requested
             .iter()
-            .any(|x| x.index >= d.channels[usize::from(x.input != 1)])
+            .any(|descriptor| descriptor.index >= peer.channels[usize::from(descriptor.input != 1)])
     {
         return INVALID;
     }
-    let mut lanes = Vec::<Lane>::with_capacity(desc.len());
-    for x in desc.iter() {
-        let input = x.input == 1;
-        let index = x.index as usize;
+    let mut lanes = Vec::<Lane>::with_capacity(channels_requested.len());
+    for descriptor in channels_requested.iter() {
+        let input = descriptor.input == 1;
+        let index = descriptor.index as usize;
         lanes.push(Lane {
             input,
             index,
-            data: std::array::from_fn(|_| vec![0.; f as usize]),
+            data: std::array::from_fn(|_| vec![0.; frames as usize]),
         });
     }
-    for (x, l) in desc.iter_mut().zip(&mut lanes) {
-        x.halves = l.data.each_mut().map(|b| b.as_mut_ptr().cast())
+    for (descriptor, lane) in channels_requested.iter_mut().zip(&mut lanes) {
+        descriptor.halves = lane.data.each_mut().map(|half| half.as_mut_ptr().cast())
     }
-    *d.active.lock().unwrap() = lanes.iter().map(|l| (l.input, l.index)).collect();
-    d.work.lock().unwrap().buffers = Some(Arc::new(Mutex::new(Buffers {
-        rate: if (*c).rate.is_null() {
+    *peer.active.lock().unwrap() = lanes.iter().map(|lane| (lane.input, lane.index)).collect();
+    peer.work.lock().unwrap().buffers = Some(Arc::new(Mutex::new(Buffers {
+        rate: if (*callbacks).rate.is_null() {
             None
         } else {
             Some(std::mem::transmute::<Ptr, unsafe extern "system" fn(f64)>(
-                (*c).rate,
+                (*callbacks).rate,
             ))
         },
-        message: if (*c).message.is_null() {
+        message: if (*callbacks).message.is_null() {
             None
         } else {
-            Some(std::mem::transmute::<Ptr, Message>((*c).message))
+            Some(std::mem::transmute::<Ptr, Message>((*callbacks).message))
         },
         lanes,
         plain,
@@ -557,34 +605,35 @@ unsafe extern "system" fn create(
     })));
     0
 }
-unsafe extern "system" fn start(p: This) -> i32 {
-    let d = device(p);
-    let mut thread = d.thread.lock().unwrap();
+
+unsafe extern "system" fn start(this: This) -> i32 {
+    let peer = device(this);
+    let mut thread = peer.thread.lock().unwrap();
     if thread.is_some() {
-        return if d.clock.run.load(SeqCst) {
+        return if peer.clock.run.load(SeqCst) {
             0
         } else {
             INVALID_MODE
         };
     }
-    let embedded = (*p).primary && daw::running();
-    let work = d.work.clone();
-    let clock = d.clock.clone();
-    let hz = d.rate;
+    let embedded = (*this).primary && daw::running();
+    let work = peer.work.clone();
+    let clock = peer.clock.clone();
+    let hz = peer.rate;
     let wake = {
-        let w = work.lock().unwrap();
-        if w.buffers.is_none() {
+        let session = work.lock().unwrap();
+        if session.buffers.is_none() {
             return INVALID_MODE;
         }
-        w.remote.wake_handle()
+        session.remote.wake_handle()
     };
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     clock.run.store(true, SeqCst);
     match std::thread::Builder::new()
         .name("ASIO Link client".into())
         .spawn(move || {
-            let mut w = work.lock().unwrap();
-            let Work { remote, buffers } = &mut *w;
+            let mut session = work.lock().unwrap();
+            let Work { remote, buffers } = &mut *session;
             let buffers = buffers.as_ref().unwrap();
             let local = embedded
                 && remote.bind_embedded({
@@ -592,9 +641,9 @@ unsafe extern "system" fn start(p: This) -> i32 {
                     let clock = clock.clone();
                     move |block, src, dst| {
                         // Never wait on a control notification from the hardware thread.
-                        audio
-                            .try_lock()
-                            .is_ok_and(|mut b| b.process::<true>(block, src, dst, hz, &clock))
+                        audio.try_lock().is_ok_and(|mut block_buffers| {
+                            block_buffers.process::<true>(block, src, dst, hz, &clock)
+                        })
                     }
                 });
             let mut ipc = (!local).then(|| buffers.lock().unwrap());
@@ -610,22 +659,23 @@ unsafe extern "system" fn start(p: This) -> i32 {
                 let (flags, rate, frames) = remote.take_events();
                 if flags != 0 || rate != 0 || frames != 0 {
                     let control = local.then(|| buffers.lock().unwrap());
-                    let b = control.as_deref().or(ipc.as_deref()).unwrap();
+                    let block_buffers = control.as_deref().or(ipc.as_deref()).unwrap();
                     if flags & asio_link_host::multi::DRIVER_NOTICE != 0 {
                         remote.answer_driver(|| {
-                            b.message
+                            block_buffers
+                                .message
                                 .is_some_and(|cb| cb(3, 0, null_mut(), null_mut()) == 1)
                         });
                     }
                     if rate != 0 {
-                        if let Some(changed) = b.rate {
+                        if let Some(changed) = block_buffers.rate {
                             changed(rate as f64);
                         }
                     }
                     if flags & (1 << 6) != 0 {
                         *clock.latency.lock().unwrap() = remote.latency();
                     }
-                    if let Some(message) = b.message {
+                    if let Some(message) = block_buffers.message {
                         // A host that handles kAsioBufferSizeChange rebuilds its
                         // buffers itself. Otherwise request a full reset.
                         let handled = frames > 0 && message(4, frames, null_mut(), null_mut()) == 1;
@@ -643,8 +693,8 @@ unsafe extern "system" fn start(p: This) -> i32 {
                     .process_until(
                         || !clock.run.load(SeqCst),
                         |block, src, dst| {
-                            if let Some(b) = ipc.as_deref_mut() {
-                                b.process::<false>(block, src, dst, hz, &clock);
+                            if let Some(block_buffers) = ipc.as_deref_mut() {
+                                block_buffers.process::<false>(block, src, dst, hz, &clock);
                             }
                         },
                     )
@@ -656,49 +706,53 @@ unsafe extern "system" fn start(p: This) -> i32 {
             remote.pause();
             clock.run.store(false, SeqCst);
         }) {
-        Ok(h) => {
+        Ok(worker) => {
             if started.recv() != Ok(true) {
-                let _ = h.join();
+                let _ = worker.join();
                 return INVALID_MODE;
             }
-            *thread = Some((h, wake));
+            *thread = Some((worker, wake));
             0
         }
         Err(_) => {
-            d.clock.run.store(false, SeqCst);
-            d.work.lock().unwrap().remote.pause();
+            peer.clock.run.store(false, SeqCst);
+            peer.work.lock().unwrap().remote.pause();
             INVALID_MODE
         }
     }
 }
-unsafe extern "system" fn stop(p: This) -> i32 {
-    device(p).halt();
+
+unsafe extern "system" fn stop(this: This) -> i32 {
+    device(this).halt();
     0
 }
-unsafe extern "system" fn dispose(p: This) -> i32 {
-    let d = device(p);
-    d.release_buffers();
-    if (*p).desktop {
-        let _ = refresh(p);
+
+unsafe extern "system" fn dispose(this: This) -> i32 {
+    let peer = device(this);
+    peer.release_buffers();
+    if (*this).desktop {
+        let _ = refresh(this);
     }
     0
 }
-unsafe extern "system" fn latency(p: This, a: *mut i32, b: *mut i32) -> i32 {
-    let Some(d) = device(p).ready() else {
+
+unsafe extern "system" fn latency(this: This, inputs: *mut i32, outputs: *mut i32) -> i32 {
+    let Some(peer) = device(this).ready() else {
         return INVALID_MODE;
     };
-    if a.is_null() || b.is_null() {
+    if inputs.is_null() || outputs.is_null() {
         return INVALID;
     }
-    let [li, lo] = *d.clock.latency.lock().unwrap();
-    if li < 0 || lo < 0 {
+    let [input_latency, output_latency] = *peer.clock.latency.lock().unwrap();
+    if input_latency < 0 || output_latency < 0 {
         return INVALID_MODE;
     }
-    *a = li;
-    *b = lo;
+    *inputs = input_latency;
+    *outputs = output_latency;
     0
 }
-static METHODS: Table<24> = Table([
+
+static METHODS: VTable<24> = VTable([
     query as Ptr,
     add_ref as Ptr,
     release as Ptr,
@@ -739,7 +793,7 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
     out: *mut Ptr,
 ) -> i32 {
     if out.is_null() {
-        return POINTER;
+        return E_POINTER.0;
     }
     *out = null_mut();
     if key.is_null() || data.is_null() || !Document::supports_length(len) {
@@ -749,25 +803,25 @@ pub unsafe extern "system" fn AsioLinkCreateMultiClient(
         return INVALID;
     };
     let key = *key;
-    let inv = Invite {
+    let invitation = Invite {
         key,
         channels,
         frames,
         rate: hz,
         profile,
     };
-    let remote = match reserve(inv) {
+    let remote = match reserve(invitation) {
         Ok(remote) => remote,
         Err(code) => return code,
     };
-    let rc = make(false, &CLASS, out);
-    if rc != 0 {
-        return rc;
+    let result_code = allocate_object(false, &CLSID_DRIVER, out);
+    if result_code != 0 {
+        return result_code;
     }
-    let obj = &mut *(*out as This);
-    obj.table = METHODS.0.as_ptr();
+    let object = &mut *(*out as This);
+    object.table = METHODS.0.as_ptr();
     let latency = remote.latency();
-    obj.peer = Some(Device {
+    object.peer = Some(Device {
         key,
         caps: remote.capabilities(),
         channels: remote.widths(),

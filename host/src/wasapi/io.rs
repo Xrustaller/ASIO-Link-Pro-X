@@ -93,9 +93,9 @@ unsafe fn hint(store: &IPropertyStore) -> Option<(usize, u32)> {
             if blob.pBlobData.is_null() || (blob.cbSize as usize) < size_of::<WAVEFORMATEX>() {
                 return None;
             }
-            let f = blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned();
-            (f.nChannels > 0 && f.nSamplesPerSec > 0)
-                .then_some((usize::from(f.nChannels).min(2), f.nSamplesPerSec))
+            let format = blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned();
+            (format.nChannels > 0 && format.nSamplesPerSec > 0)
+                .then_some((usize::from(format.nChannels).min(2), format.nSamplesPerSec))
         });
     let _ = PropVariantClear(&mut value);
     result
@@ -107,8 +107,8 @@ pub fn list(input: bool) -> Result<Vec<Endpoint>, String> {
 
 unsafe fn enumerate(input: bool) -> WinResult<Vec<Endpoint>> {
     let _com = apartment()?;
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let devices = en.EnumAudioEndpoints(flow(input), DEVICE_STATE_ACTIVE)?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let devices = enumerator.EnumAudioEndpoints(flow(input), DEVICE_STATE_ACTIVE)?;
     let mut endpoints = Vec::new();
     for i in 0..devices.GetCount()? {
         let Ok(device) = devices.Item(i) else {
@@ -156,32 +156,38 @@ struct Layout {
 fn decode_pcm<const N: usize>(word: [u8; N]) -> f32 {
     let mut bytes = [0; 4];
     bytes[4 - N..].copy_from_slice(&word);
-    i32::from_le_bytes(bytes) as f32 / 2147483648.
+    // A left-aligned signed word always has the same full scale (2^31).
+    const FULL_SCALE: f32 = 2_147_483_648.;
+    i32::from_le_bytes(bytes) as f32 / FULL_SCALE
 }
 
-fn encode_pcm<const N: usize>(x: f32, valid: u16) -> [u8; N] {
+fn encode_pcm<const N: usize>(sample: f32, valid: u16) -> [u8; N] {
     let scale = 1i64 << (valid - 1);
-    let value = (f64::from(x) * scale as f64).round() as i64;
+    let value = (f64::from(sample) * scale as f64).round() as i64;
     let value = (value.clamp(-scale, scale - 1) as i32) << (32 - valid);
     let mut word = [0; N];
     word.copy_from_slice(&value.to_le_bytes()[4 - N..]);
     word
 }
 
+// The WAVEFORMATEXTENSIBLE tail is a WORD for valid bits, a DWORD
+// for the channel mask and the 16-byte subformat GUID.
+const EXTENSIBLE_TAG: u16 = 0xfffe;
+const EXTENSION_BYTES: u16 = 22;
 const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 impl Layout {
     // The allocation returned by GetMixFormat includes cbSize extension bytes.
     unsafe fn parse(raw: *const WAVEFORMATEX) -> Option<Self> {
-        let f = *raw.as_ref()?;
-        let bits = f.wBitsPerSample;
-        let (kind, valid) = match f.wFormatTag {
+        let wave = *raw.as_ref()?;
+        let bits = wave.wBitsPerSample;
+        let (kind, valid) = match wave.wFormatTag {
             1 => (PCM, bits),
             3 => (FLOAT, bits),
-            0xfffe if f.cbSize >= 22 => {
-                let ext = *raw.cast::<WAVEFORMATEXTENSIBLE>();
-                (ext.SubFormat, ext.Samples.wValidBitsPerSample)
+            EXTENSIBLE_TAG if wave.cbSize >= EXTENSION_BYTES => {
+                let extended = *raw.cast::<WAVEFORMATEXTENSIBLE>();
+                (extended.SubFormat, extended.Samples.wValidBitsPerSample)
             }
             _ => return None,
         };
@@ -194,17 +200,17 @@ impl Layout {
             64 if kind == FLOAT && valid == bits => Format::F64,
             _ => return None,
         };
-        let count = usize::from(f.nChannels);
-        let stride = usize::from(f.nBlockAlign);
+        let count = usize::from(wave.nChannels);
+        let stride = usize::from(wave.nBlockAlign);
         if !(1..=64).contains(&count)
-            || f.nSamplesPerSec == 0
+            || wave.nSamplesPerSec == 0
             || stride != count * format.width()
             || valid > bits
         {
             return None;
         }
         Some(Self {
-            rate: f.nSamplesPerSec,
+            rate: wave.nSamplesPerSec,
             channels: count.min(2),
             stride,
             format,
@@ -232,8 +238,8 @@ impl Layout {
     ) {
         let decode = |bytes: &[u8], samples: &mut [f32]| {
             for (&word, sample) in bytes.as_chunks::<N>().0.iter().zip(samples) {
-                let x = read(word);
-                *sample = if x.is_finite() { x } else { 0. };
+                let decoded = read(word);
+                *sample = if decoded.is_finite() { decoded } else { 0. };
             }
         };
         if self.stride == self.channels * N {
@@ -265,12 +271,12 @@ impl Layout {
     ) {
         let encode = |samples: &[f32], bytes: &mut [u8]| {
             for (word, &sample) in bytes.as_chunks_mut::<N>().0.iter_mut().zip(samples) {
-                let x = if sample.is_finite() {
+                let clamped = if sample.is_finite() {
                     sample.clamp(-1., 1.)
                 } else {
                     0.
                 };
-                *word = write(x);
+                *word = write(clamped);
             }
         };
         if self.stride == self.channels * N {
@@ -324,23 +330,24 @@ impl Packets {
         let mut progress = false;
         while !stop.load(Ordering::Acquire) && source.GetNextPacketSize()? > 0 {
             let mut raw = std::ptr::null_mut();
-            let (mut n, mut flags) = (0, 0);
-            source.GetBuffer(&mut raw, &mut n, &mut flags, None, None)?;
-            if n == 0 {
+            let (mut packet_frames, mut flags) = (0, 0);
+            source.GetBuffer(&mut raw, &mut packet_frames, &mut flags, None, None)?;
+            if packet_frames == 0 {
                 break; // AUDCLNT_S_BUFFER_EMPTY
             }
-            if n > self.capacity || (raw.is_null() && flags & SILENT == 0) {
-                let _ = source.ReleaseBuffer(n);
+            if packet_frames > self.capacity || (raw.is_null() && flags & SILENT == 0) {
+                let _ = source.ReleaseBuffer(packet_frames);
                 return Err(AUDCLNT_E_BUFFER_ERROR.into());
             }
-            let data = &mut self.samples[..n as usize * self.layout.channels];
+            let data = &mut self.samples[..packet_frames as usize * self.layout.channels];
             if flags & SILENT != 0 {
                 data.fill(0.);
             } else {
-                let bytes = std::slice::from_raw_parts(raw, n as usize * self.layout.stride);
+                let bytes =
+                    std::slice::from_raw_parts(raw, packet_frames as usize * self.layout.stride);
                 self.layout.decode(bytes, data);
             }
-            source.ReleaseBuffer(n)?;
+            source.ReleaseBuffer(packet_frames)?;
             // Some drivers mark the very first packet as discontinuous.
             if self.captured && flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
                 stream.discontinuity().map_err(stream_error)?;
@@ -359,26 +366,27 @@ impl Packets {
         stream: &mut impl Stream,
         stop: &AtomicBool,
     ) -> WinResult<bool> {
-        let n = self
+        let available_frames = self
             .capacity
             .checked_sub(padding)
             .ok_or(AUDCLNT_E_BUFFER_ERROR)?;
-        if n == 0 {
+        if available_frames == 0 {
             return Ok(false);
         }
-        let data = &mut self.samples[..n as usize * self.layout.channels];
+        let data = &mut self.samples[..available_frames as usize * self.layout.channels];
         stream.render(data).map_err(stream_error)?;
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let raw = sink.GetBuffer(n)?;
+        let raw = sink.GetBuffer(available_frames)?;
         if raw.is_null() {
-            let _ = sink.ReleaseBuffer(n, SILENT);
+            let _ = sink.ReleaseBuffer(available_frames, SILENT);
             return Err(AUDCLNT_E_BUFFER_ERROR.into());
         }
-        let bytes = std::slice::from_raw_parts_mut(raw, n as usize * self.layout.stride);
+        let bytes =
+            std::slice::from_raw_parts_mut(raw, available_frames as usize * self.layout.stride);
         self.layout.encode(data, bytes);
-        sink.ReleaseBuffer(n, 0)?;
+        sink.ReleaseBuffer(available_frames, 0)?;
         Ok(true)
     }
 }
@@ -406,8 +414,8 @@ unsafe fn session(
 ) -> WinResult<()> {
     let input = access == Access::Capture;
     let _com = apartment()?;
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let device = en.GetDevice(&HSTRING::from(id))?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let device = enumerator.GetDevice(&HSTRING::from(id))?;
     if device.GetState()? != DEVICE_STATE_ACTIVE
         || device.cast::<IMMEndpoint>()?.GetDataFlow()? != flow(input)
         || warm::device_id(&device)? != id
@@ -445,8 +453,9 @@ unsafe fn session(
     if capacity == 0 || capacity > 1_048_576 {
         return Err(AUDCLNT_E_BUFFER_SIZE_ERROR.into());
     }
+    // REFERENCE_TIME counts 100 ns ticks. Round up to whole milliseconds.
     let latency_ms = match client.GetStreamLatency() {
-        Ok(t) if t > 0 => (t as u64).div_ceil(10_000).min(u32::MAX as u64) as u32,
+        Ok(ticks) if ticks > 0 => (ticks as u64).div_ceil(10_000).min(u32::MAX as u64) as u32,
         _ => (capacity * 1000).div_ceil(layout.rate),
     };
     let mut packets = Packets {
@@ -476,7 +485,9 @@ unsafe fn session(
     // stalled device may just stop signalling, so also bound time without audio.
     let mut progress = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        let result = WaitForSingleObject(handle, 25);
+        // Recheck stop even when an unplugged endpoint stops signalling.
+        const STOP_POLL_MS: u32 = 25;
+        let result = WaitForSingleObject(handle, STOP_POLL_MS);
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -643,7 +654,7 @@ mod tests {
 
     #[test]
     fn extensible_pcm_is_left_aligned_and_invalid_layouts_are_rejected() {
-        let mut f = WAVEFORMATEXTENSIBLE {
+        let mut extended = WAVEFORMATEXTENSIBLE {
             Format: WAVEFORMATEX {
                 cbSize: 22,
                 ..wave(0xfffe, 1, 32)
@@ -654,12 +665,12 @@ mod tests {
             dwChannelMask: 4,
             SubFormat: GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71),
         };
-        let layout = unsafe { Layout::parse(&f.Format).unwrap() };
+        let layout = unsafe { Layout::parse(&extended.Format).unwrap() };
         let mut bytes = [0; 4];
         layout.encode(&[1.], &mut bytes);
         assert_eq!(bytes, [0, 0xff, 0xff, 0x7f]);
-        f.Samples.wValidBitsPerSample = 33;
-        assert!(unsafe { Layout::parse(&f.Format) }.is_none());
+        extended.Samples.wValidBitsPerSample = 33;
+        assert!(unsafe { Layout::parse(&extended.Format) }.is_none());
         assert!(unsafe { Layout::parse(&wave(0xfffe, 1, 32)) }.is_none());
         assert!(unsafe { Layout::parse(&wave(3, 0, 32)) }.is_none());
         let mut invalid = wave(3, 2, 32);
@@ -674,12 +685,15 @@ mod tests {
             fn discontinuity(&mut self) -> Result<(), String> {
                 panic!()
             }
+
             fn opened(&mut self, _: u32, _: usize, _: u32) -> Result<(), String> {
                 panic!()
             }
+
             fn render(&mut self, _: &mut [f32]) -> Result<(), String> {
                 panic!()
             }
+
             fn capture(&mut self, _: &[f32]) -> Result<(), String> {
                 panic!()
             }

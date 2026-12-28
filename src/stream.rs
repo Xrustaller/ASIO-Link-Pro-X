@@ -2,6 +2,7 @@
 //! the first callback. Backends own their actual ASIO and WDM buffers.
 use crate::{
     matrix::Matrix,
+    oas::UNITY,
     pcm::{Channel, Format},
 };
 
@@ -11,6 +12,7 @@ pub struct Layout {
     pub channels: usize,
     pub interleaved: bool,
 }
+
 impl Layout {
     fn length(self, frames: usize) -> Result<usize, &'static str> {
         if frames == 0 || self.channels == 0 {
@@ -22,12 +24,14 @@ impl Layout {
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or("Layout overflow")
     }
-    fn channel(self, ch: usize, frames: usize) -> (usize, Channel) {
+
+    fn channel(self, channel_index: usize, frames: usize) -> (usize, Channel) {
         let width = self.format.width();
+        // Interleaved channels start one sample apart. Planar channels start one block apart.
         let (offset, stride) = if self.interleaved {
-            (ch * width, self.channels * width)
+            (channel_index * width, self.channels * width)
         } else {
-            (ch * frames * width, width)
+            (channel_index * frames * width, width)
         };
         (
             offset,
@@ -38,6 +42,7 @@ impl Layout {
         )
     }
 }
+
 pub struct Stream {
     frames: usize,
     source: Layout,
@@ -47,13 +52,16 @@ pub struct Stream {
     output: Vec<f64>,
     meters: Vec<i64>,
 }
+
 fn zeros<T: Default + Clone>(len: usize) -> Result<Vec<T>, &'static str> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len)
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
         .map_err(|_| "Cannot allocate stream")?;
-    v.resize(len, T::default());
-    Ok(v)
+    buffer.resize(len, T::default());
+    Ok(buffer)
 }
+
 impl Stream {
     pub fn new(
         frames: usize,
@@ -73,31 +81,39 @@ impl Stream {
             meters: zeros(source.channels)?,
         })
     }
+
     pub fn meters(&self) -> &[i64] {
         &self.meters
     }
+
     pub fn reset_meters(&mut self) {
         self.meters.fill(0)
     }
-    pub fn process(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), &'static str> {
-        if src.len() != self.source.length(self.frames)?
-            || dst.len() != self.target.length(self.frames)?
+
+    pub fn process(
+        &mut self,
+        source_bytes: &[u8],
+        target_bytes: &mut [u8],
+    ) -> Result<(), &'static str> {
+        if source_bytes.len() != self.source.length(self.frames)?
+            || target_bytes.len() != self.target.length(self.frames)?
         {
             return Err("Audio block length mismatch");
         }
-        for (ch, channel) in self.input.chunks_exact_mut(self.frames).enumerate() {
-            let (offset, codec) = self.source.channel(ch, self.frames);
-            codec.decode(&src[offset..], channel, 256, false, None)?;
+        for (channel_index, channel) in self.input.chunks_exact_mut(self.frames).enumerate() {
+            let (offset, codec) = self.source.channel(channel_index, self.frames);
+            codec.decode(&source_bytes[offset..], channel, UNITY, false, None)?;
         }
         self.plan
             .render_metered(self.frames, &self.input, &mut self.output, &mut self.meters)?;
-        for (ch, channel) in self.output.chunks_exact(self.frames).enumerate() {
-            let (offset, codec) = self.target.channel(ch, self.frames);
-            codec.encode(channel, &mut dst[offset..], 256, None)?;
+        for (channel_index, channel) in self.output.chunks_exact(self.frames).enumerate() {
+            let (offset, codec) = self.target.channel(channel_index, self.frames);
+            codec.encode(channel, &mut target_bytes[offset..], UNITY, None)?;
         }
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,7 +129,7 @@ mod tests {
             channels: 2,
             interleaved: false,
         };
-        let mut s = Stream::new(
+        let mut stream = Stream::new(
             480,
             source,
             target,
@@ -123,40 +139,46 @@ mod tests {
         let mut input = [0u8; 1920];
         let mut out = [0u8; 7680];
         for _ in 0..200 {
-            s.process(&input, &mut out).unwrap()
+            stream.process(&input, &mut out).unwrap()
         }
         input[..2].copy_from_slice(&32767i16.to_le_bytes());
         input[2..4].copy_from_slice(&(-32767i16).to_le_bytes());
-        s.process(&input, &mut out).unwrap();
+        stream.process(&input, &mut out).unwrap();
         assert_eq!(out[..8], (-1f64).to_le_bytes());
         assert_eq!(out[3840..3848], 1f64.to_le_bytes());
-        assert_eq!(s.meters(), &[2147483647, 0]);
-        s.reset_meters();
-        assert_eq!(s.meters(), &[0, 0]);
+        assert_eq!(stream.meters(), &[2147483647, 0]);
+        stream.reset_meters();
+        assert_eq!(stream.meters(), &[0, 0]);
         let previous = out;
-        assert!(s.process(&input[..1919], &mut out).is_err());
+        assert!(stream.process(&input[..1919], &mut out).is_err());
         assert_eq!(previous, out);
     }
+
     #[test]
     fn planar_to_packed_24() {
-        let a = Layout {
+        let planar = Layout {
             format: Format::F32,
             channels: 2,
             interleaved: false,
         };
-        let b = Layout {
+        let packed = Layout {
             format: Format::I24,
             channels: 2,
             interleaved: true,
         };
-        let mut s =
-            Stream::new(2, a, b, Matrix::new(vec![(0, 0, 1.), (1, 1, 1.)]).unwrap()).unwrap();
+        let mut stream = Stream::new(
+            2,
+            planar,
+            packed,
+            Matrix::new(vec![(0, 0, 1.), (1, 1, 1.)]).unwrap(),
+        )
+        .unwrap();
         let input: Vec<_> = [1f32, 0., 0., -1.]
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
         let mut out = [0u8; 12];
-        s.process(&input, &mut out).unwrap();
+        stream.process(&input, &mut out).unwrap();
         assert_eq!(out, [255, 255, 127, 0, 0, 0, 0, 0, 0, 0, 0, 128]);
     }
 }

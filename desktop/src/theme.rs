@@ -11,30 +11,36 @@ pub(super) const PANEL: u32 = 0x151d29;
 const FIELD: u32 = 0x1d2a39;
 const ACTIVE: u32 = 0x21483f;
 pub const INFO_BUTTON: u16 = 58;
+// Resource IDs in product.rc. LoadImageW expects MAKEINTRESOURCE-style pointers.
+const IDLE_ICON: usize = 101;
+const RUNNING_ICON: usize = 102;
 
 pub unsafe fn icon(px: i32) -> HICON {
     tray_icon(px, false)
 }
+
 pub unsafe fn tray_icon(px: i32, running: bool) -> HICON {
     let Ok(module) = own_module() else {
         return HICON::default();
     };
+    let resource_id = if running { RUNNING_ICON } else { IDLE_ICON };
     LoadImageW(
         Some(HINSTANCE(module.0)),
-        PCWSTR((101usize + usize::from(running)) as *const u16),
+        PCWSTR(resource_id as *const u16),
         IMAGE_ICON,
         px,
         px,
         LR_SHARED,
     )
-    .map(|h| HICON(h.0))
+    .map(|icon_handle| HICON(icon_handle.0))
     .unwrap_or_default()
 }
-pub unsafe fn caption(w: HWND) {
+
+pub unsafe fn caption(window: HWND) {
     for (kind, px) in [(ICON_SMALL, 16), (ICON_BIG, 32)] {
         let image = icon(px);
         SendMessageW(
-            w,
+            window,
             WM_SETICON,
             Some(WPARAM(kind as usize)),
             Some(LPARAM(image.0 as isize)),
@@ -42,45 +48,53 @@ pub unsafe fn caption(w: HWND) {
     }
     let dark = 1i32;
     let _ = DwmSetWindowAttribute(
-        w,
+        window,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
         (&dark as *const i32).cast(),
-        4,
+        size_of_val(&dark) as u32,
     );
-    let bg = color(PANEL);
-    let _ = DwmSetWindowAttribute(w, DWMWA_CAPTION_COLOR, (&bg as *const COLORREF).cast(), 4);
+    let background = color(PANEL);
+    let _ = DwmSetWindowAttribute(
+        window,
+        DWMWA_CAPTION_COLOR,
+        (&background as *const COLORREF).cast(),
+        size_of_val(&background) as u32,
+    );
 }
+
 thread_local! { static ITEMS: RefCell<Vec<String>> = const {RefCell::new(Vec::new())}; }
-pub unsafe fn popup(w: HWND, items: Vec<String>) -> Option<usize> {
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    popup_at(w, items, pt)
+pub unsafe fn popup(window: HWND, items: Vec<String>) -> Option<usize> {
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    popup_at(window, items, cursor)
 }
 
 // Return the command itself so that adding a status line cannot shift the actions.
 pub unsafe fn popup_with_header<T: Copy>(
-    w: HWND,
+    window: HWND,
     mut header: Vec<String>,
     commands: &[(T, &str)],
 ) -> Option<T> {
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
     let header_len = header.len();
     header.push(String::new());
     let first_command = header.len();
     header.extend(commands.iter().map(|(_, label)| String::from(*label)));
-    let row = popup_impl(w, header, pt, header_len)?;
+    let row = popup_impl(window, header, cursor, header_len)?;
     commands
         .get(row.checked_sub(first_command)?)
         .map(|&(cmd, _)| cmd)
 }
-pub unsafe fn popup_at(w: HWND, items: Vec<String>, pt: POINT) -> Option<usize> {
-    popup_impl(w, items, pt, 0)
+
+pub unsafe fn popup_at(window: HWND, items: Vec<String>, cursor: POINT) -> Option<usize> {
+    popup_impl(window, items, cursor, 0)
 }
-unsafe fn append_items(m: HMENU, items: &[String], header_len: usize) {
-    for (i, s) in items.iter().enumerate() {
-        if s.is_empty() {
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+
+unsafe fn append_items(menu: HMENU, items: &[String], header_len: usize) {
+    for (i, label) in items.iter().enumerate() {
+        if label.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             continue;
         }
         let flags = if i < header_len {
@@ -88,9 +102,10 @@ unsafe fn append_items(m: HMENU, items: &[String], header_len: usize) {
         } else {
             MF_STRING
         };
-        let _ = AppendMenuW(m, flags, i + 1, &HSTRING::from(s.replace('&', "&&")));
+        // TrackPopupMenu reserves zero for cancellation. Keep row indices even for separators.
+        let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(label.replace('&', "&&")));
         let _ = SetMenuItemInfoW(
-            m,
+            menu,
             i as u32,
             true,
             &MENUITEMINFOW {
@@ -102,14 +117,20 @@ unsafe fn append_items(m: HMENU, items: &[String], header_len: usize) {
         );
     }
 }
-unsafe fn popup_impl(w: HWND, items: Vec<String>, pt: POINT, header_len: usize) -> Option<usize> {
+
+unsafe fn popup_impl(
+    window: HWND,
+    items: Vec<String>,
+    cursor: POINT,
+    header_len: usize,
+) -> Option<usize> {
     if items.is_empty() {
         return None;
     }
-    let m = CreatePopupMenu().ok()?;
+    let menu = CreatePopupMenu().ok()?;
     let brush = CreateSolidBrush(color(PANEL));
     let _ = SetMenuInfo(
-        m,
+        menu,
         &MENUINFO {
             cbSize: size_of::<MENUINFO>() as u32,
             fMask: MIM_BACKGROUND,
@@ -117,26 +138,38 @@ unsafe fn popup_impl(w: HWND, items: Vec<String>, pt: POINT, header_len: usize) 
             ..Default::default()
         },
     );
-    append_items(m, &items, header_len);
+    append_items(menu, &items, header_len);
+    // The modal menu can re-enter another popup. Restore the outer labels afterwards.
     let old = ITEMS.replace(items);
-    let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, None, w, None).0;
+    let command_id = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY,
+        cursor.x,
+        cursor.y,
+        None,
+        window,
+        None,
+    )
+    .0;
     ITEMS.replace(old);
-    let _ = DestroyMenu(m);
+    let _ = DestroyMenu(menu);
     let _ = DeleteObject(brush.into());
-    (n > 0).then(|| n as usize - 1)
+    (command_id > 0).then(|| command_id as usize - 1)
 }
+
 fn menu_text(id: u32) -> Vec<u16> {
     ITEMS.with(|items| {
         items
             .borrow()
             .get(id.wrapping_sub(1) as usize)
-            .map(|s| s.encode_utf16().collect())
+            .map(|label| label.encode_utf16().collect())
             .unwrap_or_default()
     })
 }
-unsafe fn menu_font(w: HWND) -> HFONT {
+
+unsafe fn menu_font(window: HWND) -> HFONT {
     CreateFontW(
-        -scale(w, 13),
+        -scale(window, 13),
         0,
         0,
         0,
@@ -152,51 +185,54 @@ unsafe fn menu_font(w: HWND) -> HFONT {
         w!("Segoe UI"),
     )
 }
-unsafe fn scale(w: HWND, x: i32) -> i32 {
-    x * GetDpiForWindow(w).max(96) as i32 / 96
+
+unsafe fn scale(window: HWND, logical_pixels: i32) -> i32 {
+    const BASE_DPI: u32 = 96;
+    logical_pixels * GetDpiForWindow(window).max(BASE_DPI) as i32 / BASE_DPI as i32
 }
-unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
-    let dc = d.hDC;
+
+unsafe fn draw(window: HWND, item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
     let saved = SaveDC(dc);
-    let button = d.CtlType == ODT_BUTTON;
-    let info = button && d.CtlID == u32::from(INFO_BUTTON);
-    let menu = d.CtlType == ODT_MENU;
+    let button = item.CtlType == ODT_BUTTON;
+    let info = button && item.CtlID == u32::from(INFO_BUTTON);
+    let menu = item.CtlType == ODT_MENU;
     let font = if menu {
-        menu_font(w)
+        menu_font(window)
     } else {
-        HFONT(SendMessageW(d.hwndItem, WM_GETFONT, None, None).0 as _)
+        HFONT(SendMessageW(item.hwndItem, WM_GETFONT, None, None).0 as _)
     };
     let _ = SelectObject(dc, font.into());
     let mut text = if menu {
-        menu_text(d.itemID)
+        menu_text(item.itemID)
     } else if info {
         vec![b'i' as u16]
     } else if button {
-        let mut b = [0u16; 256];
-        let n = GetWindowTextW(d.hwndItem, &mut b);
-        b[..n as usize].to_vec()
+        let mut buffer = [0u16; 256];
+        let length = GetWindowTextW(item.hwndItem, &mut buffer);
+        buffer[..length as usize].to_vec()
     } else {
-        let id = WPARAM(d.itemID as usize);
-        let len = SendMessageW(d.hwndItem, CB_GETLBTEXTLEN, Some(id), None).0;
+        let id = WPARAM(item.itemID as usize);
+        let len = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, Some(id), None).0;
         if len < 0 {
             Vec::new()
         } else {
-            let mut b = vec![0u16; len as usize + 1];
+            let mut buffer = vec![0u16; len as usize + 1];
             SendMessageW(
-                d.hwndItem,
+                item.hwndItem,
                 CB_GETLBTEXT,
                 Some(id),
-                Some(LPARAM(b.as_mut_ptr() as isize)),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
             );
-            b.truncate(len as usize);
-            b
+            buffer.truncate(len as usize);
+            buffer
         }
     };
-    let disabled = d.itemState.0 & ODS_DISABLED.0 != 0;
-    let active = !disabled && (d.itemState.0 & ODS_SELECTED.0 != 0);
-    let focus = d.itemState.0 & ODS_FOCUS.0 != 0;
-    let primary = button && d.CtlID == 1 && !disabled && !active;
-    let bg = if primary {
+    let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+    let active = !disabled && (item.itemState.0 & ODS_SELECTED.0 != 0);
+    let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
+    let primary = button && item.CtlID == 1 && !disabled && !active;
+    let background = if primary {
         MINT
     } else if active {
         ACTIVE
@@ -205,7 +241,7 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
     } else {
         FIELD
     };
-    let fg = if disabled {
+    let foreground = if disabled {
         0x8190a4
     } else if primary {
         BG
@@ -214,13 +250,13 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
     } else {
         TEXT
     };
-    let mut r = d.rcItem;
+    let mut bounds = item.rcItem;
     let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
     let _ = SelectObject(dc, GetStockObject(DC_PEN));
-    let _ = SetDCBrushColor(dc, color(if button { PANEL } else { bg }));
-    FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+    let _ = SetDCBrushColor(dc, color(if button { PANEL } else { background }));
+    FillRect(dc, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
     if button {
-        let _ = SetDCBrushColor(dc, color(bg));
+        let _ = SetDCBrushColor(dc, color(background));
         let _ = SetDCPenColor(
             dc,
             color(if focus {
@@ -232,26 +268,35 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
             }),
         );
         if info {
-            let size = (r.right - r.left).min(r.bottom - r.top) - scale(w, 4);
-            r.left += (r.right - r.left - size) / 2;
-            r.top += (r.bottom - r.top - size) / 2;
-            r.right = r.left + size;
-            r.bottom = r.top + size;
-            let _ = Ellipse(dc, r.left, r.top, r.right, r.bottom);
+            let size =
+                (bounds.right - bounds.left).min(bounds.bottom - bounds.top) - scale(window, 4);
+            bounds.left += (bounds.right - bounds.left - size) / 2;
+            bounds.top += (bounds.bottom - bounds.top - size) / 2;
+            bounds.right = bounds.left + size;
+            bounds.bottom = bounds.top + size;
+            let _ = Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
         } else {
-            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 7, 7);
+            let _ = RoundRect(
+                dc,
+                bounds.left,
+                bounds.top,
+                bounds.right,
+                bounds.bottom,
+                7,
+                7,
+            );
         }
     } else {
-        r.left += scale(w, if menu { 12 } else { 5 });
-        r.right -= scale(w, 4);
+        bounds.left += scale(window, if menu { 12 } else { 5 });
+        bounds.right -= scale(window, 4);
     }
     let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SetTextColor(dc, color(fg));
+    let _ = SetTextColor(dc, color(foreground));
     if !text.is_empty() {
         DrawTextW(
             dc,
             &mut text,
-            &mut r,
+            &mut bounds,
             DT_NOPREFIX
                 | DT_SINGLELINE
                 | DT_VCENTER
@@ -264,30 +309,32 @@ unsafe fn draw(w: HWND, d: &DRAWITEMSTRUCT) {
         let _ = DeleteObject(font.into());
     }
 }
+
 // Popup windows are outside the dialog's composited area.
-unsafe fn draw_popup_row(w: HWND, d: &DRAWITEMSTRUCT) -> bool {
-    let r = d.rcItem;
-    let width = r.right - r.left;
-    let height = r.bottom - r.top;
+unsafe fn draw_buffered_row(window: HWND, item: &DRAWITEMSTRUCT) -> bool {
+    let bounds = item.rcItem;
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
     if width <= 0 || height <= 0 {
         return false;
     }
-    let Some(row) = Surface::new(d.hDC, width, height) else {
+    let Some(row) = Surface::new(item.hDC, width, height) else {
         return false;
     };
-    let mut item = *d;
-    item.hDC = row.dc;
-    item.rcItem = RECT {
+    // Render in row-local coordinates, then copy to the original owner-draw DC.
+    let mut buffered_item = *item;
+    buffered_item.hDC = row.dc;
+    buffered_item.rcItem = RECT {
         left: 0,
         top: 0,
         right: width,
         bottom: height,
     };
-    draw(w, &item);
+    draw(window, &buffered_item);
     BitBlt(
-        d.hDC,
-        r.left,
-        r.top,
+        item.hDC,
+        bounds.left,
+        bounds.top,
         width,
         height,
         Some(row.dc),
@@ -306,12 +353,13 @@ pub(super) unsafe fn control_brush(wp: WPARAM, background: u32, text: u32) -> is
     GetStockObject(DC_BRUSH).0 as isize
 }
 
-pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
+pub unsafe fn handle(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
     match msg {
         WM_INITDIALOG => {
-            caption(w);
+            caption(window);
+            // Standard dialogs use IDs up to 102 (the apply-to-all checkbox).
             for id in 1..=102 {
-                if let Ok(child) = GetDlgItem(Some(w), id) {
+                if let Ok(child) = GetDlgItem(Some(window), id) {
                     let checkbox = GetWindowLongW(child, GWL_STYLE) & BS_TYPEMASK
                         == BS_AUTOCHECKBOX
                         && SendMessageW(child, WM_GETDLGCODE, None, None).0 as u32 & DLGC_BUTTON
@@ -320,8 +368,8 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
                     // actual combo box in the settings and device pickers.
                     let combo = (10..=17).contains(&id) && {
                         let mut class = [0u16; 16];
-                        let n = GetClassNameW(child, &mut class) as usize;
-                        &class[..n] == w!("ComboBox").as_wide()
+                        let class_length = GetClassNameW(child, &mut class) as usize;
+                        &class[..class_length] == w!("ComboBox").as_wide()
                     };
                     if checkbox || combo {
                         let _ = SetWindowSubclass(child, Some(field), 1, usize::from(checkbox));
@@ -335,40 +383,45 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
         | WM_CTLCOLORLISTBOX => {
             let heading =
                 msg == WM_CTLCOLORSTATIC && (90..=96).contains(&GetDlgCtrlID(HWND(lp.0 as _)));
-            let bg = if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+            let background = if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                 FIELD
             } else {
                 PANEL
             };
-            Some(control_brush(wp, bg, if heading { MINT } else { TEXT }))
+            Some(control_brush(
+                wp,
+                background,
+                if heading { MINT } else { TEXT },
+            ))
         }
         WM_MEASUREITEM if lp.0 != 0 => {
-            let m = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
-            if m.CtlType == ODT_MENU {
-                let dc = GetDC(Some(w));
-                let font = menu_font(w);
+            let measurement = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
+            if measurement.CtlType == ODT_MENU {
+                let dc = GetDC(Some(window));
+                let font = menu_font(window);
                 let old = SelectObject(dc, font.into());
                 let mut size = windows::Win32::Foundation::SIZE::default();
-                let _ = GetTextExtentPoint32W(dc, &menu_text(m.itemID), &mut size);
+                let _ = GetTextExtentPoint32W(dc, &menu_text(measurement.itemID), &mut size);
                 let _ = SelectObject(dc, old);
                 let _ = DeleteObject(font.into());
-                ReleaseDC(Some(w), dc);
-                m.itemWidth = (size.cx + scale(w, 24)).max(scale(w, 100)) as u32;
-                m.itemHeight = scale(w, 26) as u32;
-            } else if m.CtlType == ODT_COMBOBOX {
-                m.itemHeight = scale(w, 20) as u32;
+                ReleaseDC(Some(window), dc);
+                measurement.itemWidth =
+                    (size.cx + scale(window, 24)).max(scale(window, 100)) as u32;
+                measurement.itemHeight = scale(window, 26) as u32;
+            } else if measurement.CtlType == ODT_COMBOBOX {
+                measurement.itemHeight = scale(window, 20) as u32;
             } else {
                 return None;
             }
             Some(1)
         }
         WM_DRAWITEM if lp.0 != 0 => {
-            let d = &*(lp.0 as *const DRAWITEMSTRUCT);
-            if !matches!(d.CtlType, ODT_MENU | ODT_BUTTON | ODT_COMBOBOX) {
+            let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+            if !matches!(item.CtlType, ODT_MENU | ODT_BUTTON | ODT_COMBOBOX) {
                 return None;
             }
-            if d.CtlType == ODT_BUTTON || !draw_popup_row(w, d) {
-                draw(w, d);
+            if item.CtlType == ODT_BUTTON || !draw_buffered_row(window, item) {
+                draw(window, item);
             }
             Some(1)
         }
@@ -378,8 +431,8 @@ pub unsafe fn handle(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize>
 
 // Keep the native auto-checkbox for input, accessibility and BM_* state.
 // Themed buttons can ignore WM_CTLCOLORSTATIC and draw black text on PANEL.
-unsafe fn draw_check(w: HWND, dc: HDC, r: &mut RECT, enabled: bool) {
-    let state = SendMessageW(w, BM_GETSTATE, None, None).0 as u32;
+unsafe fn draw_check(window: HWND, dc: HDC, bounds: &mut RECT, enabled: bool) {
+    let state = SendMessageW(window, BM_GETSTATE, None, None).0 as u32;
     let checked = state & BST_CHECKED.0 != 0;
     let pressed = state & BST_PUSHED != 0;
     let accent = if !enabled {
@@ -398,9 +451,13 @@ unsafe fn draw_check(w: HWND, dc: HDC, r: &mut RECT, enabled: bool) {
     } else {
         0x536377
     };
-    let size = scale(w, 13).min(r.bottom).min(r.right);
-    let top = (r.bottom - size) / 2;
-    let radius = scale(w, 5);
+    // Tick vertices below use a 13 × 13 design grid, scaled to the actual checkbox.
+    const CHECKBOX_GRID: i32 = 13;
+    let size = scale(window, CHECKBOX_GRID)
+        .min(bounds.bottom)
+        .min(bounds.right);
+    let top = (bounds.bottom - size) / 2;
+    let radius = scale(window, 5);
     let fill = if checked {
         accent
     } else if pressed {
@@ -413,8 +470,8 @@ unsafe fn draw_check(w: HWND, dc: HDC, r: &mut RECT, enabled: bool) {
     let _ = RoundRect(dc, 0, top, size, top + size, radius, radius);
     if checked {
         let point = |x, y| POINT {
-            x: x * size / 13,
-            y: top + y * size / 13,
+            x: x * size / CHECKBOX_GRID,
+            y: top + y * size / CHECKBOX_GRID,
         };
         let _ = SetDCPenColor(dc, color(BG));
         let _ = SetDCBrushColor(dc, color(BG));
@@ -430,11 +487,11 @@ unsafe fn draw_check(w: HWND, dc: HDC, r: &mut RECT, enabled: bool) {
             ],
         );
     }
-    r.left += size + scale(w, 4);
+    bounds.left += size + scale(window, 4);
 }
 
 unsafe extern "system" fn field(
-    w: HWND,
+    window: HWND,
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
@@ -444,62 +501,66 @@ unsafe extern "system" fn field(
     let checkbox = is_checkbox != 0;
     match msg {
         WM_NCDESTROY => {
-            let _ = RemoveWindowSubclass(w, Some(field), id);
+            let _ = RemoveWindowSubclass(window, Some(field), id);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PRINT | WM_PRINTCLIENT | WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
+            let mut paint = PAINTSTRUCT::default();
             let dc = if msg == WM_PAINT {
-                BeginPaint(w, &mut ps)
+                BeginPaint(window, &mut paint)
             } else {
                 HDC(wp.0 as _)
             };
             let saved = SaveDC(dc);
-            let mut r = RECT::default();
-            let _ = GetClientRect(w, &mut r);
+            let mut bounds = RECT::default();
+            let _ = GetClientRect(window, &mut bounds);
             let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
             let _ = SelectObject(dc, GetStockObject(DC_PEN));
             let _ = SetDCBrushColor(dc, color(PANEL));
-            FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
-            let enabled = IsWindowEnabled(w).as_bool();
+            FillRect(dc, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
+            let enabled = IsWindowEnabled(window).as_bool();
             if checkbox {
-                draw_check(w, dc, &mut r, enabled);
+                draw_check(window, dc, &mut bounds, enabled);
             } else {
                 let _ = SetDCBrushColor(dc, color(FIELD));
-                let _ = SetDCPenColor(dc, color(if GetFocus() == w { MINT } else { 0x35485c }));
-                let _ = RoundRect(dc, 0, 0, r.right, r.bottom, 6, 6);
-                r.left = scale(w, 7);
-                r.right -= scale(w, 21);
-                let x = r.right + scale(w, 10);
-                let y = r.bottom / 2;
+                let _ = SetDCPenColor(
+                    dc,
+                    color(if GetFocus() == window { MINT } else { 0x35485c }),
+                );
+                let _ = RoundRect(dc, 0, 0, bounds.right, bounds.bottom, 6, 6);
+                bounds.left = scale(window, 7);
+                // Reserve the right-hand strip for the combo arrow before drawing text.
+                bounds.right -= scale(window, 21);
+                let x = bounds.right + scale(window, 10);
+                let y = bounds.bottom / 2;
                 let _ = SetDCPenColor(dc, color(DIM));
                 let _ = MoveToEx(dc, x - 4, y - 2, None);
                 let _ = LineTo(dc, x, y + 2);
                 let _ = LineTo(dc, x + 5, y - 3);
             }
-            let font = SendMessageW(w, WM_GETFONT, None, None);
+            let font = SendMessageW(window, WM_GETFONT, None, None);
             let _ = SelectObject(dc, HFONT(font.0 as _).into());
             let _ = SetBkMode(dc, TRANSPARENT);
             let _ = SetTextColor(dc, color(if enabled { TEXT } else { DIM }));
             let mut label = [0u16; 512];
-            let n = GetWindowTextW(w, &mut label) as usize;
-            if n > 0 {
+            let length = GetWindowTextW(window, &mut label) as usize;
+            if length > 0 {
                 DrawTextW(
                     dc,
-                    &mut label[..n],
-                    &mut r,
+                    &mut label[..length],
+                    &mut bounds,
                     DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
             }
             let _ = RestoreDC(dc, saved);
             if msg == WM_PAINT {
-                let _ = EndPaint(w, &ps);
+                let _ = EndPaint(window, &paint);
             }
             return LRESULT(0);
         }
         _ => (),
     }
-    let result = DefSubclassProc(w, msg, wp, lp);
+    let result = DefSubclassProc(window, msg, wp, lp);
     if matches!(
         msg,
         WM_SETFOCUS
@@ -515,17 +576,17 @@ unsafe extern "system" fn field(
             | WM_MOUSEWHEEL
             | WM_COMMAND
     ) {
-        let _ = InvalidateRect(Some(w), None, false);
+        let _ = InvalidateRect(Some(window), None, false);
     }
     result
 }
 
 #[cfg(test)]
-pub(super) unsafe fn assert_static_colors(w: HWND, id: i32, background: u32, text: u32) {
-    let child = GetDlgItem(Some(w), id).unwrap();
+pub(super) unsafe fn assert_static_colors(window: HWND, id: i32, background: u32, text: u32) {
+    let child = GetDlgItem(Some(window), id).unwrap();
     let dc = CreateCompatibleDC(None);
     SendMessageW(
-        w,
+        window,
         WM_CTLCOLORSTATIC,
         Some(WPARAM(dc.0 as usize)),
         Some(LPARAM(child.0 as isize)),
@@ -540,7 +601,7 @@ pub(super) unsafe fn assert_static_colors(w: HWND, id: i32, background: u32, tex
 }
 
 #[cfg(test)]
-pub unsafe fn test_menu(w: HWND) {
+pub unsafe fn test_menu(window: HWND) {
     let menu = CreatePopupMenu().unwrap();
     append_items(
         menu,
@@ -560,43 +621,59 @@ pub unsafe fn test_menu(w: HWND) {
     }
     DestroyMenu(menu).unwrap();
     let old = ITEMS.replace(vec!["ASIO DRIVER IN".into()]);
-    let mut m = MEASUREITEMSTRUCT {
+    let mut measurement = MEASUREITEMSTRUCT {
         CtlType: ODT_MENU,
         itemID: 1,
         ..Default::default()
     };
     assert_eq!(
-        SendMessageW(w, WM_MEASUREITEM, None, Some(LPARAM((&raw mut m) as isize))).0,
+        SendMessageW(
+            window,
+            WM_MEASUREITEM,
+            None,
+            Some(LPARAM((&raw mut measurement) as isize))
+        )
+        .0,
         1
     );
-    assert!(m.itemHeight >= 26 && m.itemWidth >= 100);
-    let screen = GetDC(Some(w));
+    assert!(measurement.itemHeight >= 26 && measurement.itemWidth >= 100);
+    let screen = GetDC(Some(window));
     let dc = CreateCompatibleDC(Some(screen));
-    let bmp = CreateCompatibleBitmap(screen, m.itemWidth as i32, m.itemHeight as i32);
+    let bmp = CreateCompatibleBitmap(
+        screen,
+        measurement.itemWidth as i32,
+        measurement.itemHeight as i32,
+    );
     let prev = SelectObject(dc, bmp.into());
-    let mut d = DRAWITEMSTRUCT {
+    let mut item = DRAWITEMSTRUCT {
         CtlType: ODT_MENU,
         itemID: 1,
         hDC: dc,
         rcItem: RECT {
             left: 0,
             top: 0,
-            right: m.itemWidth as i32,
-            bottom: m.itemHeight as i32,
+            right: measurement.itemWidth as i32,
+            bottom: measurement.itemHeight as i32,
         },
         ..Default::default()
     };
-    for bg in [PANEL, ACTIVE] {
+    for background in [PANEL, ACTIVE] {
         assert_eq!(
-            SendMessageW(w, WM_DRAWITEM, None, Some(LPARAM((&raw mut d) as isize))).0,
+            SendMessageW(
+                window,
+                WM_DRAWITEM,
+                None,
+                Some(LPARAM((&raw mut item) as isize))
+            )
+            .0,
             1
         );
-        assert_eq!(GetPixel(dc, 1, 1), color(bg));
-        d.itemState = ODS_SELECTED;
+        assert_eq!(GetPixel(dc, 1, 1), color(background));
+        item.itemState = ODS_SELECTED;
     }
     let _ = SelectObject(dc, prev);
     let _ = DeleteObject(bmp.into());
     let _ = DeleteDC(dc);
-    ReleaseDC(Some(w), screen);
+    ReleaseDC(Some(window), screen);
     ITEMS.replace(old);
 }

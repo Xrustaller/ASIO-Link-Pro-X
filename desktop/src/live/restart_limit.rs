@@ -1,4 +1,4 @@
-use super::{Activity, Duration, Instant};
+use super::{Activity, Duration, Instant, DAW_ACTIVE};
 pub(super) const MAX_RESTARTS: u8 = 5;
 const STABLE_AUDIO: Duration = Duration::from_secs(3);
 
@@ -20,35 +20,40 @@ impl RestartLimit {
         now: Instant,
         period: Duration,
         managed: bool,
-        prev: &Activity,
+        prior_activity: &Activity,
         current: &Activity,
     ) {
-        let wdm_failed = current.wdm.as_ref().is_some_and(|m| {
-            let previous = prev.wdm.as_ref();
-            m.failed_reads > previous.map_or(0, |p| p.failed_reads)
-                || m.failed_writes > previous.map_or(0, |p| p.failed_writes)
+        let wdm_failed = current.wdm.as_ref().is_some_and(|current_wdm| {
+            let previous = prior_activity.wdm.as_ref();
+            current_wdm.failed_reads > previous.map_or(0, |previous_wdm| previous_wdm.failed_reads)
+                || current_wdm.failed_writes
+                    > previous.map_or(0, |previous_wdm| previous_wdm.failed_writes)
         });
-        let daw_ok = !managed
+        let client_progressing = !managed
             || current.daw_progress.is_some_and(|(state, done)| {
-                state == 1
-                    && (current.blocks == prev.blocks
-                        || done > prev.daw_progress.map_or(0, |(_, n)| n))
+                state == DAW_ACTIVE
+                    && (current.blocks == prior_activity.blocks
+                        || done
+                            > prior_activity
+                                .daw_progress
+                                .map_or(0, |(_, completed)| completed))
             });
-        if current.reset || wdm_failed || !daw_ok {
+        if current.reset || wdm_failed || !client_progressing {
             self.stable = None;
             return;
         }
 
         // Allow several missed UI polls, and slow devices with long periods.
-        let max_gap = Duration::from_millis(500).max(period.saturating_mul(2));
+        const UI_POLL_GRACE: Duration = Duration::from_millis(500);
+        let max_gap = UI_POLL_GRACE.max(period.saturating_mul(2));
         if self
             .stable
             .as_ref()
-            .is_some_and(|s| now.duration_since(s.last) > max_gap)
+            .is_some_and(|streak| now.duration_since(streak.last) > max_gap)
         {
             self.stable = None;
         }
-        if current.blocks <= prev.blocks {
+        if current.blocks <= prior_activity.blocks {
             return;
         }
         let stable = self.stable.get_or_insert(StableAudio {
@@ -88,7 +93,7 @@ fn restart_limit_requires_sustained_audio() {
                 ..Default::default()
             };
             if managed {
-                let done = previous.daw_progress.map_or(0, |(_, n)| n);
+                let done = previous.daw_progress.map_or(0, |(_, completed)| completed);
                 current.daw_progress = Some((1, if reply { current.blocks } else { done }));
             }
             limit.observe(now, Duration::from_millis(10), managed, &previous, &current);

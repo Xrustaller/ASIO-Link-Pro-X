@@ -1,31 +1,32 @@
 use super::*;
-pub(super) unsafe fn wait_flac(win: HWND) {
+pub(super) unsafe fn wait_flac(window: HWND) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while app(|a| a.finalizing.is_some()) {
+    while app(|mixer| mixer.finalizing.is_some()) {
         assert!(
             std::time::Instant::now() < deadline,
             "FLAC timer did not finish"
         );
-        let mut msg = MSG::default();
-        if PeekMessageW(&mut msg, Some(win), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
-            if msg.wParam.0 == devices::FINISH_TIMER {
-                DispatchMessageW(&msg);
+        let mut message = MSG::default();
+        if PeekMessageW(&mut message, Some(window), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+            if message.wParam.0 == devices::FINISH_TIMER {
+                DispatchMessageW(&message);
             }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 }
+
 #[inline(never)]
-pub(super) unsafe fn close_during_sync(win: HWND) {
+pub(super) unsafe fn close_during_sync(window: HWND) {
     use std::{sync::mpsc::sync_channel, time::Duration};
     let path = std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
     let (release, gate) = sync_channel(1);
-    app(|a| {
-        *a = App::new();
-        let mut l = live::Live::simulated(empty_profile());
-        l.jobs[0] = Some(
-            l.mock()
+    app(|mixer| {
+        *mixer = App::new();
+        let mut live = live::Live::simulated(empty_profile());
+        live.jobs[crate::live::RECORDING_JOB] = Some(
+            live.mock()
                 .record_with(&path, move |step| {
                     if step == asio_link_host::probe::RecordingIo::Sync {
                         gate.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -34,41 +35,42 @@ pub(super) unsafe fn close_during_sync(win: HWND) {
                 })
                 .unwrap(),
         );
-        l.pulse(64);
-        a.live = Some(l);
+        live.pulse(64);
+        mixer.live = Some(live);
     });
     let start = std::time::Instant::now();
-    proc(win, WM_CLOSE, WPARAM(0), LPARAM(0));
+    proc(window, WM_CLOSE, WPARAM(0), LPARAM(0));
     assert!(start.elapsed() < Duration::from_millis(250));
-    assert!(IsWindow(Some(win)).as_bool());
-    assert!(app(|a| a.finalizing.as_ref().unwrap().closing));
+    assert!(IsWindow(Some(window)).as_bool());
+    assert!(app(|mixer| mixer.finalizing.as_ref().unwrap().closing));
     release.send(()).unwrap();
-    wait_flac(win);
-    assert!(!IsWindow(Some(win)).as_bool());
+    wait_flac(window);
+    assert!(!IsWindow(Some(window)).as_bool());
     std::fs::remove_file(path).unwrap();
 }
+
 #[inline(never)]
-pub(super) unsafe fn slow_recording(win: HWND) {
+pub(super) unsafe fn slow_recording(window: HWND) {
     use asio_link_host::probe::RecordingIo::{Sync, Write};
     use std::{
         sync::mpsc::sync_channel,
         time::{Duration, Instant},
     };
-    let dir = std::env::var_os("ASIO_ONSET_DIR");
-    let path = dir
+    let directory = std::env::var_os("ASIO_ONSET_DIR");
+    let path = directory
         .as_ref()
-        .map(|d| PathBuf::from(d).join("slow.flac"))
+        .map(|folder| PathBuf::from(folder).join("slow.flac"))
         .unwrap_or_else(|| {
             std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()))
         });
     let (reached, wait) = sync_channel(2);
     let (release, gate) = sync_channel(2);
-    app(|a| {
-        a.probe = None;
-        let mut l = live::Live::simulated(empty_profile());
+    app(|mixer| {
+        mixer.probe = None;
+        let mut live = live::Live::simulated(empty_profile());
         let mut first = true;
-        l.jobs[0] = Some(
-            l.mock()
+        live.jobs[crate::live::RECORDING_JOB] = Some(
+            live.mock()
                 .record_with(&path, move |step| {
                     if first || step == Sync {
                         first = false;
@@ -80,25 +82,25 @@ pub(super) unsafe fn slow_recording(win: HWND) {
                 .unwrap(),
         );
         for source in [64, 65, 66] {
-            l.pulse(source);
+            live.pulse(source);
         }
-        a.live = Some(l);
+        mixer.live = Some(live);
     });
     assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), Write);
     let start = Instant::now();
-    action(win, Action::Record);
+    action(window, Action::Record);
     eprintln!("Stop recording during write: {:?}", start.elapsed());
     assert!(start.elapsed() < Duration::from_millis(250));
     let responsive = || {
-        assert_eq!(app(|a| recording(a)), Recording::Saving);
-        let flow = app(|a| a.flow);
-        action(win, Action::Flow);
-        assert_ne!(flow, app(|a| a.flow));
-        action(win, Action::Record);
-        app(|a| {
-            assert!(a.live.as_ref().unwrap().jobs[0].is_none());
-            assert!(a.finalizing.is_some());
-            a.live.as_mut().unwrap().pulse(67);
+        assert_eq!(app(|mixer| recording(mixer)), Recording::Saving);
+        let flow = app(|mixer| mixer.flow);
+        action(window, Action::Flow);
+        assert_ne!(flow, app(|mixer| mixer.flow));
+        action(window, Action::Record);
+        app(|mixer| {
+            assert!(mixer.live.as_ref().unwrap().jobs[crate::live::RECORDING_JOB].is_none());
+            assert!(mixer.finalizing.is_some());
+            mixer.live.as_mut().unwrap().pulse(67);
         });
     };
     responsive();
@@ -106,23 +108,23 @@ pub(super) unsafe fn slow_recording(win: HWND) {
     assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), Sync);
     responsive();
     release.send(()).unwrap();
-    wait_flac(win);
-    assert_eq!(app(|a| recording(a)), Recording::Idle);
+    wait_flac(window);
+    assert_eq!(app(|mixer| recording(mixer)), Recording::Idle);
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(
         u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff,
         3 * 256
     );
-    if dir.is_none() {
+    if directory.is_none() {
         std::fs::remove_file(path).unwrap();
     }
     for failure in [Write, Sync] {
         let path =
             std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
-        app(|a| {
-            let l = a.live.as_mut().unwrap();
-            l.jobs[0] = Some(
-                l.mock()
+        app(|mixer| {
+            let live = mixer.live.as_mut().unwrap();
+            live.jobs[crate::live::RECORDING_JOB] = Some(
+                live.mock()
                     .record_with(&path, move |stage| {
                         if stage == failure {
                             return Err(std::io::Error::other(format!("failure {stage:?}")));
@@ -131,30 +133,30 @@ pub(super) unsafe fn slow_recording(win: HWND) {
                     })
                     .unwrap(),
             );
-            l.pulse(64);
+            live.pulse(64);
         });
         if failure == Write {
             let until = Instant::now() + Duration::from_secs(2);
-            while app(|a| recording(a)) != Recording::Error {
+            while app(|mixer| recording(mixer)) != Recording::Error {
                 assert!(Instant::now() < until);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            live::tick(win, 71);
+            live::tick(window, 71);
         } else {
-            action(win, Action::Record);
+            action(window, Action::Record);
         }
-        wait_flac(win);
-        app(|a| {
-            assert_eq!(a.note, format!("FLAC · failure {failure:?}"));
-            a.note.clear();
+        wait_flac(window);
+        app(|mixer| {
+            assert_eq!(mixer.note, format!("FLAC · failure {failure:?}"));
+            mixer.note.clear();
         });
         std::fs::remove_file(path).unwrap();
     }
-    dropped_blocks_and_failed_sync(win);
-    app(|a| a.live = None);
+    dropped_blocks_and_failed_sync(window);
+    app(|mixer| mixer.live = None);
 }
 
-unsafe fn dropped_blocks_and_failed_sync(win: HWND) {
+unsafe fn dropped_blocks_and_failed_sync(window: HWND) {
     use asio_link_host::probe::RecordingIo::{Sync, Write};
     use std::{sync::mpsc::sync_channel, time::Duration};
     let path = std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
@@ -162,11 +164,11 @@ unsafe fn dropped_blocks_and_failed_sync(win: HWND) {
     // Hold the first write until the callback has exhausted the recorder's
     // pool (at most 256 blocks). No disk timing or sleeps are involved.
     const SENT: u64 = 260;
-    let lost = app(|a| {
-        let l = a.live.as_mut().unwrap();
+    let lost = app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
         let mut first = true;
-        l.jobs[0] = Some(
-            l.mock()
+        live.jobs[crate::live::RECORDING_JOB] = Some(
+            live.mock()
                 .record_with(&path, move |stage| match stage {
                     Write if first => {
                         first = false;
@@ -179,72 +181,79 @@ unsafe fn dropped_blocks_and_failed_sync(win: HWND) {
                 .unwrap(),
         );
         for _ in 0..SENT {
-            l.pulse(64);
+            live.pulse(64);
         }
-        l.jobs[0].as_ref().unwrap().lost()
+        live.jobs[crate::live::RECORDING_JOB]
+            .as_ref()
+            .unwrap()
+            .lost()
     });
     assert!(lost > 0 && lost < SENT);
-    assert_eq!(app(|a| recording(a)), Recording::Drops);
-    action(win, Action::Record);
+    assert_eq!(app(|mixer| recording(mixer)), Recording::Drops);
+    action(window, Action::Record);
     release.send(()).unwrap();
-    wait_flac(win);
+    wait_flac(window);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     let samples = u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff;
     assert_eq!(samples, (SENT - lost) * 256);
     let warning = asio_link_host::local_format!(FMT_DROPPED_BLOCKS, lost);
-    app(|a| {
-        assert_eq!(recording(a), Recording::Idle);
-        assert!(a.note.contains("failure Sync"), "{}", a.note);
-        assert!(a.note.contains(&warning), "{} missing {warning}", a.note);
-        a.note.clear();
+    app(|mixer| {
+        assert_eq!(recording(mixer), Recording::Idle);
+        assert!(mixer.note.contains("failure Sync"), "{}", mixer.note);
+        assert!(
+            mixer.note.contains(&warning),
+            "{} missing {warning}",
+            mixer.note
+        );
+        mixer.note.clear();
     });
 }
 
 #[inline(never)]
-pub(super) unsafe fn recording_stall(win: HWND) {
-    let dir = std::env::var_os("ASIO_ONSET_DIR");
-    let path = match &dir {
-        Some(dir) => PathBuf::from(dir).join("stall.flac"),
+pub(super) unsafe fn recording_stall(window: HWND) {
+    let directory = std::env::var_os("ASIO_ONSET_DIR");
+    let path = match &directory {
+        Some(directory) => PathBuf::from(directory).join("stall.flac"),
         None => {
             std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()))
         }
     };
-    app(|a| {
-        a.probe = None;
-        let mut l = live::Live::simulated(a.profile.clone());
-        l.jobs[0] = Some(l.stream().record(&path).unwrap());
+    app(|mixer| {
+        mixer.probe = None;
+        let mut live = live::Live::simulated(mixer.profile.clone());
+        live.jobs[crate::live::RECORDING_JOB] = Some(live.stream().record(&path).unwrap());
         for source in [64, 65, 66] {
-            assert_eq!(l.pulse(source)[source - 32], 1.);
+            assert_eq!(live.pulse(source)[source - 32], 1.);
         }
-        a.note.clear();
-        a.live = Some(l);
+        mixer.note.clear();
+        mixer.live = Some(live);
     });
-    live::tick(win, 71);
-    app(|a| {
-        assert_eq!(recording(a), Recording::Active);
-        assert_eq!(a.live.as_ref().unwrap().activity.blocks, 3);
+    live::tick(window, 71);
+    app(|mixer| {
+        assert_eq!(recording(mixer), Recording::Active);
+        assert_eq!(mixer.live.as_ref().unwrap().activity.blocks, 3);
     });
     std::thread::sleep(std::time::Duration::from_secs(3));
-    live::tick(win, 71);
-    wait_flac(win);
-    app(|a| {
-        assert_eq!(recording(a), Recording::Idle);
+    live::tick(window, 71);
+    wait_flac(window);
+    app(|mixer| {
+        assert_eq!(recording(mixer), Recording::Idle);
         assert!(
-            a.note.contains("Запись") && a.note.contains("нет блоков ASIO"),
+            mixer.note.contains("Запись") && mixer.note.contains("нет блоков ASIO"),
             "{}",
-            a.note
+            mixer.note
         );
-        let l = a.live.as_mut().unwrap();
-        assert!(l.started && l.waiting().is_none());
-        assert_eq!(l.pulse(32)[32], 1.);
+        let live = mixer.live.as_mut().unwrap();
+        assert!(live.started && live.waiting().is_none());
+        assert_eq!(live.pulse(32)[32], 1.);
     });
-    live::tick(win, 71);
-    app(|a| {
-        assert_eq!(a.live.as_ref().unwrap().activity.blocks, 1);
-        assert_eq!(recording(a), Recording::Idle);
-        a.live = None;
-        a.note.clear();
+    live::tick(window, 71);
+    app(|mixer| {
+        assert_eq!(mixer.live.as_ref().unwrap().activity.blocks, 1);
+        assert_eq!(recording(mixer), Recording::Idle);
+        mixer.live = None;
+        mixer.note.clear();
     });
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[..4], b"fLaC");
@@ -252,7 +261,7 @@ pub(super) unsafe fn recording_stall(win: HWND) {
         u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff,
         3 * 256
     );
-    if dir.is_none() {
+    if directory.is_none() {
         std::fs::remove_file(path).unwrap();
     }
 }

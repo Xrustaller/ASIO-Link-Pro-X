@@ -15,34 +15,37 @@ use windows::{
 };
 
 unsafe fn companion() -> Option<PathBuf> {
-    let mut m = HMODULE::default();
+    let mut module = HMODULE::default();
     GetModuleHandleExW(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         PCWSTR(companion as *const () as *const u16),
-        &mut m,
+        &mut module,
     )
     .ok()?;
-    let mut buf = vec![0u16; 32768];
-    let len = GetModuleFileNameW(Some(m), &mut buf) as usize;
-    if len == 0 || len >= buf.len() {
+    let mut path_buffer = vec![0u16; 32768];
+    let len = GetModuleFileNameW(Some(module), &mut path_buffer) as usize;
+    if len == 0 || len >= path_buffer.len() {
         return None;
     }
-    let path =
-        PathBuf::from(OsString::from_wide(&buf[..len])).with_file_name("ASIO Link Pro X.exe");
+    let path = PathBuf::from(OsString::from_wide(&path_buffer[..len]))
+        .with_file_name("ASIO Link Pro X.exe");
     path.is_file().then_some(path)
 }
+
 unsafe fn restore(win: windows::Win32::Foundation::HWND) {
     let _ = ShowWindowAsync(win, SW_RESTORE);
     let _ = SetForegroundWindow(win);
 }
+
 pub(super) unsafe fn show() -> bool {
     let class = HSTRING::from(format!("AsioLinkProX-{}", std::process::id()));
-    let Ok(w) = FindWindowW(&class, PCWSTR::null()) else {
+    let Ok(window) = FindWindowW(&class, PCWSTR::null()) else {
         return false;
     };
-    restore(w);
+    restore(window);
     true
 }
+
 static EMBEDDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -92,7 +95,7 @@ unsafe fn setup_query(win: HWND, msg: u32, arg: isize) -> Option<usize> {
         WPARAM(std::process::id() as usize),
         LPARAM(arg),
         SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-        1000,
+        1000, // Bound one synchronous UI request to one second.
         Some(&mut value),
     );
     (sent.0 != 0).then_some(value)
@@ -137,14 +140,15 @@ unsafe fn submit_driver(win: HWND, owner: Ptr) -> Option<Submission> {
         .map(|(hi, lo)| windows::core::GUID::from_u128((hi as u128) << 64 | lo as u128));
     if let Some((id, wdm)) = asio_desktop::choose_driver(dialog_owner(owner), wdm, selected) {
         let guid = id.to_u128();
-        let msg = if wdm {
+        let message = if wdm {
             invite::START_DAW_WDM
         } else {
             invite::START_DAW
         };
         if PostMessageW(
             Some(win),
-            msg,
+            message,
+            // Two pointer-sized message arguments carry the 128-bit driver ID on x64.
             WPARAM((guid >> 64) as usize),
             LPARAM(guid as isize),
         )
@@ -183,10 +187,10 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
         start_embedded()?;
         None
     } else {
-        let exe = companion()?;
+        let companion_path = companion()?;
         Some(
-            Command::new(&exe)
-                .current_dir(exe.parent()?)
+            Command::new(&companion_path)
+                .current_dir(companion_path.parent()?)
                 .arg("--daw")
                 .arg(std::process::id().to_string())
                 .spawn()
@@ -227,9 +231,10 @@ unsafe fn wait_for_host(owner: Ptr) -> Option<Invite> {
     }
     Invite::daw().ok()
 }
-pub(super) unsafe fn init(p: This, owner: Ptr) -> i32 {
-    if (*p).peer.is_some() {
-        return peer_asio::init(p, null_mut());
+
+pub(super) unsafe fn init(this: This, owner: Ptr) -> i32 {
+    if (*this).peer.is_some() {
+        return peer_asio::init(this, null_mut());
     }
     // The modal picker can dispatch another init on the same DAW thread.
     static INITIALIZING: Mutex<()> = Mutex::new(());
@@ -237,13 +242,13 @@ pub(super) unsafe fn init(p: This, owner: Ptr) -> i32 {
         return 0;
     };
     let Some(inv) = wait_for_host(owner) else {
-        (*p).setup_needed = true;
+        (*this).setup_needed = true;
         return 0;
     };
-    (*p).setup_needed = false;
+    (*this).setup_needed = false;
     let bytes = inv.profile.into_bytes();
     let mut peer = null_mut();
-    let rc = peer_asio::AsioLinkCreateMultiClient(
+    let result_code = peer_asio::AsioLinkCreateMultiClient(
         &inv.key,
         inv.channels,
         inv.frames,
@@ -252,13 +257,13 @@ pub(super) unsafe fn init(p: This, owner: Ptr) -> i32 {
         bytes.len(),
         &mut peer,
     );
-    if rc != 0 {
+    if result_code != 0 {
         return 0;
     }
     // Keep the original COM identity and all references acquired before init.
     let peer = peer as This;
-    (*p).peer = (*peer).peer.take();
-    (*p).table = (*peer).table;
+    (*this).peer = (*peer).peer.take();
+    (*this).table = (*peer).table;
     release(peer);
-    peer_asio::init(p, null_mut())
+    peer_asio::init(this, null_mut())
 }

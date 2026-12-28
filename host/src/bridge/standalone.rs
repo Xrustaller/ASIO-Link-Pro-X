@@ -1,72 +1,95 @@
 use super::*;
 unsafe extern "system" fn silent_client(_: i32, _: i32) {}
+
 unsafe extern "system" fn standalone_message(
     selector: i32,
     value: i32,
     _: Ptr,
     _: *mut f64,
 ) -> i32 {
+    use asio_message::*;
     match selector {
-        1 => matches!(value, 2..=6) as i32,
-        2 => 2,
-        3 => 1,
-        5 | 6 => {
+        SELECTOR_SUPPORTED => matches!(value, ENGINE_VERSION..=LATENCIES_CHANGED) as i32,
+        ENGINE_VERSION => 2,
+        RESET_REQUEST => 1,
+        RESYNC_REQUEST | LATENCIES_CHANGED => {
             NOTICES.fetch_or(1 << selector, Ordering::Release);
             1
         }
-        4 => {
+        BUFFER_SIZE_CHANGE => {
             reset::request(selector);
             1
         }
         _ => 0,
     }
 }
+
 /// Keep the old control channel alive until the replacement invitation is visible.
 /// The DAW can then re-create its driver immediately from the reset callback.
-pub struct DawReset(Vec<multi::Peer>, Option<(u32, u32)>);
+pub struct DawReset {
+    peers: Vec<multi::Peer>,
+    replacement_format: Option<(u32, u32)>,
+}
+
 impl DawReset {
     /// The primary has already acknowledged the reset. Wake its control
     /// thread only after the new invitation is readable, without a second reset.
     pub fn release_primary(&mut self) {
-        self.0.retain(|p| !p.primary);
+        self.peers.retain(|peer| !peer.primary);
     }
+
     /// A second hardware reset can retire an invitation before the DAW
     /// claims it. Keep the actual listener for the new format and retry.
     /// Secondary clients still belong to the most recent session.
     pub fn retain_active_primary(&mut self, previous: &mut Self) {
-        let Some(pending) = self.0.iter_mut().find(|p| p.primary && p.state() == 0) else {
+        let Some(pending) = self
+            .peers
+            .iter_mut()
+            .find(|peer| peer.primary && peer.state() == multi::CLAIM_FREE)
+        else {
             return;
         };
-        if let Some(active) = previous.0.iter_mut().find(|p| p.primary && p.state() == 1) {
+        if let Some(active) = previous
+            .peers
+            .iter_mut()
+            .find(|peer| peer.primary && peer.state() == multi::CLAIM_ACTIVE)
+        {
             std::mem::swap(pending, active);
         }
     }
+
     pub fn replacement(&mut self, hz: u32, frames: u32) {
-        self.1 = Some((hz, frames));
-        for p in &self.0 {
-            p.replaced(hz, frames)
+        self.replacement_format = Some((hz, frames));
+        for peer in &self.peers {
+            peer.replaced(hz, frames)
         }
     }
+
     pub fn retry(&self) {
-        for p in &self.0 {
-            if p.primary && p.state() == 1 {
-                p.notify(1 << 3);
+        for peer in &self.peers {
+            if peer.primary && peer.state() == multi::CLAIM_ACTIVE {
+                peer.notify(1 << asio_message::RESET_REQUEST);
             }
         }
     }
+
     pub fn to_input(&self, key: multi::Key) -> bool {
-        self.0.iter().any(|p| p.key == key && p.to_input)
+        self.peers
+            .iter()
+            .any(|peer| peer.key == key && peer.to_input)
     }
 }
+
 impl Drop for DawReset {
     fn drop(&mut self) {
-        for p in &self.0 {
-            if self.1.is_none() {
-                p.notify(1 << 3)
+        for peer in &self.peers {
+            if self.replacement_format.is_none() {
+                peer.notify(1 << asio_message::RESET_REQUEST)
             }
         }
     }
 }
+
 impl Standalone {
     /// # Safety
     /// The bridge must own a fresh IASIO object on the calling thread.
@@ -74,6 +97,7 @@ impl Standalone {
     pub unsafe fn open(bridge: Bridge, window: Ptr) -> Result<Self> {
         Self::open_with(bridge, window, BufferUse::Mixer)
     }
+
     pub(crate) unsafe fn open_with(
         bridge: Bridge,
         window: Ptr,
@@ -88,37 +112,40 @@ impl Standalone {
         stream.begin()?;
         Ok(stream)
     }
+
     /// # Safety
     /// As for open. The caller must explicitly begin after configuration.
     pub unsafe fn prepare(bridge: Bridge, window: Ptr, config: ToolConfig) -> Result<Self> {
         Self::prepare_with(bridge, window, config, BufferUse::Mixer)
     }
+
     unsafe fn prepare_with(
         bridge: Bridge,
         window: Ptr,
         config: ToolConfig,
         buffer_use: BufferUse,
     ) -> Result<Self> {
-        if config.inputs.max(config.outputs) != bridge.count || bridge.count > 64 {
+        if config.inputs.max(config.outputs) != bridge.count || bridge.count > MAX_ROUTED_CHANNELS {
             return Err(Error::InvalidConfig);
         }
-        let p = bridge.object;
+        let driver = bridge.object;
         if IN_USE.load(Ordering::Acquire) {
             return Err(Error::Busy);
         }
-        if call!(p,3,i32,Ptr=>window) == 0 {
+        if call!(driver, asio_slot::INIT, i32, Ptr => window) == 0 {
             return Err(Error::Init);
         }
         let frames = bridge.configure_format(config)?;
         let plan = media::Plan::new(&bridge.settings.lock().map_err(|_| Error::Init)?.profile)?;
         let ports = media::Ports::new(plan, frames as usize, bridge.count)?;
+        // Inputs precede outputs in the descriptor array. Both start at channel 0.
         let mut buffers: Vec<_> = (0..config.inputs + config.outputs)
-            .map(|i| Buffer {
-                input: (i < config.inputs) as i32,
-                index: if i < config.inputs {
-                    i
+            .map(|buffer_index| Buffer {
+                input: (buffer_index < config.inputs) as i32,
+                index: if buffer_index < config.inputs {
+                    buffer_index
                 } else {
-                    i - config.inputs
+                    buffer_index - config.inputs
                 } as i32,
                 halves: [null_mut(); 2],
             })
@@ -140,12 +167,12 @@ impl Standalone {
             let mut graph = GRAPH.lock().map_err(|_| Error::Init)?;
             let client = graph
                 .as_mut()
-                .and_then(|g| g.client.as_mut())
+                .and_then(|graph| graph.client.as_mut())
                 .ok_or(Error::Init)?;
             pcm_bits = client
                 .channels
                 .iter()
-                .map(|l| match l.codec.format {
+                .map(|lane| match lane.codec.format {
                     Format::I16 => 16,
                     Format::I24 => 24,
                     _ if config.allow32 => 32,
@@ -153,8 +180,8 @@ impl Standalone {
                 })
                 .max()
                 .unwrap_or(24);
-            if let Some(e) = &mut client.endpoint {
-                e.bus.strict_clock = config.strict
+            if let Some(endpoint) = &mut client.endpoint {
+                endpoint.bus.strict_clock = config.strict
             }
             client.period = Some(
                 Duration::try_from_secs_f64(frames as f64 / rate)
@@ -182,47 +209,53 @@ impl Standalone {
             latency: std::cell::Cell::new(latency),
         })
     }
+
     pub fn begin(&mut self) -> Result<()> {
         unsafe { self.bridge.start() }
     }
+
     pub fn test_signal(&self, tone: bool, through: bool) -> Result<()> {
         let mut graph = GRAPH.lock().map_err(|_| Error::Init)?;
         let tool = graph
             .as_mut()
-            .and_then(|g| g.client.as_mut())
-            .and_then(|c| c.tool.as_mut())
+            .and_then(|graph| graph.client.as_mut())
+            .and_then(|client| client.tool.as_mut())
             .ok_or(Error::Init)?;
         tool.tone = tone;
         tool.through = through;
         Ok(())
     }
+
     fn with_peer<T>(
         &self,
         key: multi::Key,
-        f: impl FnOnce(&mut multi::Peer) -> Result<T>,
+        action: impl FnOnce(&mut multi::Peer) -> Result<T>,
     ) -> Result<T> {
         let mut graph = GRAPH.try_lock().map_err(|_| Error::Busy)?;
         let peer = graph
             .as_mut()
-            .and_then(|g| g.client.as_mut())
-            .and_then(|c| c.peers.iter_mut().find(|p| p.key == key))
+            .and_then(|graph| graph.client.as_mut())
+            .and_then(|client| client.peers.iter_mut().find(|peer| peer.key == key))
             .ok_or(Error::InvalidConfig)?;
-        f(peer)
+        action(peer)
     }
+
     pub fn peer_input(&self, key: multi::Key, value: Option<bool>) -> Result<bool> {
-        self.with_peer(key, |p| {
-            if p.primary {
+        self.with_peer(key, |peer| {
+            if peer.primary {
                 return Err(Error::InvalidConfig);
             }
-            if let Some(on) = value {
-                p.to_input = on;
+            if let Some(enabled) = value {
+                peer.to_input = enabled;
             }
-            Ok(p.to_input)
+            Ok(peer.to_input)
         })
     }
+
     pub fn ask_driver(&self, key: multi::Key) -> Result<()> {
-        self.with_peer(key, |p| p.ask_driver())
+        self.with_peer(key, |peer| peer.ask_driver())
     }
+
     pub fn driver_reply(
         &self,
         key: multi::Key,
@@ -231,27 +264,31 @@ impl Standalone {
         let mut graph = GRAPH.try_lock().map_err(|_| Error::Busy)?;
         let client = graph
             .as_mut()
-            .and_then(|g| g.client.as_mut())
+            .and_then(|graph| graph.client.as_mut())
             .ok_or(Error::Init)?;
         let peer = client
             .peers
             .iter()
-            .find(|p| p.primary && p.key == key)
+            .find(|peer| peer.primary && peer.key == key)
             .ok_or(Error::Init)?;
         let reply = peer.driver_reply(expired);
-        let held = (reply == multi::DriverReply::Released)
-            .then(|| DawReset(std::mem::take(&mut client.peers), None));
+        let held = (reply == multi::DriverReply::Released).then(|| DawReset {
+            peers: std::mem::take(&mut client.peers),
+            replacement_format: None,
+        });
         Ok((reply, held))
     }
+
     pub fn request_daw_reset(&self, key: multi::Key) -> Result<()> {
-        self.with_peer(key, |p| {
-            if !p.primary || p.state() != 1 {
+        self.with_peer(key, |peer| {
+            if !peer.primary || peer.state() != multi::CLAIM_ACTIVE {
                 return Err(Error::Init);
             }
-            p.notify(1 << 3);
+            peer.notify(1 << asio_message::RESET_REQUEST);
             Ok(())
         })
     }
+
     pub fn peer_status(&self, key: multi::Key) -> Option<u64> {
         let graph = GRAPH.try_lock().ok()?;
         Some(
@@ -261,41 +298,52 @@ impl Standalone {
                 .as_ref()?
                 .peers
                 .iter()
-                .find(|p| p.key == key)?
+                .find(|peer| peer.key == key)?
                 .state(),
         )
     }
+
     /// # Safety
     /// Call on the IASIO owner thread with no concurrent control calls.
     pub unsafe fn panel(&self) -> Result<()> {
-        check(21, call!(self.bridge.object, 21, i32))
+        check(
+            asio_slot::CONTROL_PANEL,
+            call!(self.bridge.object, asio_slot::CONTROL_PANEL, i32),
+        )
     }
+
     pub fn width(&self) -> usize {
         self.bridge.count
     }
-    pub fn add_daw(&self, timeout: u32) -> Result<multi::Key> {
-        self.add_daw_configured(timeout, false, false)
+
+    pub fn add_daw(&self, timeout_ms: u32) -> Result<multi::Key> {
+        self.add_daw_configured(timeout_ms, false, false)
     }
+
     pub fn add_daw_configured(
         &self,
-        timeout: u32,
+        timeout_ms: u32,
         auto_rate: bool,
         auto_size: bool,
     ) -> Result<multi::Key> {
         let caps = self.daw_capabilities(auto_rate, auto_size);
         self.bridge
-            .join_peer(Some(timeout), PeerRole::Primary(caps))
+            .join_peer(Some(timeout_ms), PeerRole::Primary(caps))
     }
+
     pub fn add_realtime_peer(&self) -> Result<multi::Key> {
         self.add_realtime_peer_routed(false)
     }
+
     /// Register an additional client with its initial HOST IN or output route.
     pub fn add_realtime_peer_routed(&self, to_input: bool) -> Result<multi::Key> {
         self.bridge.join_peer(None, PeerRole::Client { to_input })
     }
+
     pub fn add_realtime_daw(&self, auto_rate: bool, auto_size: bool) -> Result<multi::Key> {
         self.add_realtime_daw_with_retries(auto_rate, auto_size, 0, Duration::ZERO)
     }
+
     /// Owner thread only. Reuse device queries for this invitation, never
     /// across a restart, rate change or a new connection to the same driver.
     pub fn add_realtime_daw_with_retries(
@@ -316,31 +364,39 @@ impl Standalone {
     }
 
     pub fn change_request(&self, key: multi::Key, allowed: bool) -> Option<(u32, i32)> {
-        self.with_peer(key, |p| Ok(p.change(allowed)))
+        self.with_peer(key, |peer| Ok(peer.change(allowed)))
             .ok()
             .flatten()
     }
-    pub fn add_peer(&self, timeout: u32) -> Result<multi::Key> {
-        self.bridge.add_peer(timeout)
+
+    pub fn add_peer(&self, timeout_ms: u32) -> Result<multi::Key> {
+        self.bridge.add_peer(timeout_ms)
     }
+
     pub fn remove_peer(&self, key: multi::Key) -> Result<()> {
         self.bridge.remove_peer(key)
     }
+
     pub fn rate(&self) -> f64 {
         self.rate
     }
+
     pub fn frames(&self) -> i32 {
         self.frames
     }
+
     pub fn physical(&self) -> [i32; 2] {
         self.physical
     }
+
     pub fn latency(&self) -> Option<[i32; 2]> {
         self.latency.get()
     }
-    pub fn update(&self, p: Profile) -> Result<()> {
-        self.bridge.update_profile(p)
+
+    pub fn update(&self, profile: Profile) -> Result<()> {
+        self.bridge.update_profile(profile)
     }
+
     /// Apply a UI edit without cloning the whole profile for delay changes
     /// or for retries while the audio thread is using the graph.
     pub fn update_from(&self, profile: &Profile) -> Result<()> {
@@ -384,9 +440,11 @@ impl Standalone {
         assert_eq!(self.update_from(&edit), Err(Error::InvalidConfig));
         self.update_from(original).unwrap();
     }
+
     pub fn poll(&self) -> Result<Activity> {
         self.poll_inner(false, None).map(|(activity, _)| activity)
     }
+
     /// Drain just the accumulated meter rows. No driver calls, reset handling
     /// or notifications. Callers combining this with poll must merge the peaks.
     /// Channels are consumed independently. The counter tracks progress only.
@@ -398,9 +456,11 @@ impl Standalone {
     pub fn completed_blocks(&self) -> u64 {
         self.meter_feed.blocks()
     }
+
     pub fn poll_for_restart(&self, stalled: Option<u64>) -> Result<(Activity, Option<DawReset>)> {
         self.poll_inner(true, stalled)
     }
+
     fn poll_inner(
         &self,
         defer: bool,
@@ -408,7 +468,7 @@ impl Standalone {
     ) -> Result<(Activity, Option<DawReset>)> {
         // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
         let notices = NOTICES.swap(0, Ordering::AcqRel);
-        if notices & (1 << 6) != 0 {
+        if notices & (1 << asio_message::LATENCIES_CHANGED) != 0 {
             if let Some(latency) = self.bridge.device_latency() {
                 self.latency.set(Some(latency));
             }
@@ -417,57 +477,73 @@ impl Standalone {
             NOTICES.fetch_or(notices, Ordering::Release);
             Error::Busy
         })?;
-        let g = guard.as_mut().ok_or(Error::Init)?;
-        let client = g.client.as_mut().ok_or(Error::Init)?;
+        let graph = guard.as_mut().ok_or(Error::Init)?;
+        let client = graph.client.as_mut().ok_or(Error::Init)?;
         let timing = client.timing;
-        let wdm = client.endpoint.as_ref().map(|e| e.bus.monitor());
-        let wdm_waits = client.endpoint.as_ref().and_then(|e| match &e.send {
-            Transport::Native(link) => link.waits(),
-            Transport::Callback(_) => None,
-        });
+        let wdm = client
+            .endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.bus.monitor());
+        let wdm_waits = client
+            .endpoint
+            .as_ref()
+            .and_then(|endpoint| match &endpoint.send {
+                Transport::Native(link) => link.waits(),
+                Transport::Callback(_) => None,
+            });
         let daw_progress = client
             .peers
             .iter()
-            .find(|p| p.primary)
-            .map(|p| (p.state(), p.completed()));
+            .find(|peer| peer.primary)
+            .map(|peer| (peer.state(), peer.completed()));
         let mut reset = RESET.load(Ordering::Acquire);
         if client
             .endpoint
             .as_mut()
-            .is_some_and(|e| e.bus.take_clock_reset())
+            .is_some_and(|endpoint| endpoint.bus.take_clock_reset())
             && reset == 0
         {
             reset = CLOCK_RESET;
         }
         // Recheck the counter under GRAPH. A block may have arrived after the UI timeout.
-        let fault = if stalled == Some(g.processed) && !matches!(daw_progress, Some((0 | 2 | 3, _)))
-        {
+        // An unclaimed, closed or paused primary cannot advance the counter.
+        let fault = if stalled == Some(graph.processed)
+            && !matches!(
+                daw_progress,
+                Some((
+                    multi::CLAIM_FREE | multi::CLAIM_RELEASED | multi::CLAIM_PAUSED,
+                    _
+                ))
+            ) {
             Some(ResetReason::Stalled)
         } else if client
             .endpoint
             .as_ref()
-            .is_some_and(|e| e.bus.disconnected())
+            .is_some_and(|endpoint| endpoint.bus.disconnected())
         {
             Some(ResetReason::Wdm)
         } else {
             None
         };
         let deferred = if defer && (reset != 0 || fault.is_some()) && !client.peers.is_empty() {
-            Some(DawReset(std::mem::take(&mut client.peers), None))
+            Some(DawReset {
+                peers: std::mem::take(&mut client.peers),
+                replacement_format: None,
+            })
         } else {
             None
         };
         let bits = notices
             | if reset != 0 || fault.is_some() {
-                1 << 3
+                1 << asio_message::RESET_REQUEST
             } else {
                 0
             };
         if bits != 0 {
             for peer in &client.peers {
-                if notices & (1 << 6) != 0 {
-                    if let Some([li, lo]) = self.latency.get() {
-                        peer.latency(li, lo)
+                if notices & (1 << asio_message::LATENCIES_CHANGED) != 0 {
+                    if let Some([input_latency, output_latency]) = self.latency.get() {
+                        peer.latency(input_latency, output_latency)
                     }
                 }
                 peer.notify(bits);
@@ -475,7 +551,7 @@ impl Standalone {
         }
         // Keep the peaks and completed-block counter on the same boundary.
         // The UI can build its masks while the next block is being rendered.
-        let blocks = g.processed;
+        let blocks = graph.processed;
         let (_, rows, aux_peaks) = self.meter_feed.take();
         // Probe at most one stalled or paused secondary per service poll.
         // Acquire the named event only after the audio graph is unlocked.
@@ -493,7 +569,7 @@ impl Standalone {
             0 => fault,
             CLOCK_RESET => Some(ResetReason::Clock),
             RATE_CHANGED => Some(ResetReason::Rate),
-            4 => Some(ResetReason::Buffer),
+            asio_message::BUFFER_SIZE_CHANGE => Some(ResetReason::Buffer),
             _ => Some(ResetReason::Driver),
         };
         Ok((

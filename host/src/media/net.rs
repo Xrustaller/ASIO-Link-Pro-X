@@ -4,162 +4,232 @@ use super::*;
 use std::io::{Read, Write};
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
 use std::sync::Mutex;
+
 const MAGIC: u32 = 0xcdef0abc;
-pub(super) fn bad() -> io::Error {
+const DEFAULT_PORT: u16 = 5050;
+const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
+const QUEUE_BLOCKS: usize = 8;
+const MAX_OFFSET_FRAMES: usize = 524_288;
+
+// Little-endian header: magic, payload size, decoded size and type (u32),
+// followed by a timestamp in nanoseconds and packet sequence (u64).
+const HEADER_BYTES: usize = 32;
+const PAYLOAD_SIZE_OFFSET: usize = 4;
+const DECODED_SIZE_OFFSET: usize = 8;
+const PACKET_TYPE_OFFSET: usize = 12;
+const FORMAT_BYTES: usize = 28;
+const FORMAT_PACKET: u32 = 1;
+const AUDIO_PACKET: u32 = 0;
+const MASK_BYTES: usize = size_of::<u32>();
+const WAVE_FORMAT_PCM: u16 = 1;
+
+pub(super) fn invalid_format() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         crate::tr!(INCOMPATIBLE_NETWORK_FORMAT),
     )
 }
-pub fn address(s: &str) -> io::Result<SocketAddrV4> {
-    s.parse()
-        .or_else(|_| s.parse().map(|ip| SocketAddrV4::new(ip, 5050)))
-        .map_err(|_| bad())
+
+pub fn address(address: &str) -> io::Result<SocketAddrV4> {
+    address
+        .parse()
+        .or_else(|_| {
+            address
+                .parse()
+                .map(|ip| SocketAddrV4::new(ip, DEFAULT_PORT))
+        })
+        .map_err(|_| invalid_format())
 }
-fn word(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
-fn short(b: &[u8], i: usize) -> u16 {
-    u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
 }
-fn codec(bits: u16) -> io::Result<Channel> {
+
+fn pcm_codec(bits: u16) -> io::Result<Channel> {
     let format = match bits {
         16 => Format::I16,
         24 => Format::I24,
         32 => Format::I32,
-        _ => return Err(bad()),
+        _ => return Err(invalid_format()),
     };
     Ok(Channel {
         format,
         stride: format.width(),
     })
 }
-fn header(b: &mut Vec<u8>, size: u32, raw: u32, kind: u32, stamp: u64, seq: u64) {
-    b.clear();
-    b.reserve(32 + size as usize);
-    for v in [MAGIC, size, raw, kind] {
-        b.extend(v.to_le_bytes())
+
+fn write_header(
+    buffer: &mut Vec<u8>,
+    payload_bytes: u32,
+    decoded_bytes: u32,
+    kind: u32,
+    timestamp_ns: u64,
+    sequence: u64,
+) {
+    buffer.clear();
+    buffer.reserve(HEADER_BYTES + payload_bytes as usize);
+    for value in [MAGIC, payload_bytes, decoded_bytes, kind] {
+        buffer.extend(value.to_le_bytes())
     }
-    b.extend(stamp.to_le_bytes());
-    b.extend(seq.to_le_bytes());
+    buffer.extend(timestamp_ns.to_le_bytes());
+    buffer.extend(sequence.to_le_bytes());
 }
-fn format(rate: u32, f: usize, bits: u16, stamp: u64, delay_ms: u32) -> Vec<u8> {
-    let mut b = Vec::new();
-    header(&mut b, 28, 0, 1, stamp, 0);
-    let align = bits * 2;
-    b.extend(1u16.to_le_bytes());
-    b.extend(16u16.to_le_bytes());
-    b.extend(rate.to_le_bytes());
-    b.extend((rate * align as u32).to_le_bytes());
-    b.extend(align.to_le_bytes());
-    b.extend(bits.to_le_bytes());
-    b.extend([0; 4]);
-    b.extend((f as u32).to_le_bytes());
-    b.extend(delay_ms.to_le_bytes());
-    b
-}
-fn packet(
-    b: &mut Vec<u8>,
-    samples: &[f64],
-    c: Channel,
-    f: usize,
-    stamp: u64,
-    seq: u64,
-) -> io::Result<()> {
-    let mut mask = bridge::active(samples, f) as u32;
-    if mask == 0 {
-        mask = 0x8000
-    }
-    let bytes = f * c.stride;
-    header(
-        b,
-        4 + mask.count_ones() * bytes as u32,
-        (bytes * 16) as u32,
+
+fn format_packet(rate: u32, frames: usize, bits: u16, timestamp_ns: u64, delay_ms: u32) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    write_header(
+        &mut buffer,
+        FORMAT_BYTES as u32,
         0,
-        stamp,
-        seq,
+        FORMAT_PACKET,
+        timestamp_ns,
+        0,
     );
-    b.extend(mask.to_le_bytes());
-    for (i, lane) in samples.chunks_exact(f).enumerate() {
-        if mask & (1 << i) == 0 {
+    // The first 16 bytes are WAVEFORMAT PCM. Four reserved bytes precede
+    // the nominal packet length in frames and the filter delay in ms.
+    let block_align = bits * (NETWORK_CHANNELS as u16 / 8);
+    buffer.extend(WAVE_FORMAT_PCM.to_le_bytes());
+    buffer.extend((NETWORK_CHANNELS as u16).to_le_bytes());
+    buffer.extend(rate.to_le_bytes());
+    buffer.extend((rate * block_align as u32).to_le_bytes());
+    buffer.extend(block_align.to_le_bytes());
+    buffer.extend(bits.to_le_bytes());
+    buffer.extend([0; 4]);
+    buffer.extend((frames as u32).to_le_bytes());
+    buffer.extend(delay_ms.to_le_bytes());
+    buffer
+}
+
+fn encode_audio_packet(
+    buffer: &mut Vec<u8>,
+    samples: &[f64],
+    codec: Channel,
+    frames: usize,
+    timestamp_ns: u64,
+    sequence: u64,
+) -> io::Result<()> {
+    let mut mask = bridge::active(samples, frames) as u32;
+    if mask == 0 {
+        // Silence still carries the final zero-filled plane on the wire.
+        mask = 1 << (NETWORK_CHANNELS - 1)
+    }
+    let lane_bytes = frames * codec.stride;
+    write_header(
+        buffer,
+        MASK_BYTES as u32 + mask.count_ones() * lane_bytes as u32,
+        (lane_bytes * NETWORK_CHANNELS) as u32,
+        AUDIO_PACKET,
+        timestamp_ns,
+        sequence,
+    );
+    buffer.extend(mask.to_le_bytes());
+    for (channel, lane) in samples.chunks_exact(frames).enumerate() {
+        if mask & (1 << channel) == 0 {
             continue;
         }
-        let start = b.len();
-        b.resize(start + bytes, 0);
+        let start = buffer.len();
+        buffer.resize(start + lane_bytes, 0);
         // The resampling filter can overshoot even for full-scale input.
-        c.encode_device(lane, &mut b[start..]).map_err(|_| bad())?;
+        codec
+            .encode_device(lane, &mut buffer[start..])
+            .map_err(|_| invalid_format())?;
     }
     Ok(())
 }
-fn read_header(s: &mut impl Read, kind: u32) -> io::Result<[u8; 32]> {
-    let mut h = [0; 32];
-    s.read_exact(&mut h)?;
-    if word(&h, 0) != MAGIC || word(&h, 12) != kind {
-        return Err(bad());
+
+fn read_header(reader: &mut impl Read, kind: u32) -> io::Result<[u8; HEADER_BYTES]> {
+    let mut header = [0; HEADER_BYTES];
+    reader.read_exact(&mut header)?;
+    if read_u32_le(&header, 0) != MAGIC || read_u32_le(&header, PACKET_TYPE_OFFSET) != kind {
+        return Err(invalid_format());
     }
-    Ok(h)
+    Ok(header)
 }
-fn read_format(s: &mut impl Read) -> io::Result<(Channel, usize, u32, usize)> {
-    let h = read_header(s, 1)?;
-    if word(&h, 4) != 28 {
-        return Err(bad());
+
+fn read_format(reader: &mut impl Read) -> io::Result<(Channel, usize, u32, usize)> {
+    let header = read_header(reader, FORMAT_PACKET)?;
+    if read_u32_le(&header, PAYLOAD_SIZE_OFFSET) != FORMAT_BYTES as u32 {
+        return Err(invalid_format());
     }
-    let mut b = [0; 28];
-    s.read_exact(&mut b)?;
-    let c = codec(short(&b, 14))?;
-    let n = short(&b, 2) as usize;
-    let rate = word(&b, 4);
-    let frames = word(&b, 20) as usize;
-    if !(1..=16).contains(&n)
-        || short(&b, 0) != 1
-        || !(1..=655350).contains(&rate)
-        || !(1..=65535).contains(&frames)
-        || short(&b, 12) as usize != n * c.stride
-        || word(&b, 8) as u64 != rate as u64 * (n * c.stride) as u64
+    let mut format = [0; FORMAT_BYTES];
+    reader.read_exact(&mut format)?;
+    // The first 16 bytes use the standard PCM format layout (offsets in bytes).
+    let format_tag = read_u16_le(&format, 0);
+    let channels = read_u16_le(&format, 2) as usize;
+    let rate = read_u32_le(&format, 4);
+    let bytes_per_second = read_u32_le(&format, 8);
+    let block_align = read_u16_le(&format, 12) as usize;
+    let codec = pcm_codec(read_u16_le(&format, 14))?;
+    // Skip four reserved bytes before the NETWORK block length.
+    let frames = read_u32_le(&format, 20) as usize;
+    if !(1..=NETWORK_CHANNELS).contains(&channels)
+        || format_tag != WAVE_FORMAT_PCM
+        || !(1..=MAX_RATE_HZ).contains(&rate)
+        || !(1..=MAX_BLOCK_FRAMES).contains(&frames)
+        || block_align != channels * codec.stride
+        || bytes_per_second as u64 != rate as u64 * (channels * codec.stride) as u64
     {
-        return Err(bad());
+        return Err(invalid_format());
     }
-    Ok((c, n, rate, frames))
+    Ok((codec, channels, rate, frames))
 }
+
 #[derive(Default)]
 struct BlockReader {
     samples: Vec<f64>,
     bytes: Vec<u8>,
 }
+
 impl BlockReader {
-    fn read(&mut self, s: &mut impl Read, c: Channel, n: usize) -> io::Result<&[f64]> {
-        let h = read_header(s, 0)?;
-        let raw = word(&h, 8) as usize;
-        let f = raw / (n * c.stride);
-        if !(1..=65535).contains(&f) || f * n * c.stride != raw {
-            return Err(bad());
+    fn read(
+        &mut self,
+        reader: &mut impl Read,
+        codec: Channel,
+        channels: usize,
+    ) -> io::Result<&[f64]> {
+        let header = read_header(reader, AUDIO_PACKET)?;
+        let decoded_bytes = read_u32_le(&header, DECODED_SIZE_OFFSET) as usize;
+        let frames = decoded_bytes / (channels * codec.stride);
+        if !(1..=MAX_BLOCK_FRAMES).contains(&frames)
+            || frames * channels * codec.stride != decoded_bytes
+        {
+            return Err(invalid_format());
         }
-        let mut m = [0; 4];
-        s.read_exact(&mut m)?;
-        let mask = u32::from_le_bytes(m);
-        let lane_bytes = f * c.stride;
+        let mut mask_bytes = [0; MASK_BYTES];
+        reader.read_exact(&mut mask_bytes)?;
+        let mask = u32::from_le_bytes(mask_bytes);
+        let lane_bytes = frames * codec.stride;
         let payload = mask.count_ones() as usize * lane_bytes;
-        if mask >> n != 0 || word(&h, 4) as usize != 4 + payload {
-            return Err(bad());
+        if mask >> channels != 0
+            || read_u32_le(&header, PAYLOAD_SIZE_OFFSET) as usize != MASK_BYTES + payload
+        {
+            return Err(invalid_format());
         }
         // One bounded payload per packet. read_exact handles partial TCP reads.
         self.bytes.resize(payload, 0);
-        s.read_exact(&mut self.bytes)?;
+        reader.read_exact(&mut self.bytes)?;
         let mut bytes = self.bytes.as_slice();
-        self.samples.resize(16 * f, 0.);
-        // Plane boundaries move with f. Overwrite every lane, including absent ones.
-        for (i, lane) in self.samples.chunks_exact_mut(f).enumerate() {
-            if mask & (1 << i) == 0 {
+        self.samples.resize(NETWORK_CHANNELS * frames, 0.);
+        // Plane boundaries move with the packet length. Overwrite every lane, including absent ones.
+        for (channel, lane) in self.samples.chunks_exact_mut(frames).enumerate() {
+            if mask & (1 << channel) == 0 {
                 lane.fill(0.);
             } else {
                 let (data, rest) = bytes.split_at(lane_bytes);
                 bytes = rest;
-                c.decode(data, lane, 256, false, None).map_err(|_| bad())?;
+                codec
+                    .decode(data, lane, UNITY_GAIN, false, None)
+                    .map_err(|_| invalid_format())?;
             }
         }
         Ok(&self.samples)
     }
 }
+
 // Local shutdown interrupts socket I/O. Report a disconnect only if the
 // worker failed independently of the user's stop request.
 fn tcp_job(
@@ -175,6 +245,7 @@ fn tcp_job(
         }
     })
 }
+
 struct InputFormat<'a> {
     rate: u32,
     frames: usize,
@@ -188,6 +259,7 @@ pub(super) struct Rebuffer {
     next: Mutex<Option<(Sender, usize)>>,
     lost: Arc<AtomicU64>,
 }
+
 impl Rebuffer {
     fn new(tx: &Sender) -> Arc<Self> {
         Arc::new(Self {
@@ -195,11 +267,13 @@ impl Rebuffer {
             lost: tx.lost.clone(),
         })
     }
+
     fn replace(&self, mut tx: Sender, advance: usize) {
         tx.lost = self.lost.clone();
         let retired = self.next.lock().unwrap().replace((tx, advance));
         drop(retired);
     }
+
     fn take(&self) -> Option<(Sender, usize)> {
         self.next.lock().unwrap().take()
     }
@@ -209,14 +283,14 @@ fn accept(
     listener: TcpListener,
     mut tx: Sender,
     replacements: Arc<Rebuffer>,
-    mut advance: usize,
+    mut skip_frames: usize,
     stop: &Stop,
     state: &AtomicU8,
     format: InputFormat<'_>,
 ) -> io::Result<()> {
     let InputFormat {
         rate,
-        frames: f,
+        frames: asio_frames,
         clock,
         sync,
     } = format;
@@ -226,11 +300,11 @@ fn accept(
             return Ok(());
         }
         match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10))
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
     };
     let Some(socket) = stop.register(stream) else {
@@ -238,82 +312,88 @@ fn accept(
     };
     let mut stream = socket.as_ref();
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-    let (c, n, wire, block) = read_format(&mut stream)?;
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    let (codec, channels, wire_rate, nominal_frames) = read_format(&mut stream)?;
     let mut bank = resample::Bank::with_channels(
-        wire,
+        wire_rate,
         rate,
-        (c.stride * 8) as u16,
-        block + 10,
+        (codec.stride * 8) as u16,
+        nominal_frames + 10, // Leave room for variable packet lengths after rate conversion.
         true,
         sync,
-        n,
+        channels,
     )?;
     let mut tracker = resample::SyncClock::new(rate);
-    let mut data = Vec::new();
-    state.store(1, Ordering::Release);
-    let mut buf = vec![0.; f * 16];
+    let mut resampled = Vec::new();
+    state.store(JOB_ACTIVE, Ordering::Release);
+    let mut pending_block = vec![0.; asio_frames * NETWORK_CHANNELS];
     let mut reader = BlockReader::default();
     let mut cursor = 0;
 
     while !stop.requested() {
-        let raw = reader.read(&mut stream, c, n)?;
+        let raw = reader.read(&mut stream, codec, channels)?;
         // Change queues at a packet boundary. Never reuse samples from a partial block.
         if let Some((next, skip)) = replacements.take() {
-            advance = skip;
+            skip_frames = skip;
             tx = next;
             cursor = 0;
         }
-        let block = if bank.bypass() {
+        let packet = if bank.bypass() {
             raw
         } else {
             let local = clock.load(Ordering::Relaxed);
-            bank.process(raw, &mut data)?;
+            bank.process(raw, &mut resampled)?;
             if sync {
-                bank.tune(tracker.observe(local, data.len() / 16))?;
+                bank.tune(tracker.observe(local, resampled.len() / NETWORK_CHANNELS))?;
             }
-            &data
+            &resampled
         };
-        let frames = block.len() / 16;
-        if cursor == 0 && advance == 0 && frames == f {
-            tx.push(block);
+        let frames = packet.len() / NETWORK_CHANNELS;
+        if cursor == 0 && skip_frames == 0 && frames == asio_frames {
+            tx.push(packet);
             continue;
         }
         // Negative offsets advance the read cursor once, across packets if needed.
-        let mut start = advance.min(frames);
-        advance -= start;
+        let mut start = skip_frames.min(frames);
+        skip_frames -= start;
         while start < frames {
-            let len = (frames - start).min(f - cursor);
-            for i in 0..16 {
-                let p = i * f + cursor;
-                let q = i * frames + start;
-                buf[p..p + len].copy_from_slice(&block[q..q + len]);
+            let copy_frames = (frames - start).min(asio_frames - cursor);
+            for channel in 0..NETWORK_CHANNELS {
+                let destination = channel * asio_frames + cursor;
+                let source = channel * frames + start;
+                pending_block[destination..destination + copy_frames]
+                    .copy_from_slice(&packet[source..source + copy_frames]);
             }
-            cursor += len;
-            start += len;
-            if cursor == f {
-                tx.push(&buf);
+            cursor += copy_frames;
+            start += copy_frames;
+            if cursor == asio_frames {
+                tx.push(&pending_block);
                 cursor = 0;
             }
         }
     }
     Ok(())
 }
-fn offset(rate: f64, f: usize, ms: f64) -> io::Result<(usize, usize)> {
-    if !(-250. ..=250.).contains(&ms) || f == 0 {
-        return Err(bad());
+
+// Positive offsets buffer whole blocks. Negative offsets discard individual frames once.
+fn queue_offset(rate: f64, block_frames: usize, offset_ms: f64) -> io::Result<(usize, usize)> {
+    if !(-250. ..=250.).contains(&offset_ms) || block_frames == 0 {
+        return Err(invalid_format());
     }
-    let frames = rate * ms / 1000.;
-    let delay = (frames.max(0.) / f as f64).round() as usize;
-    if delay.saturating_mul(f) > 524288 || frames.abs() > 524288. {
-        return Err(bad());
+    let frames = rate * offset_ms / 1000.;
+    let delay = (frames.max(0.) / block_frames as f64).round() as usize;
+    if delay.saturating_mul(block_frames) > MAX_OFFSET_FRAMES
+        || frames.abs() > MAX_OFFSET_FRAMES as f64
+    {
+        return Err(invalid_format());
     }
     Ok((delay, (-frames).max(0.) as usize))
 }
+
 impl Ports {
     fn network_mut(&mut self, second: bool) -> io::Result<&mut Self> {
         if second {
-            self.secondary.as_deref_mut().ok_or_else(bad)
+            self.secondary.as_deref_mut().ok_or_else(invalid_format)
         } else {
             Ok(self)
         }
@@ -321,41 +401,47 @@ impl Ports {
 }
 
 impl Standalone {
-    pub fn reset_network_input(&self, second: bool, ms: f64) -> io::Result<()> {
-        let f = self.frames() as usize;
-        let (delay, advance) = offset(self.rate(), f, ms)?;
+    pub fn reset_network_input(&self, second: bool, offset_ms: f64) -> io::Result<()> {
+        let frames = self.frames() as usize;
+        let (delay_blocks, skip_frames) = queue_offset(self.rate(), frames, offset_ms)?;
         // Allocate on the control thread, before taking the graph lock.
-        let (tx, rx) = pool(f * 16, 8 + delay);
+        let (tx, rx) = pool(frames * NETWORK_CHANNELS, QUEUE_BLOCKS + delay_blocks);
         let mut input = Some(rx);
-        let (change, first) = self.port(|p| {
-            let p = p.network_mut(second)?;
-            let change = p
+        let (change, old_block) = self.port(|ports| {
+            let ports = ports.network_mut(second)?;
+            let change = ports
                 .rebuffer
                 .as_ref()
-                .ok_or_else(bad)?
+                .ok_or_else(invalid_format)?
                 .upgrade()
                 .ok_or_else(|| io::Error::other(crate::tr!(RECEIVER_BUSY)))?;
-            p.delay = delay;
-            p.wait = 0;
-            std::mem::swap(&mut p.input, &mut input);
-            Ok::<_, io::Error>((change, p.first.take()))
+            ports.delay_blocks = delay_blocks;
+            ports.remaining_delay = 0;
+            std::mem::swap(&mut ports.input, &mut input);
+            Ok::<_, io::Error>((change, ports.pending_input.take()))
         })?;
         // The control thread serializes resets. Publish and retire queues
         // outside GRAPH so the audio callback never waits on the worker.
-        change.replace(tx, advance);
-        drop((input, first));
+        change.replace(tx, skip_frames);
+        drop((input, old_block));
         Ok(())
     }
 
-    pub fn listen(&self, second: bool, addr: SocketAddrV4, ms: f64, sync: bool) -> io::Result<Job> {
-        if second && self.port(|p| p.secondary.is_none()) {
-            return Err(bad());
+    pub fn listen(
+        &self,
+        second: bool,
+        addr: SocketAddrV4,
+        offset_ms: f64,
+        sync: bool,
+    ) -> io::Result<Job> {
+        if second && self.port(|ports| ports.secondary.is_none()) {
+            return Err(invalid_format());
         }
-        let f = self.frames() as usize;
+        let frames = self.frames() as usize;
         let rate = self.rate() as u32;
-        let (delay, advance) = offset(self.rate(), f, ms)?;
+        let (delay_blocks, skip_frames) = queue_offset(self.rate(), frames, offset_ms)?;
         let listener = TcpListener::bind(addr)?;
-        let (tx, rx) = pool(f * 16, 8 + delay);
+        let (tx, rx) = pool(frames * NETWORK_CHANNELS, QUEUE_BLOCKS + delay_blocks);
         let replacements = Rebuffer::new(&tx);
         let change = Arc::downgrade(&replacements);
         let clock = Arc::<AtomicU64>::default();
@@ -365,28 +451,29 @@ impl Standalone {
                 listener,
                 tx,
                 replacements,
-                advance,
+                skip_frames,
                 stop,
                 state,
                 InputFormat {
                     rate,
-                    frames: f,
+                    frames,
                     clock: &ticks,
                     sync,
                 },
             )
         })?;
-        self.port(|p| {
-            let p = p.network_mut(second)?;
-            p.rebuffer = Some(change);
-            p.clock = clock;
-            p.delay = delay;
-            p.first = None;
-            p.input = Some(rx);
+        self.port(|ports| {
+            let ports = ports.network_mut(second)?;
+            ports.rebuffer = Some(change);
+            ports.clock = clock;
+            ports.delay_blocks = delay_blocks;
+            ports.pending_input = None;
+            ports.input = Some(rx);
             Ok::<(), io::Error>(())
         })?;
         Ok(job)
     }
+
     pub fn transmit(
         &self,
         second: bool,
@@ -394,65 +481,81 @@ impl Standalone {
         rate: u32,
         bits: u16,
     ) -> io::Result<Job> {
-        if second && self.port(|p| p.secondary.is_none()) {
-            return Err(bad());
+        if second && self.port(|ports| ports.secondary.is_none()) {
+            return Err(invalid_format());
         }
-        let local = self.rate() as u32;
-        let scaled = (self.frames() as f64 * rate as f64 / self.rate()).round() as usize;
-        if !(1..=65535).contains(&scaled) || !(1..=655350).contains(&rate) {
-            return Err(bad());
+        let asio_rate = self.rate() as u32;
+        let wire_frames = (self.frames() as f64 * rate as f64 / self.rate()).round() as usize;
+        if !(1..=MAX_BLOCK_FRAMES).contains(&wire_frames) || !(1..=MAX_RATE_HZ).contains(&rate) {
+            return Err(invalid_format());
         }
-        let c = codec(bits)?;
-        let f = self.frames() as usize;
-        let (tx, rx) = pool(f * 16, 8);
+        let codec = pcm_codec(bits)?;
+        let frames = self.frames() as usize;
+        let (tx, rx) = pool(frames * NETWORK_CHANNELS, QUEUE_BLOCKS);
         let job = tcp_job(tx.lost.clone(), move |stop, state| {
-            let mut bank = resample::Bank::new(local, rate, bits, f, false, false)?;
-            let mut data = Vec::new();
-            let mut elapsed = 0u128;
+            let mut bank = resample::Bank::new(asio_rate, rate, bits, frames, false, false)?;
+            let mut resampled = Vec::new();
+            let mut elapsed_frames = 0u128;
             if stop.requested() {
                 return Ok(());
             }
-            let s = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(800))?;
-            let Some(socket) = stop.register(s) else {
+            let stream = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(800))?;
+            let Some(socket) = stop.register(stream) else {
                 return Ok(());
             };
-            let mut s = socket.as_ref();
-            s.set_nodelay(true)?;
-            s.set_write_timeout(Some(Duration::from_millis(500)))?;
-            let start = unsafe { bridge::timeGetTime() } as u64 * 1_000_000;
-            s.write_all(&format(rate, scaled, bits, start, bank.delay_ms))?;
-            state.store(1, Ordering::Release);
+            let mut stream = socket.as_ref();
+            stream.set_nodelay(true)?;
+            stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+            // Use the millisecond clock only for the origin. Count samples thereafter.
+            let start_ns = unsafe { bridge::timeGetTime() } as u64 * 1_000_000;
+            stream.write_all(&format_packet(
+                rate,
+                wire_frames,
+                bits,
+                start_ns,
+                bank.delay_ms,
+            ))?;
+            state.store(JOB_ACTIVE, Ordering::Release);
             let mut encoded = Vec::new();
-            let mut seq = 1u64;
+            let mut sequence = 1u64;
             while !stop.requested() {
                 match rx.ready.recv_timeout(Duration::from_millis(25)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(_) => continue,
-                    Ok(b) => {
+                    Ok(block) => {
                         if stop.requested() {
                             break;
                         }
-                        let stamp = start + (elapsed * 1_000_000_000 / local as u128) as u64;
-                        elapsed += f as u128;
-                        bank.process(&b, &mut data)?;
-                        let _ = rx.free.try_send(b);
-                        if !data.is_empty() {
-                            packet(&mut encoded, &data, c, data.len() / 16, stamp, seq)?;
-                            s.write_all(&encoded)?;
-                            seq += 1;
+                        let timestamp_ns =
+                            start_ns + (elapsed_frames * 1_000_000_000 / asio_rate as u128) as u64;
+                        elapsed_frames += frames as u128;
+                        bank.process(&block, &mut resampled)?;
+                        let _ = rx.free.try_send(block);
+                        if !resampled.is_empty() {
+                            encode_audio_packet(
+                                &mut encoded,
+                                &resampled,
+                                codec,
+                                resampled.len() / NETWORK_CHANNELS,
+                                timestamp_ns,
+                                sequence,
+                            )?;
+                            stream.write_all(&encoded)?;
+                            sequence += 1;
                         }
                     }
                 }
             }
             Ok(())
         })?;
-        self.port(|p| {
-            let p = p.network_mut(second)?;
-            p.output = Some(tx);
+        self.port(|ports| {
+            let ports = ports.network_mut(second)?;
+            ports.output = Some(tx);
             Ok::<(), io::Error>(())
         })?;
         Ok(job)
     }
 }
+
 #[cfg(test)]
 mod tests;

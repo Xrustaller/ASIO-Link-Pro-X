@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn rejects_other_layouts_even_with_32_channels() {
-        for (n, c) in [
+        for (devices, channels_per_device) in [
             (0, 0),
             (1, 32),
             (8, 4),
@@ -48,7 +48,10 @@ mod tests {
             (4, 2),
             (u32::MAX, 2),
         ] {
-            assert_eq!(LegacyDeviceLayout::from_settings(n, c), None);
+            assert_eq!(
+                LegacyDeviceLayout::from_settings(devices, channels_per_device),
+                None
+            );
         }
     }
 }
@@ -92,31 +95,34 @@ impl<'a> MixBlock<'a> {
         if source.len() != self.samples.len() {
             return Err(MixError::InvalidShape);
         }
-        if channels.iter().any(|&ch| ch >= self.written.len()) {
+        if channels
+            .iter()
+            .any(|&channel| channel >= self.written.len())
+        {
             return Err(MixError::InvalidChannel);
         }
-        for &ch in channels {
-            let start = ch * self.frames;
-            let src = &source[start..start + self.frames];
-            let dst = &mut self.samples[start..start + self.frames];
-            if self.written[ch] {
-                for (out, input) in dst.iter_mut().zip(src) {
+        for &channel in channels {
+            let start = channel * self.frames;
+            let input_samples = &source[start..start + self.frames];
+            let output_samples = &mut self.samples[start..start + self.frames];
+            if self.written[channel] {
+                for (out, input) in output_samples.iter_mut().zip(input_samples) {
                     *out += input;
                 }
             } else {
-                dst.copy_from_slice(src);
-                self.written[ch] = true;
+                output_samples.copy_from_slice(input_samples);
+                self.written[channel] = true;
             }
         }
         Ok(())
     }
 
     /// Unwritten channels have no valid samples in this block.
-    pub fn channel(&self, ch: usize) -> Option<&[f64]> {
-        if !*self.written.get(ch)? {
+    pub fn channel(&self, index: usize) -> Option<&[f64]> {
+        if !*self.written.get(index)? {
             return None;
         }
-        let start = ch * self.frames;
+        let start = index * self.frames;
         Some(&self.samples[start..start + self.frames])
     }
 }
@@ -127,9 +133,9 @@ mod mix_tests {
 
     #[test]
     fn first_writer_copies_then_adds_without_clipping() {
-        let mut dst = [99.0; 6];
+        let mut output = [99.0; 6];
         let mut flags = [true; 2];
-        let mut block = MixBlock::new(&mut dst, &mut flags, 3).unwrap();
+        let mut block = MixBlock::new(&mut output, &mut flags, 3).unwrap();
         block.mix(&[9., 9., 9., 0.5, 1., -1.], &[1]).unwrap();
         assert_eq!(block.channel(0), None);
         assert_eq!(block.channel(1).unwrap(), &[0.5, 1., -1.]);
@@ -140,15 +146,16 @@ mod mix_tests {
 
     #[test]
     fn bad_inputs_do_not_partially_mix() {
-        let mut dst = [0.; 2];
+        let mut output = [0.; 2];
         let mut flags = [false];
-        assert!(MixBlock::new(&mut dst, &mut flags, 1).is_err());
-        let mut block = MixBlock::new(&mut dst, &mut flags, 2).unwrap();
+        assert!(MixBlock::new(&mut output, &mut flags, 1).is_err());
+        let mut block = MixBlock::new(&mut output, &mut flags, 2).unwrap();
         assert_eq!(block.mix(&[1., 2.], &[0, 1]), Err(MixError::InvalidChannel));
         assert_eq!(block.mix(&[], &[0]), Err(MixError::InvalidShape));
         assert_eq!(block.channel(0), None);
     }
 }
+
 pub mod oas;
 
 pub mod matrix;
@@ -166,6 +173,7 @@ fn native_routes_are_independent_of_legacy_limits() {
     plan.render(1, &input, &mut samples).unwrap();
     assert_eq!(samples[301], 1.);
 }
+
 pub mod null_asio;
 pub mod pcm;
 pub mod stream;

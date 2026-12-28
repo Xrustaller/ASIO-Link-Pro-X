@@ -1,20 +1,29 @@
 use super::*;
-struct Input {
+use crate::dialog_template::DialogTemplate;
+const VALUE_CONTROL: i32 = 101;
+const ALL_PAIRS_CONTROL: i32 = 102;
+// Indices 0..15 address one stereo pair. The model accepts 16 as "apply to all".
+const ALL_PAIRS: usize = 16;
+const MAX_GROUP_LEVEL: f64 = asio_link_core::oas::UNITY as f64;
+
+struct ParameterInput {
     value: f64,
     timing: bool,
     master: bool,
     all: bool,
 }
-fn number(s: &str, timing: bool) -> Option<f64> {
-    let x = s.trim().replace(',', ".").parse::<f64>().ok()?;
-    (x.is_finite()
+
+fn parse_parameter(text: &str, timing: bool) -> Option<f64> {
+    let value = text.trim().replace(',', ".").parse::<f64>().ok()?;
+    (value.is_finite()
         && if timing {
-            (-50. ..=50.).contains(&x)
+            (-MAX_WDM_DELAY_MS..=MAX_WDM_DELAY_MS).contains(&value)
         } else {
-            x >= 0. && x.fract() == 0. && x <= i32::MAX as f64
+            value >= 0. && value.fract() == 0. && value <= i32::MAX as f64
         })
-    .then_some(x)
+    .then_some(value)
 }
+
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     if let Some(result) = theme::handle(hwnd, msg, wp, lp) {
         return result;
@@ -26,23 +35,23 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     if msg != WM_COMMAND {
         return 0;
     }
-    match wp.0 & 65535 {
+    match command_id(wp) {
         1 => {
-            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Input;
-            if p.is_null() {
+            let input = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ParameterInput;
+            if input.is_null() {
                 return 0;
             }
-            let mut s = [0u16; 128];
-            let n = GetDlgItemTextW(hwnd, 101, &mut s) as usize;
-            let timing = (*p).timing;
-            let Some(v) = number(&String::from_utf16_lossy(&s[..n]), timing)
-                .filter(|v| !(*p).master || *v <= 256.)
+            let mut buffer = [0u16; 128];
+            let length = GetDlgItemTextW(hwnd, VALUE_CONTROL, &mut buffer) as usize;
+            let timing = (*input).timing;
+            let Some(value) = parse_parameter(&String::from_utf16_lossy(&buffer[..length]), timing)
+                .filter(|value| !(*input).master || *value <= MAX_GROUP_LEVEL)
             else {
                 alert(
                     hwnd,
                     if timing {
                         asio_link_host::tr!(ENTER_A_LATENCY_FROM_50_TO_50)
-                    } else if (*p).master {
+                    } else if (*input).master {
                         asio_link_host::tr!(ENTER_A_LEVEL_FROM_0_TO_256)
                     } else {
                         asio_link_host::tr!(ENTER_AN_INTEGER_FROM_0_TO_2147483647)
@@ -50,9 +59,11 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 );
                 return 1;
             };
-            (*p).value = v;
-            (*p).all =
-                timing && SendDlgItemMessageW(hwnd, 102, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
+            (*input).value = value;
+            (*input).all = timing
+                && SendDlgItemMessageW(hwnd, ALL_PAIRS_CONTROL, BM_GETCHECK, WPARAM(0), LPARAM(0))
+                    .0
+                    == 1;
             let _ = EndDialog(hwnd, 1);
         }
         2 => {
@@ -62,9 +73,11 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
     1
 }
+
 fn template(timing: bool, initial: f64) -> Vec<u32> {
     layout_template(timing, &initial.to_string(), None)
 }
+
 fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) -> Vec<u32> {
     let title = if let Some((title, _)) = custom {
         title
@@ -73,16 +86,12 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
     } else {
         asio_link_host::tr!(SIGNAL_LEVEL)
     };
-    let mut b = crate::dialog_template::DialogTemplate::modal(
-        title,
-        215,
-        if timing { 100 } else { 81 },
-        10,
-    );
-    let mut item =
-        |kind, id, x, y, w, h, flags, label: &str| b.control(kind, id, [x, y, w, h], flags, label);
+    let mut template = DialogTemplate::modal(title, 215, if timing { 100 } else { 81 }, 10);
+    let mut item = |kind, id, x, y, width, height, flags, label: &str| {
+        template.control(kind, id, [x, y, width, height], flags, label)
+    };
     item(
-        0x82,
+        DialogTemplate::STATIC,
         100,
         10,
         9,
@@ -98,8 +107,8 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         },
     );
     item(
-        0x81,
-        101,
+        DialogTemplate::EDIT,
+        VALUE_CONTROL as u16,
         10,
         25,
         194,
@@ -109,8 +118,8 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
     );
     if timing {
         item(
-            0x80,
-            102,
+            DialogTemplate::BUTTON,
+            ALL_PAIRS_CONTROL as u16,
             10,
             48,
             195,
@@ -121,7 +130,7 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
     }
     let y = if timing { 72 } else { 53 };
     item(
-        0x80,
+        DialogTemplate::BUTTON,
         1,
         65,
         y,
@@ -131,7 +140,7 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         asio_link_host::tr!(APPLY),
     );
     item(
-        0x80,
+        DialogTemplate::BUTTON,
         2,
         138,
         y,
@@ -140,17 +149,18 @@ fn layout_template(timing: bool, initial: &str, custom: Option<(&str, &str)>) ->
         WS_TABSTOP.0 | BS_OWNERDRAW as u32,
         asio_link_host::tr!(CANCEL),
     );
-    b.finish()
+    template.finish()
 }
+
 pub unsafe fn ask(win: HWND, act: Action) {
-    let initial = app(|a| match act {
-        Action::Gain => a.selected.map(|r| r.level as f64),
-        Action::Master(g) => a.profile.group_level(g).map(f64::from),
-        Action::Delay(g, i) => Some(a.delay(g, i)),
+    let initial = app(|model| match act {
+        Action::Gain => model.selected.map(|route| route.level as f64),
+        Action::Master(group) => model.profile.group_level(group).map(f64::from),
+        Action::Delay(group, i) => Some(model.delay(group, i)),
         _ => None,
     });
     let Some(value) = initial else { return };
-    let mut input = Input {
+    let mut input = ParameterInput {
         timing: matches!(act, Action::Delay(..)),
         master: matches!(act, Action::Master(_)),
         all: false,
@@ -165,34 +175,37 @@ pub unsafe fn ask(win: HWND, act: Action) {
         LPARAM((&raw mut input) as isize),
     );
     if result == 1 {
-        app(|a| match act {
-            Action::Gain => a.edit(input.value as i32),
-            Action::Master(g) => a.parameter(g, None, input.value),
-            Action::Delay(g, i) => {
-                a.parameter(g, Some(if input.all { 16 } else { i }), input.value)
-            }
+        app(|model| match act {
+            Action::Gain => model.edit(input.value as i32),
+            Action::Master(group) => model.parameter(group, None, input.value),
+            Action::Delay(group, i) => model.parameter(
+                group,
+                Some(if input.all { ALL_PAIRS } else { i }),
+                input.value,
+            ),
             _ => (),
         })
     } else if result < 0 {
         alert(win, asio_link_host::tr!(COULD_NOT_OPEN_THE_SETTINGS_DIALOG))
     }
 }
+
 #[test]
 fn values() {
-    assert_eq!(number("-50", true), Some(-50.));
-    assert_eq!(number("50.1", true), None);
-    assert_eq!(number("12,5", true), Some(12.5));
-    assert_eq!(number("12.5", false), None);
-    assert_eq!(number("NaN", true), None);
-    assert_eq!(number("-1", false), None);
-    assert_eq!(number("117", false), Some(117.));
+    assert_eq!(parse_parameter("-50", true), Some(-50.));
+    assert_eq!(parse_parameter("50.1", true), None);
+    assert_eq!(parse_parameter("12,5", true), Some(12.5));
+    assert_eq!(parse_parameter("12.5", false), None);
+    assert_eq!(parse_parameter("NaN", true), None);
+    assert_eq!(parse_parameter("-1", false), None);
+    assert_eq!(parse_parameter("117", false), Some(117.));
 }
 
 #[test]
 fn native_controls() {
     for timing in [false, true] {
         let data = template(timing, 12.5);
-        let mut input = Input {
+        let mut input = ParameterInput {
             timing,
             master: false,
             value: 12.5,
@@ -208,10 +221,10 @@ fn native_controls() {
             )
             .unwrap();
             assert!(!IsWindowVisible(win).as_bool());
-            let mut s = [0u16; 20];
-            let n = GetDlgItemTextW(win, 101, &mut s);
-            assert_eq!(String::from_utf16_lossy(&s[..n as usize]), "12.5");
-            assert_eq!(GetDlgItem(Some(win), 102).is_ok(), timing);
+            let mut buffer = [0u16; 20];
+            let length = GetDlgItemTextW(win, VALUE_CONTROL, &mut buffer);
+            assert_eq!(String::from_utf16_lossy(&buffer[..length as usize]), "12.5");
+            assert_eq!(GetDlgItem(Some(win), ALL_PAIRS_CONTROL).is_ok(), timing);
             theme::assert_static_colors(win, 100, theme::PANEL, TEXT);
             DestroyWindow(win).unwrap();
         }
@@ -226,20 +239,23 @@ unsafe extern "system" fn prompt_proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARA
         SetWindowLongPtrW(win, GWLP_USERDATA, lp.0);
         return 1;
     }
-    if msg == WM_COMMAND && matches!(wp.0 & 65535, 1 | 2) {
-        if wp.0 & 65535 == 1 {
-            let mut s = [0u16; 129];
-            let n = GetDlgItemTextW(win, 101, &mut s) as usize;
+    if msg == WM_COMMAND && matches!(command_id(wp), 1 | 2) {
+        if command_id(wp) == 1 {
+            let mut buffer = [0u16; 129];
+            let length = GetDlgItemTextW(win, VALUE_CONTROL, &mut buffer) as usize;
             let ptr = GetWindowLongPtrW(win, GWLP_USERDATA) as *mut String;
             if let Some(out) = ptr.as_mut() {
-                *out = String::from_utf16_lossy(&s[..n]).trim().to_owned()
+                *out = String::from_utf16_lossy(&buffer[..length])
+                    .trim()
+                    .to_owned()
             }
         }
-        let _ = EndDialog(win, if wp.0 & 65535 == 1 { 1 } else { 0 });
+        let _ = EndDialog(win, if command_id(wp) == 1 { 1 } else { 0 });
         return 1;
     }
     0
 }
+
 pub unsafe fn prompt(win: HWND, title: &str, label: &str, default: &str) -> Option<String> {
     let data = layout_template(false, default, Some((title, label)));
     let mut value = String::new();
@@ -253,41 +269,44 @@ pub unsafe fn prompt(win: HWND, title: &str, label: &str, default: &str) -> Opti
     (rc == 1).then_some(value)
 }
 
-unsafe extern "system" fn notice_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
-    if let Some(result) = theme::handle(w, msg, wp, lp) {
+unsafe extern "system" fn notice_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(result) = theme::handle(window, msg, wp, lp) {
         return result;
     }
     match msg {
         WM_INITDIALOG => {
             let default = if lp.0 != 0 { 2 } else { 1 };
-            SendMessageW(w, DM_SETDEFID, Some(WPARAM(default)), None);
-            if let Ok(button) = GetDlgItem(Some(w), default as i32) {
+            SendMessageW(window, DM_SETDEFID, Some(WPARAM(default)), None);
+            if let Ok(button) = GetDlgItem(Some(window), default as i32) {
                 let _ = SetFocus(Some(button));
             }
             0
         }
-        WM_COMMAND if matches!(wp.0 & 65535, 1 | 2) => {
-            let _ = EndDialog(w, (wp.0 & 65535) as isize);
+        WM_COMMAND if matches!(command_id(wp), 1 | 2) => {
+            let _ = EndDialog(window, (command_id(wp)) as isize);
             1
         }
         WM_CLOSE => {
-            let _ = EndDialog(w, 2);
+            let _ = EndDialog(window, 2);
             1
         }
         _ => 0,
     }
 }
+
 fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
+    // Estimate wrapping at the fixed 252-unit width. Longer notices scroll after 15 lines.
     let lines = msg
         .lines()
-        .map(|s| s.chars().count() / 39 + 1)
+        .map(|line| line.chars().count() / 39 + 1)
         .sum::<usize>();
     let height = lines.clamp(2, 15) as u16 * 13 + 8;
-    let mut b = crate::dialog_template::DialogTemplate::modal(title, 276, height + 50, 10);
-    let mut add =
-        |kind, id, x, y, w, h, flags, label: &str| b.control(kind, id, [x, y, w, h], flags, label);
+    let mut template = DialogTemplate::modal(title, 276, height + 50, 10);
+    let mut add = |kind, id, x, y, window, h, flags, label: &str| {
+        template.control(kind, id, [x, y, window, h], flags, label)
+    };
     add(
-        0x81,
+        DialogTemplate::EDIT,
         100,
         12,
         11,
@@ -299,7 +318,7 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
     let button = WS_TABSTOP.0 | BS_OWNERDRAW as u32;
     if question {
         add(
-            0x80,
+            DialogTemplate::BUTTON,
             2,
             198,
             height + 19,
@@ -310,7 +329,7 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
         );
     }
     add(
-        0x80,
+        DialogTemplate::BUTTON,
         1,
         if question { 126 } else { 198 },
         height + 19,
@@ -323,20 +342,21 @@ fn notice_template(title: &str, msg: &str, question: bool) -> Vec<u32> {
             asio_link_host::tr!(OK)
         },
     );
-    b.finish()
+    template.finish()
 }
-pub unsafe fn notice(w: HWND, title: &str, msg: &str, question: bool) -> bool {
-    let b = notice_template(title, msg, question);
+
+pub unsafe fn notice(window: HWND, title: &str, msg: &str, question: bool) -> bool {
+    let template = notice_template(title, msg, question);
     let result = DialogBoxIndirectParamW(
         None,
-        b.as_ptr().cast(),
-        Some(w),
+        template.as_ptr().cast(),
+        Some(window),
         Some(notice_proc),
         LPARAM(question as isize),
     );
     if result < 0 {
         return MessageBoxW(
-            Some(w),
+            Some(window),
             &HSTRING::from(msg),
             &HSTRING::from(title),
             if question {
@@ -353,24 +373,24 @@ pub unsafe fn notice(w: HWND, title: &str, msg: &str, question: bool) -> bool {
 fn notice_controls() {
     unsafe {
         for question in [false, true] {
-            let b = notice_template("ASIO Link Pro X", "ASIO\nWDM", question);
-            let w = CreateDialogIndirectParamW(
+            let template = notice_template("ASIO Link Pro X", "ASIO\nWDM", question);
+            let window = CreateDialogIndirectParamW(
                 None,
-                b.as_ptr().cast(),
+                template.as_ptr().cast(),
                 None,
                 Some(notice_proc),
                 LPARAM(question as isize),
             )
             .unwrap();
-            assert!(GetDlgItem(Some(w), 1).is_ok());
-            assert_eq!(GetDlgItem(Some(w), 2).is_ok(), question);
-            theme::assert_static_colors(w, 100, theme::PANEL, TEXT);
+            assert!(GetDlgItem(Some(window), 1).is_ok());
+            assert_eq!(GetDlgItem(Some(window), 2).is_ok(), question);
+            theme::assert_static_colors(window, 100, theme::PANEL, TEXT);
             assert_eq!(
-                SendMessageW(w, DM_GETDEFID, None, None).0 & 65535,
+                SendMessageW(window, DM_GETDEFID, None, None).0 & 65535,
                 if question { 2 } else { 1 }
             );
-            assert!(!IsWindowVisible(w).as_bool());
-            DestroyWindow(w).unwrap();
+            assert!(!IsWindowVisible(window).as_bool());
+            DestroyWindow(window).unwrap();
         }
     }
 }

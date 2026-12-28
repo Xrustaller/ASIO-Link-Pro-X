@@ -1,7 +1,7 @@
 //! ASIOVADPRO x64, DLL 1800286f0..180029190 and SYS 140001008.
 //! Discovery reads SetupAPI and the service layout. Opening is always explicit.
 use asio_link_core::{
-    wdm::{HEADER, RESPONSE},
+    wdm::{HEADER, RESPONSE, TRANSFER_FRAME_BYTES},
     LegacyDeviceLayout,
 };
 use std::{
@@ -36,7 +36,11 @@ use windows::{
 };
 
 const CLASS: GUID = GUID::from_u128(0x5b722bf8_f0ab_47ee_b9c8_8d61d31375a2);
+// Control IOCTLs exchange three DWORDs: protocol version, process ID and
+// the driver's ownership result. The version is independent of our release.
 const VERSION: u32 = 0x131ca6d;
+const COMMAND_BYTES: usize = 3 * size_of::<u32>();
+const CANCEL_GRACE_MS: u32 = 2;
 pub(crate) const ATTACH: u32 = 0x9c402410;
 pub(crate) const DETACH: u32 = 0x9c402414;
 pub(crate) const START: u32 = 0x9c402420;
@@ -50,24 +54,28 @@ pub enum Fault {
     Busy,
     Packet,
 }
+
 impl From<windows::core::Error> for Fault {
     fn from(e: windows::core::Error) -> Self {
         Self::System(e.code().0)
     }
 }
+
 type Result<T> = std::result::Result<T, Fault>;
-struct Set(HDEVINFO);
-impl Drop for Set {
+struct DeviceInfoSet(HDEVINFO);
+impl Drop for DeviceInfoSet {
     fn drop(&mut self) {
         unsafe {
             let _ = SetupDiDestroyDeviceInfoList(self.0);
         }
     }
 }
+
 pub struct Discovery {
     path: OsString,
     pub layout: LegacyDeviceLayout,
 }
+
 fn setting(name: PCWSTR) -> Result<u32> {
     let mut value = 0u32;
     let mut len = 4;
@@ -85,49 +93,54 @@ fn setting(name: PCWSTR) -> Result<u32> {
     }
     Ok(value)
 }
+
 pub fn configured_layout() -> Result<LegacyDeviceLayout> {
     LegacyDeviceLayout::from_settings(setting(w!("NumDevices"))?, setting(w!("NumChannels"))?)
         .ok_or(Fault::Layout)
 }
+
 pub fn discover() -> Result<Discovery> {
     let layout = configured_layout()?;
     unsafe {
-        let set = Set(SetupDiGetClassDevsW(
+        let set = DeviceInfoSet(SetupDiGetClassDevsW(
             Some(&CLASS),
             PCWSTR::null(),
             None,
             DIGCF_DEVICEINTERFACE | DIGCF_PRESENT,
         )?);
-        let mut iface = SP_DEVICE_INTERFACE_DATA {
+        let mut interface = SP_DEVICE_INTERFACE_DATA {
             cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
             ..Default::default()
         };
-        SetupDiEnumDeviceInterfaces(set.0, None, &CLASS, 0, &mut iface)?;
+        SetupDiEnumDeviceInterfaces(set.0, None, &CLASS, 0, &mut interface)?;
         let mut detail = [0u32; 520];
         detail[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         SetupDiGetDeviceInterfaceDetailW(
             set.0,
-            &iface,
+            &interface,
             Some(detail.as_mut_ptr().cast()),
             size_of_val(&detail) as u32,
             None,
             None,
         )?;
+        // DevicePath follows the DWORD cbSize. The x64 struct size also
+        // includes the first UTF-16 character and trailing padding.
         let chars = std::slice::from_raw_parts(
             detail.as_ptr().add(1).cast::<u16>(),
             (detail.len() - 1) * 2,
         );
-        let n = chars
+        let path_len = chars
             .iter()
             .position(|&x| x == 0)
-            .filter(|n| *n > 0)
+            .filter(|path_len| *path_len > 0)
             .ok_or(Fault::Layout)?;
         Ok(Discovery {
-            path: OsString::from_wide(&chars[..n]),
+            path: OsString::from_wide(&chars[..path_len]),
             layout,
         })
     }
 }
+
 /// Cumulative native audio requests for this port. START, STOP and other
 /// control calls are excluded. Cancellation may race successful completion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,11 +155,14 @@ pub(crate) trait Port: Send {
     fn waits(&self) -> TransferWaits {
         TransferWaits::default()
     }
+
     fn prepare(&mut self, _bytes: usize) -> Result<()> {
         Ok(())
     }
+
     fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize>;
 }
+
 // Only one request per port. Keep both kernel-visible addresses stable even
 // when cancellation outlives the session that submitted the packet.
 struct Request {
@@ -155,13 +171,16 @@ struct Request {
     op: Box<std::cell::UnsafeCell<OVERLAPPED>>,
     packet: Vec<u8>,
 }
+
 // SAFETY: the Link mutex serializes access. The only other owner is the
 // completion callback, which takes exclusive ownership after a timeout.
 unsafe impl Send for Request {}
+
 struct WindowsPort {
     request: Option<Request>,
     waits: TransferWaits,
 }
+
 impl Request {
     fn new(file: File) -> Result<Self> {
         let event = unsafe {
@@ -175,17 +194,20 @@ impl Request {
             file,
             event,
             op: Box::new(std::cell::UnsafeCell::new(op)),
-            packet: vec![0; 12],
+            packet: vec![0; COMMAND_BYTES],
         })
     }
+
     fn cancel(&self) {
         unsafe {
             let _ = CancelIoEx(self.handle(), Some(self.op.get()));
         }
     }
+
     fn event(&self) -> HANDLE {
         HANDLE(self.event.as_raw_handle())
     }
+
     fn handle(&self) -> HANDLE {
         HANDLE(self.file.as_raw_handle())
     }
@@ -231,6 +253,9 @@ impl Request {
         }
     }
 }
+
+// A delayed audio transfer blocks the callback. Startup and shutdown
+// run outside the callback and can wait longer for the driver.
 fn timeout_ms(code: u32) -> u32 {
     if code == TRANSFER {
         20
@@ -238,6 +263,7 @@ fn timeout_ms(code: u32) -> u32 {
         250
     }
 }
+
 impl WindowsPort {
     fn new(request: Request) -> Self {
         Self {
@@ -245,14 +271,15 @@ impl WindowsPort {
             waits: TransferWaits::default(),
         }
     }
+
     fn wait_pending(&mut self, code: u32, cancel: impl FnOnce(&Request)) -> Result<()> {
-        let req = self.request.as_ref().ok_or(Fault::Busy)?;
+        let request = self.request.as_ref().ok_or(Fault::Busy)?;
         let audio = code == TRANSFER;
         if audio {
             self.waits.pending = self.waits.pending.saturating_add(1);
         }
         unsafe {
-            let result = WaitForSingleObject(req.event(), timeout_ms(code));
+            let result = WaitForSingleObject(request.event(), timeout_ms(code));
             if result == WAIT_OBJECT_0 {
                 return Ok(());
             }
@@ -264,8 +291,8 @@ impl WindowsPort {
             }
             // ERROR_NOT_FOUND can race normal completion. Only the event
             // permits reuse, regardless of the cancellation result.
-            cancel(req);
-            if WaitForSingleObject(req.event(), 2) != WAIT_OBJECT_0 {
+            cancel(request);
+            if WaitForSingleObject(request.event(), CANCEL_GRACE_MS) != WAIT_OBJECT_0 {
                 if audio {
                     self.waits.retired = self.waits.retired.saturating_add(1);
                 }
@@ -275,85 +302,93 @@ impl WindowsPort {
         Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
     }
 }
+
 impl Port for WindowsPort {
     fn waits(&self) -> TransferWaits {
         self.waits
     }
+
     fn prepare(&mut self, bytes: usize) -> Result<()> {
-        let req = self.request.as_mut().ok_or(Fault::Busy)?;
-        req.packet.resize(bytes.max(12), 0);
+        let request = self.request.as_mut().ok_or(Fault::Busy)?;
+        request.packet.resize(bytes.max(COMMAND_BYTES), 0);
         Ok(())
     }
+
     fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
         let size = u32::try_from(data.len()).map_err(|_| Fault::Packet)?;
-        let req = self.request.as_mut().ok_or(Fault::Busy)?;
-        req.packet
+        let request = self.request.as_mut().ok_or(Fault::Busy)?;
+        request
+            .packet
             .get_mut(..data.len())
             .ok_or(Fault::Packet)?
             .copy_from_slice(data);
-        let ptr = req.packet.as_mut_ptr().cast();
-        let handle = req.handle();
-        let op = req.op.get();
+        let packet_ptr = request.packet.as_mut_ptr().cast();
+        let handle = request.handle();
+        let overlapped = request.op.get();
         let mut done = 0;
         unsafe {
-            ResetEvent(req.event())?;
-            *op = OVERLAPPED {
-                hEvent: req.event(),
+            ResetEvent(request.event())?;
+            *overlapped = OVERLAPPED {
+                hEvent: request.event(),
                 ..Default::default()
             };
             if let Err(e) = DeviceIoControl(
                 handle,
                 code,
-                Some(ptr),
+                Some(packet_ptr),
                 size,
-                output.then_some(ptr),
+                output.then_some(packet_ptr),
                 if output { size } else { 0 },
                 Some(&mut done),
-                Some(op),
+                Some(overlapped),
             ) {
                 if e.code() != ERROR_IO_PENDING.to_hresult() {
                     return Err(e.into());
                 }
                 self.wait_pending(code, Request::cancel)?;
             }
-            GetOverlappedResult(handle, op, &mut done, false)?;
+            GetOverlappedResult(handle, overlapped, &mut done, false)?;
         }
-        let n = done as usize;
-        if output && n <= data.len() {
-            data[..n].copy_from_slice(&self.request.as_ref().unwrap().packet[..n]);
+        let returned_bytes = done as usize;
+        if output && returned_bytes <= data.len() {
+            data[..returned_bytes]
+                .copy_from_slice(&self.request.as_ref().unwrap().packet[..returned_bytes]);
         }
-        Ok(n)
+        Ok(returned_bytes)
     }
 }
+
 fn command(port: &mut dyn Port, code: u32) -> Result<()> {
-    let mut b = [0u8; 12];
-    b[..4].copy_from_slice(&VERSION.to_le_bytes());
-    b[4..8].copy_from_slice(&std::process::id().to_le_bytes());
-    let len = port.invoke(code, &mut b, code == ATTACH)?;
+    let mut packet = [0u8; COMMAND_BYTES];
+    packet[..4].copy_from_slice(&VERSION.to_le_bytes());
+    packet[4..8].copy_from_slice(&std::process::id().to_le_bytes());
+    let returned_bytes = port.invoke(code, &mut packet, code == ATTACH)?;
     if code == ATTACH {
-        if len != 12 || b[..4] != VERSION.to_le_bytes() {
+        if returned_bytes != COMMAND_BYTES || packet[..4] != VERSION.to_le_bytes() {
             return Err(Fault::Version);
         }
-        if b[8..] != [0; 4] {
+        if packet[8..] != [0; 4] {
             return Err(Fault::Busy);
         }
     }
     Ok(())
 }
+
 struct Connection {
     port: Box<dyn Port>,
     running: bool,
 }
+
 pub(crate) struct Link(Mutex<Connection>);
 impl Link {
     pub(crate) fn open() -> Result<(LegacyDeviceLayout, Self)> {
-        let d = discover()?;
+        let interface = discover()?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .share_mode(3)
-            .custom_flags(0x40000080)
-            .open(d.path)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .custom_flags(0x40000080) // FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL
+            .open(interface.path)
             .map_err(|e| {
                 Fault::System(
                     windows::core::HRESULT::from(windows::core::WIN32_ERROR(
@@ -363,13 +398,15 @@ impl Link {
                 )
             })?;
         Ok((
-            d.layout,
+            interface.layout,
             Self::attach(Box::new(WindowsPort::new(Request::new(file)?)))?,
         ))
     }
+
     pub(crate) fn waits(&self) -> Option<TransferWaits> {
         Some(self.0.try_lock().ok()?.port.waits())
     }
+
     pub(crate) fn prepare(&self, frames: usize) -> Result<()> {
         let bytes = frames
             .checked_mul(128)
@@ -377,6 +414,7 @@ impl Link {
             .ok_or(Fault::Packet)?;
         self.0.lock().map_err(|_| Fault::Busy)?.port.prepare(bytes)
     }
+
     pub(crate) fn attach(mut port: Box<dyn Port>) -> Result<Self> {
         command(&mut *port, ATTACH)?;
         Ok(Self(Mutex::new(Connection {
@@ -384,55 +422,65 @@ impl Link {
             running: false,
         })))
     }
+
     pub(crate) fn start(&self) -> Result<()> {
-        let mut c = self.0.lock().map_err(|_| Fault::Busy)?;
-        if !c.running {
-            command(&mut *c.port, START)?;
-            c.running = true
+        let mut connection = self.0.lock().map_err(|_| Fault::Busy)?;
+        if !connection.running {
+            command(&mut *connection.port, START)?;
+            connection.running = true
         }
         Ok(())
     }
+
     pub(crate) fn stop(&self) -> Result<()> {
-        let mut c = self.0.lock().map_err(|_| Fault::Busy)?;
-        if c.running {
-            command(&mut *c.port, STOP)?;
-            c.running = false
+        let mut connection = self.0.lock().map_err(|_| Fault::Busy)?;
+        if connection.running {
+            command(&mut *connection.port, STOP)?;
+            connection.running = false
         }
         Ok(())
     }
-    pub(crate) fn exchange(&self, b: &mut [u8]) -> Option<usize> {
-        if b.len() < HEADER {
+
+    pub(crate) fn exchange(&self, packet: &mut [u8]) -> Option<usize> {
+        if packet.len() < HEADER {
             return None;
         }
-        let field = |pos: usize| u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap()) as usize;
-        if field(4) != b.len() - HEADER || field(0).checked_mul(128) != Some(field(4)) {
+        let field =
+            |pos: usize| u32::from_le_bytes(packet[pos..pos + 4].try_into().unwrap()) as usize;
+        let frames = field(0);
+        let payload_bytes = field(4);
+        if payload_bytes != packet.len() - HEADER
+            || frames.checked_mul(TRANSFER_FRAME_BYTES) != Some(payload_bytes)
+        {
             return None;
         }
+        // Only a normal read returns the PCM payload as well as the header.
         let expected = match field(16) {
-            0 => b.len(),
+            0 => packet.len(),
             1 | 2 => HEADER,
             _ => return None,
         };
-        let mut c = self.0.try_lock().ok()?;
-        if !c.running {
+        let mut connection = self.0.try_lock().ok()?;
+        if !connection.running {
             return None;
         }
-        let n = c.port.invoke(TRANSFER, b, true).ok()?;
+        let returned_bytes = connection.port.invoke(TRANSFER, packet, true).ok()?;
         // SYS reports the entire copied prefix. Injected transports use
         // RESPONSE for the 0x3c4 status area only. Never accept partial PCM.
-        if n != expected {
+        if returned_bytes != expected {
             return None;
         }
         Some(RESPONSE)
     }
 }
+
 impl Drop for Link {
     fn drop(&mut self) {
-        let c = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        if c.running {
-            let _ = command(&mut *c.port, STOP);
+        let connection = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        if connection.running {
+            let _ = command(&mut *connection.port, STOP);
         }
-        let _ = command(&mut *c.port, DETACH);
+        let _ = command(&mut *connection.port, DETACH);
     }
 }
 
@@ -459,10 +507,15 @@ mod tests {
             assert!(!server.is_invalid());
             let file = File::from_raw_handle(server.0);
             let writer = OpenOptions::new().write(true).open(name).unwrap();
-            let mut r = Request::new(file).unwrap();
-            let result = ReadFile(server, Some(&mut r.packet), None, Some(r.op.get()));
+            let mut request = Request::new(file).unwrap();
+            let result = ReadFile(
+                server,
+                Some(&mut request.packet),
+                None,
+                Some(request.op.get()),
+            );
             assert_eq!(result.unwrap_err().code(), ERROR_IO_PENDING.to_hresult());
-            (WindowsPort::new(r), writer)
+            (WindowsPort::new(request), writer)
         }
     }
 
@@ -627,25 +680,34 @@ mod tests {
         log: Arc<Mutex<Vec<u32>>>,
         fault: u32,
     }
+
     impl Port for Fake {
-        fn invoke(&mut self, code: u32, b: &mut [u8], output: bool) -> Result<usize> {
+        fn invoke(&mut self, code: u32, packet: &mut [u8], output: bool) -> Result<usize> {
             self.log.lock().unwrap().push(code);
             assert_eq!(output, matches!(code, ATTACH | TRANSFER));
             if code == TRANSFER {
-                let n = if b[16] == 0 { b.len() } else { HEADER };
-                return Ok(if self.fault == TRANSFER { n - 1 } else { n });
+                let returned_bytes = if packet[16] == 0 {
+                    packet.len()
+                } else {
+                    HEADER
+                };
+                return Ok(if self.fault == TRANSFER {
+                    returned_bytes - 1
+                } else {
+                    returned_bytes
+                });
             }
-            assert_eq!(b.len(), 12);
-            assert_eq!(&b[..4], &VERSION.to_le_bytes());
-            assert_eq!(&b[4..8], &std::process::id().to_le_bytes());
-            assert_eq!(&b[8..], &[0; 4]);
+            assert_eq!(packet.len(), 12);
+            assert_eq!(&packet[..4], &VERSION.to_le_bytes());
+            assert_eq!(&packet[4..8], &std::process::id().to_le_bytes());
+            assert_eq!(&packet[8..], &[0; 4]);
             if self.fault == code {
                 return Err(Fault::System(-1));
             }
             if code == ATTACH {
                 match self.fault {
-                    1 => b[8] = 1,
-                    2 => b[0] = 0,
+                    1 => packet[8] = 1,
+                    2 => packet[0] = 0,
                     3 => return Ok(8),
                     _ => (),
                 }
@@ -654,6 +716,7 @@ mod tests {
             Ok(0)
         }
     }
+
     fn fake(fault: u32) -> (Result<Link>, Arc<Mutex<Vec<u32>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         (
@@ -664,6 +727,7 @@ mod tests {
             log,
         )
     }
+
     #[test]
     fn foreign_owner_and_wrong_version_are_never_detached() {
         for (f, error) in [
@@ -677,6 +741,7 @@ mod tests {
             assert_eq!(*log.lock().unwrap(), [ATTACH]);
         }
     }
+
     #[test]
     fn start_error_and_cleanup() {
         let (link, log) = fake(START);
@@ -685,23 +750,24 @@ mod tests {
         drop(link);
         assert_eq!(*log.lock().unwrap(), [ATTACH, START, DETACH]);
     }
+
     #[test]
     fn packet_length_lifecycle_and_retry() {
         for fail in [0, TRANSFER] {
             let (link, log) = fake(fail);
             let link = link.unwrap();
-            let mut b = vec![0; HEADER + 128 * 256];
-            b[..4].copy_from_slice(&256u32.to_le_bytes());
-            b[4..8].copy_from_slice(&32768u32.to_le_bytes());
-            assert_eq!(link.exchange(&mut b), None);
+            let mut packet = vec![0; HEADER + 128 * 256];
+            packet[..4].copy_from_slice(&256u32.to_le_bytes());
+            packet[4..8].copy_from_slice(&32768u32.to_le_bytes());
+            assert_eq!(link.exchange(&mut packet), None);
             link.start().unwrap();
             link.start().unwrap();
             for dir in [0, 1, 2] {
-                b[16] = dir;
-                assert_eq!(link.exchange(&mut b), (fail == 0).then_some(RESPONSE));
+                packet[16] = dir;
+                assert_eq!(link.exchange(&mut packet), (fail == 0).then_some(RESPONSE));
             }
-            b[16] = 3;
-            assert_eq!(link.exchange(&mut b), None);
+            packet[16] = 3;
+            assert_eq!(link.exchange(&mut packet), None);
             link.stop().unwrap();
             link.stop().unwrap();
             link.start().unwrap();

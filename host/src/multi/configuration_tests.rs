@@ -2,8 +2,10 @@ use super::*;
 fn empty_profile() -> Profile {
     Profile::parse(crate::tests::profile_fixture(0xff)).unwrap()
 }
+
 fn return_profile() -> Profile {
     let mut profile = empty_profile();
+    // Channel 1 from HOST OUT to MIX and LOOPER OUT.
     for group in [3, 5] {
         profile
             .set(asio_link_core::oas::Route {
@@ -11,7 +13,7 @@ fn return_profile() -> Profile {
                 bank: 1,
                 row: 0,
                 column: 0,
-                level: 256,
+                level: crate::UNITY_GAIN,
             })
             .unwrap();
     }
@@ -21,14 +23,14 @@ fn return_profile() -> Profile {
 fn direct_profile(channels: usize) -> Profile {
     use asio_link_core::oas::Route;
     let mut profile = empty_profile();
-    for i in 0..channels as u8 {
+    for channel in 0..channels as u8 {
         profile
             .set(Route {
                 group: 1,
                 bank: 0,
-                row: i,
-                column: i,
-                level: 256,
+                row: channel,
+                column: channel,
+                level: crate::UNITY_GAIN,
             })
             .unwrap();
     }
@@ -53,26 +55,27 @@ fn measure_direct_roundtrip() {
         let mut output = vec![0.; input.len()];
         let mut capture = vec![0.; 32 * frames];
         let mut times = [0; 9];
-        let mut split = [[0u128; 9]; 3];
-        for (j, time) in times.iter_mut().enumerate() {
+        // Nine trials per stage. Index 4 after sorting is the median.
+        let mut stage_ns = [[0u128; 9]; 3];
+        for (trial, time) in times.iter_mut().enumerate() {
             let start = Instant::now();
-            for i in 0..512 {
-                let t0 = Instant::now();
+            for block in 0..512 {
+                let before_publish = Instant::now();
                 peer.publish(
                     &input,
                     None,
                     Callback {
-                        half: i % 2,
+                        half: block % 2,
                         direct: 1,
                         ..Default::default()
                     },
                     None,
                 );
-                let t1 = Instant::now();
+                let before_process = Instant::now();
                 assert!(remote
                     .process(|_, src, dst| dst.copy_from_slice(src))
                     .unwrap());
-                let t2 = Instant::now();
+                let before_collect = Instant::now();
                 assert!(!peer.collect(
                     start,
                     &mut output,
@@ -82,10 +85,10 @@ fn measure_direct_roundtrip() {
                     }),
                     None
                 ));
-                let t3 = Instant::now();
-                split[0][j] += (t1 - t0).as_nanos();
-                split[1][j] += (t2 - t1).as_nanos();
-                split[2][j] += (t3 - t2).as_nanos();
+                let after_collect = Instant::now();
+                stage_ns[0][trial] += (before_process - before_publish).as_nanos();
+                stage_ns[1][trial] += (before_collect - before_process).as_nanos();
+                stage_ns[2][trial] += (after_collect - before_collect).as_nanos();
             }
             *time = start.elapsed().as_nanos() / 512;
         }
@@ -95,9 +98,9 @@ fn measure_direct_roundtrip() {
         println!(
             "{channels} channels x {frames}: {} ns/block [publish, process, collect] {:?}",
             times[4],
-            split.map(|mut a| {
-                a.sort();
-                a[4] / 512
+            stage_ns.map(|mut stage_times| {
+                stage_times.sort();
+                stage_times[4] / 512
             })
         );
     }
@@ -107,7 +110,7 @@ fn measure_direct_roundtrip() {
 fn passthrough_requires_exact_routes_and_no_looper() {
     use asio_link_core::oas::Route;
     let peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
-    let reserve = |p: &Profile| Remote::reserve(peer.key, 2, 64, 48000., p).unwrap();
+    let reserve = |routing: &Profile| Remote::reserve(peer.key, 2, 64, 48000., routing).unwrap();
     for (group, bank, level) in [
         (1, 0, 128),
         (1, 0, -1),
@@ -183,8 +186,8 @@ fn passthrough_matches_full_mix_bit_for_bit() {
                         dst.copy_from_slice(&input);
                     })
                     .unwrap());
-                let p = &peer.pipe;
-                bits.extend((p.output()..p.loop_in()).map(|i| p.get(i)));
+                let pipe = &peer.pipe;
+                bits.extend((pipe.output_offset()..pipe.loop_in_offset()).map(|i| pipe.get(i)));
             }
             bits
         };
@@ -195,13 +198,13 @@ fn passthrough_matches_full_mix_bit_for_bit() {
 #[test]
 fn direct_and_routed_returns_share_no_stale_audio() {
     use asio_link_core::oas::Route;
-    const F: usize = 64;
-    let mut peer = Peer::new(32, F, 48000., Some(0)).unwrap();
-    let input: Vec<_> = (0..32 * F)
+    const BLOCK_FRAMES: usize = 64;
+    let mut peer = Peer::new(32, BLOCK_FRAMES, 48000., Some(0)).unwrap();
+    let input: Vec<_> = (0..32 * BLOCK_FRAMES)
         .map(|i| [-0., 0.125, -0.75, 1.5][i % 4])
         .collect();
-    let speakers = vec![0.25; 32 * F];
-    let loop_in = vec![0.5; LOOP_CHANNELS * F];
+    let speakers = vec![0.25; 32 * BLOCK_FRAMES];
+    let loop_in = vec![0.5; LOOP_CHANNELS * BLOCK_FRAMES];
     let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     for routed in [true, false, true] {
         let mut profile = direct_profile(32);
@@ -212,7 +215,7 @@ fn direct_and_routed_returns_share_no_stale_audio() {
                     bank,
                     row: 0,
                     column: 0,
-                    level: 256,
+                    level: crate::UNITY_GAIN,
                 })
                 .unwrap()
         };
@@ -222,7 +225,7 @@ fn direct_and_routed_returns_share_no_stale_audio() {
             route(4, 0);
             route(5, 1);
         }
-        let mut remote = Remote::reserve(peer.key, 32, F, 48000., &profile).unwrap();
+        let mut remote = Remote::reserve(peer.key, 32, BLOCK_FRAMES, 48000., &profile).unwrap();
         if routed {
             remote.set_looper(&profile).unwrap();
         }
@@ -241,8 +244,12 @@ fn direct_and_routed_returns_share_no_stale_audio() {
             );
             let mut expected = input.clone();
             for (i, x) in expected.iter_mut().enumerate() {
-                *x += if i < F && wdm.is_some() { 0.25 } else { 0. };
-                if routed && i < F {
+                *x += if i < BLOCK_FRAMES && wdm.is_some() {
+                    0.25
+                } else {
+                    0.
+                };
+                if routed && i < BLOCK_FRAMES {
                     *x += 0.5;
                 }
             }
@@ -254,12 +261,13 @@ fn direct_and_routed_returns_share_no_stale_audio() {
                 })
                 .unwrap());
             expected[1] = 0.;
-            let mut output = vec![0.; 32 * F];
-            peer.pipe.receive(peer.pipe.output(), &mut output, false);
+            let mut output = vec![0.; 32 * BLOCK_FRAMES];
+            peer.pipe
+                .receive(peer.pipe.output_offset(), &mut output, false);
             assert_eq!(bits(&output), bits(&expected));
             output.fill(0.125);
-            let mut capture = vec![0.125; 32 * F];
-            let mut feedback = vec![0.; LOOP_CHANNELS * F];
+            let mut capture = vec![0.125; 32 * BLOCK_FRAMES];
+            let mut feedback = vec![0.; LOOP_CHANNELS * BLOCK_FRAMES];
             assert!(!peer.collect(
                 Instant::now(),
                 &mut output,
@@ -269,9 +277,13 @@ fn direct_and_routed_returns_share_no_stale_audio() {
                 }),
                 Some(&mut feedback)
             ));
-            for i in 0..32 * F {
+            for i in 0..32 * BLOCK_FRAMES {
                 assert_eq!(output[i].to_bits(), (0.125 + expected[i]).to_bits());
-                let sample = if routed && i < F { expected[i] } else { 0. };
+                let sample = if routed && i < BLOCK_FRAMES {
+                    expected[i]
+                } else {
+                    0.
+                };
                 assert_eq!(capture[i].to_bits(), (0.125 + sample).to_bits());
                 assert_eq!(feedback[i].to_bits(), sample.to_bits());
             }
@@ -281,14 +293,15 @@ fn direct_and_routed_returns_share_no_stale_audio() {
 
 #[test]
 fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
-    const F: usize = 64;
-    let mut peer = Peer::new(32, F, 48000., Some(0)).unwrap();
-    let mut direct = Peer::new(32, F, 48000., Some(0)).unwrap();
-    let mut passthrough = Remote::open(direct.key, 32, F, 48000., &direct_profile(32)).unwrap();
-    let mut routed = Remote::open(peer.key, 32, F, 48000., &return_profile()).unwrap();
-    let input = [0.; 32 * F];
+    const BLOCK_FRAMES: usize = 64;
+    let mut peer = Peer::new(32, BLOCK_FRAMES, 48000., Some(0)).unwrap();
+    let mut direct = Peer::new(32, BLOCK_FRAMES, 48000., Some(0)).unwrap();
+    let mut passthrough =
+        Remote::open(direct.key, 32, BLOCK_FRAMES, 48000., &direct_profile(32)).unwrap();
+    let mut routed = Remote::open(peer.key, 32, BLOCK_FRAMES, 48000., &return_profile()).unwrap();
+    let input = [0.; 32 * BLOCK_FRAMES];
     let mut output = input;
-    let mut mix = [0.75; 32 * F];
+    let mut mix = [0.75; 32 * BLOCK_FRAMES];
     for (block, contributions) in [0, 2, 0, 1].into_iter().enumerate() {
         let mut active = false;
         let prior = mix;
@@ -325,7 +338,7 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
     // Replace a direct client with one that really routes to MIX. Activation
     // cannot inherit the prior client's silent bank hint.
     drop(passthrough);
-    let mut next = Remote::open(direct.key, 32, F, 48000., &return_profile()).unwrap();
+    let mut next = Remote::open(direct.key, 32, BLOCK_FRAMES, 48000., &return_profile()).unwrap();
     direct.publish(&input, None, Callback::default(), None);
     assert!(next.process(|_, _, out| out[0] = 0.5).unwrap());
     let mut active = false;
@@ -345,8 +358,8 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
 #[test]
 fn routed_silent_capture_clears_previous_owner_without_losing_speakers() {
     use asio_link_core::oas::Route;
-    const F: usize = 64;
-    let mut peer = Peer::new(32, F, 48000., Some(0)).unwrap();
+    const BLOCK_FRAMES: usize = 64;
+    let mut peer = Peer::new(32, BLOCK_FRAMES, 48000., Some(0)).unwrap();
     let mut profile = direct_profile(32);
     profile
         .set(Route {
@@ -354,25 +367,25 @@ fn routed_silent_capture_clears_previous_owner_without_losing_speakers() {
             bank: 0,
             row: 0,
             column: 0,
-            level: 256,
+            level: crate::UNITY_GAIN,
         })
         .unwrap();
-    let mut client = Remote::reserve(peer.key, 32, F, 48000., &profile).unwrap();
+    let mut client = Remote::reserve(peer.key, 32, BLOCK_FRAMES, 48000., &profile).unwrap();
     client.set_looper(&return_profile()).unwrap();
     client.enable().unwrap();
-    let first = peer.pipe.output() + peer.pipe.n();
-    peer.pipe.send(first, &[0.75; 32 * F]);
-    let mut mix = [0.125; 32 * F];
+    let first = peer.pipe.mix_offset();
+    peer.pipe.send(first, &[0.75; 32 * BLOCK_FRAMES]);
+    let mut mix = [0.125; 32 * BLOCK_FRAMES];
     for half in 0..2 {
         assert_eq!(peer.pipe.get(CLIENT_FLAGS) & SILENT_CAPTURE, 0);
         peer.publish(
-            &[0.; 32 * F],
-            Some(&[0.25; 32 * F]),
+            &[0.; 32 * BLOCK_FRAMES],
+            Some(&[0.25; 32 * BLOCK_FRAMES]),
             Callback {
                 half,
                 ..Default::default()
             },
-            Some(&[0.; LOOP_CHANNELS * F]),
+            Some(&[0.; LOOP_CHANNELS * BLOCK_FRAMES]),
         );
         assert!(client
             .process(|_, src, dst| dst.copy_from_slice(src))
@@ -381,7 +394,7 @@ fn routed_silent_capture_clears_previous_owner_without_losing_speakers() {
         // A host without SILENT_CAPTURE support reads the bank regardless.
         assert!((first..first + mix.len()).all(|i| peer.pipe.get(i) == 0));
         let mut active = false;
-        let mut output = [0.; 32 * F];
+        let mut output = [0.; 32 * BLOCK_FRAMES];
         assert!(!peer.collect(
             Instant::now(),
             &mut output,
@@ -393,7 +406,7 @@ fn routed_silent_capture_clears_previous_owner_without_losing_speakers() {
         ));
         assert!(!active);
         assert!(mix.iter().all(|&x| x == 0.125));
-        assert!(output[..F].iter().all(|&x| x == 0.25));
+        assert!(output[..BLOCK_FRAMES].iter().all(|&x| x == 0.25));
         client.pause();
         client.enable().unwrap();
     }
@@ -423,7 +436,7 @@ fn published_return_does_not_need_the_following_event() {
     // preempted between FINISHED and SetEvent while we armed the timer.
     let peer = Peer::new(2, 1024, 48000., None).unwrap();
     let pipe = &peer.pipe;
-    pipe.put(CLAIM, 1);
+    pipe.put(CLAIM, CLAIM_ACTIVE);
     pipe.put(FINISHED, 1);
     let waiting = &peer.return_wait;
     assert!(waiting.wait(pipe, 1, Instant::now(), false, 0));
@@ -473,14 +486,14 @@ fn submillisecond_returns_without_a_timer_use_the_original_deadline() {
     };
     // The client publishes FINISHED before signalling the auto-reset event.
     // A sub-ms timeout must still observe that publication without a timer.
-    pipe.put(CLAIM, 1);
+    pipe.put(CLAIM, CLAIM_ACTIVE);
     pipe.put(FINISHED, 1);
     assert!(fallback.wait(pipe, 1, Instant::now(), false, 0));
     assert!(fallback.wait(pipe, 1, Instant::now(), true, 0));
 
-    pipe.put(CLAIM, 3);
+    pipe.put(CLAIM, CLAIM_PAUSED);
     assert!(!fallback.wait(pipe, 1, Instant::now(), false, 0));
-    pipe.put(CLAIM, 1);
+    pipe.put(CLAIM, CLAIM_ACTIVE);
     assert!(!fallback.wait(pipe, 2, Instant::now(), true, 0));
     signal(&pipe.done);
     assert!(!fallback.wait(pipe, 2, Instant::now() - budget, true, 0));
@@ -641,7 +654,7 @@ fn primary_slot_checks_are_bounded_and_reset_on_a_new_request() {
     let meta = Callback::default();
     peer.publish(&[0.75; 64], None, meta, None);
     assert!(peer.collect(expired, &mut output, None, None));
-    let seq = peer.seq;
+    let sequence = peer.sequence;
     let input = [0.25; 64];
     signal(&peer.pipe.done);
     // Keep the admission window open independently of test scheduling.
@@ -650,7 +663,7 @@ fn primary_slot_checks_are_bounded_and_reset_on_a_new_request() {
         peer.publish(&input, None, meta, None);
         peer.retry_primary(start, &input, meta);
         assert_eq!(peer.busy_checks, pass.min(3));
-        assert_eq!(peer.seq, seq);
+        assert_eq!(peer.sequence, sequence);
         assert!(peer.collect(Instant::now(), &mut output, None, None));
     }
     assert_eq!(
@@ -662,7 +675,7 @@ fn primary_slot_checks_are_bounded_and_reset_on_a_new_request() {
     peer.publish(&input, None, meta, None);
     assert!(daw.process(|_, _, out| out.fill(0.75)).unwrap());
     peer.retry_primary(start, &input, meta);
-    assert_eq!(peer.seq, seq + 1);
+    assert_eq!(peer.sequence, sequence + 1);
     assert_eq!(peer.busy_checks, 0);
     assert!(daw.process(|_, src, out| out.copy_from_slice(src)).unwrap());
     assert!(!peer.collect(expired, &mut output, None, None));
@@ -672,7 +685,7 @@ fn primary_slot_checks_are_bounded_and_reset_on_a_new_request() {
 #[test]
 fn slot_checks_respect_the_original_cutoff_and_long_buffers() {
     let peer = Peer::new(2, 32, 48000., None).unwrap();
-    peer.pipe.put(CLAIM, 1);
+    peer.pipe.put(CLAIM, CLAIM_ACTIVE);
     let mut checks = 0;
     let short = return_budget(32, 48000.);
     let long = return_budget(256, 48000.);
@@ -693,7 +706,7 @@ fn slot_checks_respect_the_original_cutoff_and_long_buffers() {
         &mut checks
     ));
     assert_eq!(checks, 0);
-    peer.pipe.put(CLAIM, 3);
+    peer.pipe.put(CLAIM, CLAIM_PAUSED);
     assert!(!deadline::slot_released(
         &peer.pipe,
         1,
@@ -722,7 +735,7 @@ fn primary_catching_up_during_a_block_gets_only_the_current_input() {
     let input = [0.25; 128];
     peer.publish(&input, None, meta, None);
     peer.retry_primary(Instant::now(), &input, meta);
-    assert_eq!(peer.seq, 1);
+    assert_eq!(peer.sequence, 1);
     assert!(daw.process(|_, src, dst| dst.copy_from_slice(src)).unwrap());
 
     // Use a generous test budget so scheduling cannot decide eligibility.
@@ -731,18 +744,21 @@ fn primary_catching_up_during_a_block_gets_only_the_current_input() {
         timer: None,
     };
     peer.retry_primary(Instant::now() - Duration::from_millis(101), &input, meta);
-    assert_eq!(peer.seq, 1);
+    assert_eq!(peer.sequence, 1);
     peer.retry_primary(Instant::now(), &input, meta);
-    assert_eq!(peer.seq, 2);
+    assert_eq!(peer.sequence, 2);
     assert!(daw
-        .process(|b, src, dst| {
-            assert_eq!((b.half, b.direct, b.timestamp, b.position), (1, 1, 812, 64));
+        .process(|block, src, dst| {
+            assert_eq!(
+                (block.half, block.direct, block.timestamp, block.position),
+                (1, 1, 812, 64)
+            );
             assert_eq!(src, input);
             dst.copy_from_slice(src);
         })
         .unwrap());
     peer.retry_primary(Instant::now(), &input, meta);
-    assert_eq!(peer.seq, 2);
+    assert_eq!(peer.sequence, 2);
     assert!(!peer.collect(expired, &mut out, None, None));
     assert_eq!(out, [0.375; 128]);
 }
@@ -761,7 +777,7 @@ fn primary_retry_respects_cancellation_and_the_shared_deadline() {
         peer.publish(&input, None, meta, None);
         assert!(peer.collect(expired, &mut out, None, None));
         peer.publish(&input, None, meta, None);
-        let seq = peer.seq;
+        let sequence = peer.sequence;
         if cancelled {
             daw.pause();
             daw.enable().unwrap();
@@ -769,17 +785,17 @@ fn primary_retry_respects_cancellation_and_the_shared_deadline() {
             assert!(daw.process(|_, _, dst| dst.fill(0.75)).unwrap());
         }
         peer.retry_primary(Instant::now(), &input, meta);
-        assert_eq!(peer.seq, seq);
+        assert_eq!(peer.sequence, sequence);
         peer.return_wait = ReturnWait::Realtime {
             budget: Duration::from_secs(1),
             timer: None,
         };
         peer.primary = false;
         peer.retry_primary(Instant::now(), &input, meta);
-        assert_eq!(peer.seq, seq);
+        assert_eq!(peer.sequence, sequence);
         peer.primary = true;
         peer.retry_primary(Instant::now(), &input, meta);
-        assert_eq!(peer.seq, seq + u64::from(!cancelled));
+        assert_eq!(peer.sequence, sequence + u64::from(!cancelled));
         signal(&peer.pipe.done);
         assert!(peer.collect(expired, &mut out, None, None));
         assert_eq!(out, [0.125; 128]);
@@ -801,14 +817,14 @@ fn stalled_primary_does_not_count_pause_or_disconnect_as_another_miss() {
         let expired = Instant::now() - Duration::from_secs(1);
         peer.publish(&[0.75; 128], None, Callback::default(), None);
         assert!(peer.collect(expired, &mut out, None, None));
-        let outstanding = peer.seq;
+        let outstanding = peer.sequence;
 
         // No more requests or waits while the primary owns the only slot.
         signal(&peer.pipe.done);
         for _ in 0..32 {
             peer.publish(&[0.5; 128], None, Callback::default(), None);
             assert!(peer.collect(Instant::now(), &mut out, None, None));
-            assert_eq!(peer.seq, outstanding);
+            assert_eq!(peer.sequence, outstanding);
         }
         assert_eq!(
             unsafe { WaitForSingleObject(handle(&peer.pipe.done), 0) },
@@ -843,7 +859,7 @@ fn stalled_input_never_waits_again_for_an_unpublished_block() {
     let mut remote = Remote::open(input.key, 2, 256, 48000., &direct_profile(2)).unwrap();
     let mut mix = [0.; 512];
     input.publish(&mix, None, Callback::default(), None);
-    let seq = input.seq;
+    let sequence = input.sequence;
     let expired = Instant::now() - Duration::from_secs(1);
     assert!(input.collect_input(expired, &mut mix, None, None, true));
 
@@ -852,7 +868,7 @@ fn stalled_input_never_waits_again_for_an_unpublished_block() {
     signal(&input.pipe.done);
     for _ in 0..32 {
         input.publish(&mix, None, Callback::default(), None);
-        assert_eq!(input.seq, seq);
+        assert_eq!(input.sequence, sequence);
         assert!(input.collect_input(Instant::now(), &mut mix, None, None, true));
         input.check_input_recovery(Instant::now());
     }
@@ -888,7 +904,7 @@ fn recovery_probe_for_fresh_requests_shares_the_original_deadline() {
             assert!(input.collect_input(expired, &mut mix, None, None, true));
             signal(&input.pipe.done);
             input.check_input_recovery(expired);
-            assert_eq!(input.seq, u64::from(i) + 2);
+            assert_eq!(input.sequence, u64::from(i) + 2);
             assert_eq!(input.input_misses, deadline::INPUT_BACKOFF + i % interval);
             assert_eq!(
                 unsafe { WaitForSingleObject(handle(&input.pipe.done), 0) },
@@ -908,7 +924,7 @@ fn realtime_peers_share_the_callback_budget() {
             assert!(budget >= period / 2 && budget <= period - period / 5);
             let mut peer = Peer::new(2, frames, rate, None).unwrap();
             let mut audio = vec![0.; 2 * frames];
-            peer.pipe.put(CLAIM, 1);
+            peer.pipe.put(CLAIM, CLAIM_ACTIVE);
             peer.publish(&audio, None, Callback::default(), None);
             // Even a signalled event must not renew an exhausted deadline.
             signal(&peer.pipe.done);
@@ -938,11 +954,11 @@ fn measure_daw_margin() {
         let period = Duration::from_secs_f64(frames as f64 / rate as f64);
         for stalled in [true, false] {
             let mut bytes = direct_profile(32).bytes().to_vec();
-            for b in bytes
+            for record in bytes
                 .as_chunks_mut::<{ asio_link_core::oas::RECORD_SIZE }>()
                 .0
             {
-                b[0x8010..].fill(0);
+                record[asio_link_core::oas::METADATA..].fill(0);
             }
             let probe = Probe::configured(Profile::parse(bytes).unwrap(), rate, frames).unwrap();
             let key = probe.stream().add_realtime_daw(false, false).unwrap();
@@ -964,6 +980,7 @@ fn measure_daw_margin() {
                         while client
                             .process(|_, input, out| {
                                 let start = Instant::now();
+                                // Simulate a DAW consuming 40% of its period.
                                 while start.elapsed() < period * 2 / 5 {
                                     std::hint::spin_loop();
                                 }
@@ -976,25 +993,26 @@ fn measure_daw_margin() {
                 for i in 0..samples + 5 {
                     let start = Instant::now();
                     let result = probe.measure(0).unwrap();
-                    let t = probe.stream().poll().unwrap().timing;
+                    let timing = probe.stream().poll().unwrap().timing;
                     if i >= 5 {
+                        // The probe places DRIVER OUT immediately after 32 HOST IN channels.
                         if !stalled && result[32] != 0.5 {
                             lost += 1;
                             assert!(
-                                t.missed > before.missed,
+                                timing.missed > before.missed,
                                 "unexpected mic return {}",
                                 result[32]
                             );
                         }
-                        let tail = t.wdm_write + t.output;
+                        let tail = timing.wdm_write + timing.output;
                         metrics.push((
-                            t.processing,
+                            timing.processing,
                             tail,
-                            t.missed - before.missed,
-                            t.overruns - before.overruns,
+                            timing.missed - before.missed,
+                            timing.overruns - before.overruns,
                         ));
                     }
-                    before = t;
+                    before = timing;
                     if let Some(client) = &mut late {
                         // Acknowledge only after the callback, so each block waits.
                         assert!(client.process(|_, _, _| {}).unwrap());
@@ -1007,19 +1025,19 @@ fn measure_daw_margin() {
             });
             metrics.sort_unstable();
             // Spare microseconds after the whole callback at p95.
-            let mut tails: Vec<_> = metrics.iter().map(|t| t.1).collect();
+            let mut tails: Vec<_> = metrics.iter().map(|timing| timing.1).collect();
             tails.sort_unstable();
             let p95 = (samples * 95).div_ceil(100) - 1;
             let tail = tails[p95];
             let margin = period.as_micros() as i64 - metrics[p95].0 as i64;
-            let missed: u64 = metrics.iter().map(|t| t.2).sum();
-            let over: u64 = metrics.iter().map(|t| t.3).sum();
+            let missed: u64 = metrics.iter().map(|timing| timing.2).sum();
+            let overruns: u64 = metrics.iter().map(|timing| timing.3).sum();
             if stalled {
                 assert_eq!(missed, samples as u64);
             } else {
                 assert_eq!(lost, missed);
             }
-            println!("MARGIN {rate} {frames} {stalled} {margin} {tail} {missed} {over}");
+            println!("MARGIN {rate} {frames} {stalled} {margin} {tail} {missed} {overruns}");
         }
     }
 }
@@ -1036,11 +1054,11 @@ fn measure_peer_deadlines() {
                 let mut workers = Vec::new();
                 let new_peer = |index| {
                     let timeout = std::env::var_os("ASIO_BENCH_LEGACY").map(|_| {
-                        let ms = period.as_secs_f64() * 1000.;
+                        let period_ms = period.as_secs_f64() * 1000.;
                         if index == 0 {
-                            ms.ceil() as u32
+                            period_ms.ceil() as u32
                         } else {
-                            ms.floor().max(1.) as u32
+                            period_ms.floor().max(1.) as u32
                         }
                     });
                     Peer::new(32, frames, rate, timeout).unwrap()
@@ -1056,6 +1074,7 @@ fn measure_peer_deadlines() {
                 let src = vec![0.; 32 * frames];
                 let mut dst = src.clone();
                 let mut misses = 0;
+                // Ignore the first five callbacks while worker threads start.
                 for i in 0..105 {
                     let start = Instant::now();
                     for peer in &mut peers {
@@ -1076,7 +1095,7 @@ fn measure_peer_deadlines() {
                 let mut peers = Vec::new();
                 for index in 0..count {
                     let peer = new_peer(index);
-                    peer.pipe.put(CLAIM, 1);
+                    peer.pipe.put(CLAIM, CLAIM_ACTIVE);
                     peers.push(peer);
                 }
                 let mut times = Vec::new();
@@ -1087,7 +1106,7 @@ fn measure_peer_deadlines() {
                     }
                     for peer in &mut peers {
                         assert!(peer.collect(start, &mut dst, None, None));
-                        peer.pipe.put(FINISHED, peer.seq);
+                        peer.pipe.put(FINISHED, peer.sequence);
                     }
                     times.push(start.elapsed());
                 }
@@ -1095,9 +1114,9 @@ fn measure_peer_deadlines() {
                 println!(
                     "BENCH {rate} {frames} {count} {} {} {} {} {misses}",
                     period.as_micros(),
-                    times[10].as_micros(),
-                    times[19].as_micros(),
-                    times.iter().filter(|&&t| t >= period).count()
+                    times[10].as_micros(), // median of 21 trials
+                    times[19].as_micros(), // nearest-rank p95
+                    times.iter().filter(|&&elapsed| elapsed >= period).count()
                 );
             }
         }
@@ -1177,7 +1196,8 @@ fn crashed_client_releases_exclusive_ownership() {
 
     // The host can also reap a dead peer before its replacement starts.
     let now = Instant::now();
-    let due = |peer: &mut Peer, t| Peer::owner_check_due(std::slice::from_mut(peer), t);
+    let due =
+        |peer: &mut Peer, check_time| Peer::owner_check_due(std::slice::from_mut(peer), check_time);
     for (i, mode) in ["running", "paused"].into_iter().enumerate() {
         child(mode);
         peer.publish(&[0.5; 128], None, Callback::default(), None);
@@ -1185,8 +1205,8 @@ fn crashed_client_releases_exclusive_ownership() {
             peer.collect(Instant::now(), &mut out, None, None),
             mode == "running"
         );
-        let t = now + Duration::from_secs(i as u64);
-        assert_eq!(due(&mut peer, t), Some(key));
+        let check_time = now + Duration::from_secs(i as u64);
+        assert_eq!(due(&mut peer, check_time), Some(key));
         let owner = ClientOwner::acquire(key).unwrap();
         owner.disconnect_if_abandoned(&mut peer);
         assert_eq!(peer.state(), 2);
@@ -1197,13 +1217,13 @@ fn crashed_client_releases_exclusive_ownership() {
     }
     // A replacement may win the race between selecting a key and probing it.
     child("paused");
-    let t = now + Duration::from_secs(2);
-    assert_eq!(due(&mut peer, t), Some(key));
+    let check_time = now + Duration::from_secs(2);
+    assert_eq!(due(&mut peer, check_time), Some(key));
     let mut active = connect();
     assert!(matches!(ClientOwner::acquire(key), Err(Error::Busy)));
     assert_eq!(peer.state(), 1);
     active.pause();
-    assert_eq!(due(&mut peer, t), None);
+    assert_eq!(due(&mut peer, check_time), None);
     assert!(matches!(ClientOwner::acquire(key), Err(Error::Busy)));
     assert_eq!(peer.state(), 3);
 }
@@ -1271,15 +1291,15 @@ fn pause_discards_only_unprocessed_returns() {
         let mut peer = Peer::new(32, frames, 48000., Some(0)).unwrap();
         let key = peer.key;
         let connect = || {
-            let mut r = Remote::reserve(key, 32, frames, 48000., &profile).unwrap();
-            r.set_looper(&profile).unwrap();
-            r.enable().unwrap();
-            r
+            let mut remote = Remote::reserve(key, 32, frames, 48000., &profile).unwrap();
+            remote.set_looper(&profile).unwrap();
+            remote.enable().unwrap();
+            remote
         };
         let mut daw = connect();
         let input = vec![0.; 32 * frames];
         let loop_in = vec![0.; 64 * frames];
-        for (seq, sample, completed) in [
+        for (sequence, sample, completed) in [
             (1, Some(0.75), 1),
             (2, None, 1),
             (3, None, 1),
@@ -1290,12 +1310,12 @@ fn pause_discards_only_unprocessed_returns() {
             if let Some(value) = sample {
                 assert!(daw
                     .process(|block, _, out| {
-                        assert_eq!(block.sequence, seq);
+                        assert_eq!(block.sequence, sequence);
                         out[0] = value
                     })
                     .unwrap());
             }
-            match seq {
+            match sequence {
                 2 | 4 => {
                     for _ in 0..2 {
                         daw.pause();
@@ -1324,7 +1344,7 @@ fn pause_discards_only_unprocessed_returns() {
             assert_eq!(
                 [out[0], mix[0], looping[0]],
                 [0.125 + sample.unwrap_or(0.); 3],
-                "block {seq}"
+                "block {sequence}"
             );
             assert_eq!(missed, sample.is_none());
             assert_eq!(peer.completed(), completed);
@@ -1372,17 +1392,22 @@ fn embedded_primary_preserves_timing_progress_and_other_clients() {
 
 #[test]
 fn supported_sizes_and_rates() {
-    let mut c = Capabilities {
+    let mut capabilities = Capabilities {
         min: 64,
         max: 1024,
         step: -1,
-        rates: 1 << RATES.iter().position(|&r| r == 48000).unwrap(),
+        rates: 1 << RATES.iter().position(|&rate| rate == 48000).unwrap(),
     };
-    assert!(c.supports(48000.) && !c.supports(44100.) && !c.supports(f64::NAN));
-    assert!(c.accepts(256) && !c.accepts(257) && !c.accepts(2048));
-    c.step = 16;
-    assert!(c.accepts(80) && !c.accepts(81));
+    assert!(
+        capabilities.supports(48000.)
+            && !capabilities.supports(44100.)
+            && !capabilities.supports(f64::NAN)
+    );
+    assert!(capabilities.accepts(256) && !capabilities.accepts(257) && !capabilities.accepts(2048));
+    capabilities.step = 16;
+    assert!(capabilities.accepts(80) && !capabilities.accepts(81));
 }
+
 #[test]
 fn missed_returns_exclude_paused_and_reject_stale_audio() {
     let mut peer = Peer::new(2, 64, 48000., Some(0)).unwrap();
@@ -1397,13 +1422,14 @@ fn missed_returns_exclude_paused_and_reject_stale_audio() {
         peer.pipe.put(CLAIM, claim);
         peer.publish(&[0.; 128], None, Callback::default(), None);
         if finish {
-            peer.pipe.send(peer.pipe.output(), &[0.5; 128]);
-            peer.pipe.put(FINISHED, peer.seq);
+            peer.pipe.send(peer.pipe.output_offset(), &[0.5; 128]);
+            peer.pipe.put(FINISHED, peer.sequence);
         }
         assert_eq!(peer.collect(Instant::now(), &mut out, None, None), miss);
     }
     assert_eq!(out, [0.5; 128]);
 }
+
 #[test]
 fn separate_counts_and_rejected_change() {
     let mut peer = Peer::new(16, 64, 48000., Some(20)).unwrap();
@@ -1415,12 +1441,12 @@ fn separate_counts_and_rejected_change() {
         step: -1,
         rates: 0,
     });
-    let p = Pipe::open(peer.key, 16, 64, 48000., false).unwrap();
-    assert_eq!(p.get(WIDTHS), 8 << 32 | 16);
-    p.put(CLAIM, 3);
+    let pipe = Pipe::open(peer.key, 16, 64, 48000., false).unwrap();
+    assert_eq!(pipe.get(WIDTHS), 8 << 32 | 16);
+    pipe.put(CLAIM, CLAIM_PAUSED);
     for (size, allowed, ok) in [(128, false, false), (123, true, false), (128, true, true)] {
-        p.put(CHANGE, PENDING | (48000 << 32) | size);
+        pipe.put(CHANGE, PENDING | (48000 << 32) | size);
         assert_eq!(peer.change(allowed), ok.then_some((48000, size as i32)));
-        assert_eq!(p.get(CHANGE), if ok { BUSY } else { DECLINED });
+        assert_eq!(pipe.get(CHANGE), if ok { BUSY } else { DECLINED });
     }
 }

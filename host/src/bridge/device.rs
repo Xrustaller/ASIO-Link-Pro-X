@@ -1,6 +1,6 @@
 //! IASIO format negotiation and latency queries on the owner thread.
 //! Driver calls can re-enter callbacks, so none may run under GRAPH.
-use super::{check, multi, Bridge, Error, Ptr, Result, Standalone, ToolConfig};
+use super::{asio_slot, check, multi, Bridge, Error, Ptr, Result, Standalone, ToolConfig};
 
 struct BufferSizes {
     min: i32,
@@ -33,6 +33,7 @@ impl BufferSizes {
         let target = ((rate / 100.) as i32).clamp(self.min, self.max);
         match self.step {
             _ if self.min == self.max => self.min,
+            // ASIO granularity -1 restricts the buffer to powers of two.
             -1 => {
                 let upper = (target as u32).next_power_of_two();
                 if upper <= self.max as u32 {
@@ -42,6 +43,7 @@ impl BufferSizes {
                 }
             }
             step @ 2.. => {
+                // Steps are measured from the driver minimum, not from zero.
                 let lower = target - (target - self.min) % step;
                 if lower < target && self.max - lower >= step {
                     lower + step
@@ -56,15 +58,23 @@ impl BufferSizes {
 
 impl Bridge {
     fn check_sample_rate(&self, rate: f64) -> Result<()> {
-        check(12, unsafe { call!(self.object,12,i32,f64=>rate) })
+        check(asio_slot::CAN_SAMPLE_RATE, unsafe {
+            call!(self.object, asio_slot::CAN_SAMPLE_RATE, i32, f64 => rate)
+        })
     }
 
     fn buffer_sizes(&self) -> Result<BufferSizes> {
         let (mut min, mut max, mut preferred, mut step) = (0, 0, 0, 0);
         let code = unsafe {
-            call!(self.object,11,i32,*mut i32=>&mut min,*mut i32=>&mut max,*mut i32=>&mut preferred,*mut i32=>&mut step)
+            call!(
+                self.object, asio_slot::GET_BUFFER_SIZE, i32,
+                *mut i32 => &mut min,
+                *mut i32 => &mut max,
+                *mut i32 => &mut preferred,
+                *mut i32 => &mut step,
+            )
         };
-        check(11, code)?;
+        check(asio_slot::GET_BUFFER_SIZE, code)?;
         Ok(BufferSizes {
             min,
             max,
@@ -78,11 +88,20 @@ impl Bridge {
     pub(super) unsafe fn configure_format(&self, config: ToolConfig) -> Result<i32> {
         let mut current = 0.;
         let requested = config.hz as f64;
-        check(13, call!(self.object,13,i32,*mut f64=>&mut current))?;
+        check(
+            asio_slot::GET_SAMPLE_RATE,
+            call!(self.object, asio_slot::GET_SAMPLE_RATE, i32, *mut f64 => &mut current),
+        )?;
         if requested > 0. && requested != current {
             self.check_sample_rate(requested)?;
-            check(14, call!(self.object,14,i32,f64=>requested))?;
-            check(13, call!(self.object,13,i32,*mut f64=>&mut current))?;
+            check(
+                asio_slot::SET_SAMPLE_RATE,
+                call!(self.object, asio_slot::SET_SAMPLE_RATE, i32, f64 => requested),
+            )?;
+            check(
+                asio_slot::GET_SAMPLE_RATE,
+                call!(self.object, asio_slot::GET_SAMPLE_RATE, i32, *mut f64 => &mut current),
+            )?;
             if current != requested {
                 return Err(Error::InvalidConfig);
             }
@@ -92,7 +111,13 @@ impl Bridge {
 
     pub(super) fn device_latency(&self) -> Option<[i32; 2]> {
         let (mut input, mut output) = (0, 0);
-        let code = unsafe { call!(self.object,10,i32,*mut i32=>&mut input,*mut i32=>&mut output) };
+        let code = unsafe {
+            call!(
+                self.object, asio_slot::GET_LATENCIES, i32,
+                *mut i32 => &mut input,
+                *mut i32 => &mut output,
+            )
+        };
         (code == 0).then_some([input, output])
     }
 }
@@ -107,14 +132,16 @@ impl Standalone {
             None
         };
         let [min, max, step] = match sizes {
-            Some(s) if s.min > 0 && s.max >= s.min => [s.min, s.max, s.step],
+            Some(sizes) if sizes.min > 0 && sizes.max >= sizes.min => {
+                [sizes.min, sizes.max, sizes.step]
+            }
             _ => [self.frames, self.frames, 0],
         };
         let mut rates = 0;
         if auto_rate {
-            for (i, &rate) in multi::RATES.iter().enumerate() {
+            for (rate_index, &rate) in multi::RATES.iter().enumerate() {
                 if self.bridge.check_sample_rate(rate as f64).is_ok() {
-                    rates |= 1 << i
+                    rates |= 1 << rate_index
                 }
             }
         }

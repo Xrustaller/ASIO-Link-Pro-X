@@ -12,89 +12,116 @@ impl vad::Port for VadLog {
         Ok(if code == vad::ATTACH { 12 } else { 0 })
     }
 }
+
 #[repr(C)]
-struct Fake {
+struct FakeDriver {
     vtable: *const Ptr,
-    cb: *mut Callbacks,
+    callbacks: *mut Callbacks,
     input: [[i16; 4]; 2],
     output: [[f32; 4]; 2],
     events: Vec<usize>,
-    fail: usize,
+    failing_slot: usize,
 }
-unsafe fn device<'a>(p: Ptr, n: usize) -> &'a mut Fake {
-    let d = &mut *p.cast::<Fake>();
-    d.events.push(n);
-    d
+
+unsafe fn device<'a>(object: Ptr, slot: usize) -> &'a mut FakeDriver {
+    let driver = &mut *object.cast::<FakeDriver>();
+    driver.events.push(slot);
+    driver
 }
-unsafe extern "system" fn release(p: Ptr) -> u32 {
-    device(p, 2);
+
+unsafe extern "system" fn release(object: Ptr) -> u32 {
+    device(object, 2);
     0
 }
-unsafe extern "system" fn init(p: Ptr, _: Ptr) -> i32 {
-    device(p, 3);
+
+unsafe extern "system" fn init(object: Ptr, _: Ptr) -> i32 {
+    device(object, 3);
     1
 }
-unsafe extern "system" fn rate(p: Ptr, hz: *mut f64) -> i32 {
-    device(p, 13);
+
+unsafe extern "system" fn rate(object: Ptr, hz: *mut f64) -> i32 {
+    device(object, 13);
     *hz = 48000.;
     0
 }
-unsafe extern "system" fn channels(p: Ptr, a: *mut i32, b: *mut i32) -> i32 {
-    device(p, 9);
-    *a = 1;
-    *b = 1;
+
+unsafe extern "system" fn channels(object: Ptr, inputs: *mut i32, outputs: *mut i32) -> i32 {
+    device(object, 9);
+    *inputs = 1;
+    *outputs = 1;
     0
 }
-unsafe extern "system" fn create(p: Ptr, b: *mut Buffer, n: i32, f: i32, c: *mut Callbacks) -> i32 {
-    let d = device(p, 19);
-    if n != 2 || f != 4 || (*b).input != 1 || (*b.add(1)).input != 0 || d.fail == 19 {
+
+unsafe extern "system" fn create(
+    object: Ptr,
+    buffers: *mut Buffer,
+    count: i32,
+    frames: i32,
+    callbacks: *mut Callbacks,
+) -> i32 {
+    let driver = device(object, 19);
+    if count != 2
+        || frames != 4
+        || (*buffers).input != 1
+        || (*buffers.add(1)).input != 0
+        || driver.failing_slot == 19
+    {
         return -997;
     }
-    d.cb = c;
-    for i in 0..2 {
-        (*b).halves[i] = d.input[i].as_mut_ptr().cast();
-        (*b.add(1)).halves[i] = d.output[i].as_mut_ptr().cast();
+    driver.callbacks = callbacks;
+    for half in 0..2 {
+        (*buffers).halves[half] = driver.input[half].as_mut_ptr().cast();
+        (*buffers.add(1)).halves[half] = driver.output[half].as_mut_ptr().cast();
     }
     0
 }
-unsafe extern "system" fn info(p: Ptr, c: *mut Info) -> i32 {
-    let d = device(p, 18);
-    (*c).kind = if d.fail == 18 {
+
+unsafe extern "system" fn info(object: Ptr, channel: *mut Info) -> i32 {
+    let driver = device(object, 18);
+    // Exercise ASIOSTInt16LSB (16) to ASIOSTFloat32LSB (19).
+    // The failure path supplies an unsupported sample type.
+    (*channel).kind = if driver.failing_slot == 18 {
         99
-    } else if (*c).input == 1 {
+    } else if (*channel).input == 1 {
         16
     } else {
         19
     };
     0
 }
-unsafe extern "system" fn start(p: Ptr) -> i32 {
-    let d = device(p, 7);
-    if d.fail == 7 {
+
+unsafe extern "system" fn start(object: Ptr) -> i32 {
+    let driver = device(object, 7);
+    if driver.failing_slot == 7 {
         return -999;
     }
-    let cb = d.cb;
-    ((*cb).switch)(0, 1);
-    ((*cb).time)(null_mut(), 1, 1);
+    let callbacks = driver.callbacks;
+    ((*callbacks).switch)(0, 1);
+    ((*callbacks).time)(null_mut(), 1, 1);
     0
 }
-unsafe extern "system" fn stop(p: Ptr) -> i32 {
-    device(p, 8);
+
+unsafe extern "system" fn stop(object: Ptr) -> i32 {
+    device(object, 8);
     0
 }
-unsafe extern "system" fn dispose(p: Ptr) -> i32 {
-    device(p, 20).cb = null_mut();
+
+unsafe extern "system" fn dispose(object: Ptr) -> i32 {
+    device(object, 20).callbacks = null_mut();
     0
 }
+
 #[test]
 fn lifecycle_and_mixed_sample_types() {
-    unsafe extern "system" fn ready(p: Ptr) -> i32 {
-        (*(p as *mut Fake)).events.push(23);
+    unsafe extern "system" fn ready(object: Ptr) -> i32 {
+        (*(object as *mut FakeDriver)).events.push(23);
         -1000
     }
-    let mut vt = [null_mut(); 24];
-    vt[23] = ready as Ptr;
-    for (i, ptr) in [
+    // Keep literal slot numbers in this fixture so a production mapping
+    // change cannot silently move the simulated driver with it.
+    let mut vtable = [null_mut(); 24];
+    vtable[23] = ready as Ptr;
+    for (slot, ptr) in [
         (2, release as Ptr),
         (3, init as Ptr),
         (7, start as Ptr),
@@ -105,28 +132,28 @@ fn lifecycle_and_mixed_sample_types() {
         (19, create as Ptr),
         (20, dispose as Ptr),
     ] {
-        vt[i] = ptr
+        vtable[slot] = ptr
     }
-    for fail in [19, 18, 7, 0] {
-        let mut d = Fake {
-            vtable: vt.as_ptr(),
-            cb: null_mut(),
+    for failing_slot in [19, 18, 7, 0] {
+        let mut driver = FakeDriver {
+            vtable: vtable.as_ptr(),
+            callbacks: null_mut(),
             input: [[32767, 0, -32767, 0], [0, 32767, 0, -32767]],
             output: [[99.; 4]; 2],
             events: vec![],
-            fail,
+            failing_slot,
         };
-        let ptr = (&raw mut d).cast();
+        let ptr = (&raw mut driver).cast();
         let mix = Matrix::new(vec![(0, 0, 0.5), (1, 0, 1.)]).unwrap();
         let result = unsafe { Session::attach(ptr, null_mut(), 4, 2, 2, mix) };
-        match fail {
+        match failing_slot {
             19 => {
                 assert!(matches!(result, Err(Error::Driver(19, -997))));
-                assert_eq!(d.events, [3, 13, 9, 19, 2]);
+                assert_eq!(driver.events, [3, 13, 9, 19, 2]);
             }
             18 => {
                 assert!(matches!(result, Err(Error::Unsupported(99))));
-                assert_eq!(d.events, [3, 13, 9, 19, 18, 20, 2]);
+                assert_eq!(driver.events, [3, 13, 9, 19, 18, 20, 2]);
             }
             7 => {
                 let mut session = result.unwrap();
@@ -141,7 +168,7 @@ fn lifecycle_and_mixed_sample_types() {
                     *log.lock().unwrap(),
                     [vad::ATTACH, vad::START, vad::STOP, vad::DETACH]
                 );
-                assert_eq!(d.events, [3, 13, 9, 19, 18, 18, 7, 20, 2]);
+                assert_eq!(driver.events, [3, 13, 9, 19, 18, 18, 7, 20, 2]);
             }
             _ => {
                 let mut session = result.unwrap();
@@ -150,12 +177,12 @@ fn lifecycle_and_mixed_sample_types() {
                 session.start().unwrap();
                 session.start().unwrap();
                 assert_eq!(session.blocks(), 2);
-                assert_eq!(d.output, [[0.5, 0., -0.5, 0.], [0., 0.5, 0., -0.5]]);
-                unsafe { ((*d.cb).rate)(44100.) };
+                assert_eq!(driver.output, [[0.5, 0., -0.5, 0.], [0., 0.5, 0., -0.5]]);
+                unsafe { ((*driver.callbacks).rate)(44100.) };
                 assert!(session.reset_requested());
                 session.stop().unwrap();
                 drop(session);
-                assert_eq!(d.events, [3, 13, 9, 19, 18, 18, 7, 23, 8, 20, 2]);
+                assert_eq!(driver.events, [3, 13, 9, 19, 18, 18, 7, 23, 8, 20, 2]);
             }
         }
     }
@@ -166,6 +193,7 @@ fn lifecycle_and_mixed_sample_types() {
 fn overrun_uses_exact_period_and_keeps_counters() {
     use std::time::Duration;
     let mut timing = bridge::Timing::default();
+    // 256 frames at 48 kHz last 5333⅓ µs. A 1 ns overrun disappears in the UI counter.
     let period = Duration::from_secs_f64(256. / 48000.);
     timing.wdm_read = 24;
     timing.wdm_write = 35;
@@ -192,7 +220,8 @@ pub(crate) fn profile_fixture(tail: u8) -> Vec<u8> {
         .as_chunks_mut::<{ asio_link_core::oas::RECORD_SIZE }>()
         .0
     {
-        rack[0x8010..].fill(tail);
+        // Four header words and two 64×64 matrices of 32-bit route levels.
+        rack[asio_link_core::oas::METADATA..].fill(tail);
     }
     bytes
 }

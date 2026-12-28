@@ -35,7 +35,7 @@ fn with_stereo<const KIND: i32, R>(
     wdm: bool,
     run: impl FnOnce(&Standalone, &Device) -> R,
 ) -> R {
-    with_stereo_frames::<KIND, _>(width, usage, wdm, F, run)
+    with_stereo_frames::<KIND, _>(width, usage, wdm, BLOCK_FRAMES, run)
 }
 
 fn with_stereo_frames<const KIND: i32, R>(
@@ -47,8 +47,8 @@ fn with_stereo_frames<const KIND: i32, R>(
 ) -> R {
     let (table, device) = simulated_device(48000, frames);
     let mut table = Box::new(*table);
-    table[9] = stereo as Ptr;
-    table[18] = kind::<KIND> as Ptr;
+    table[asio_slot::GET_CHANNELS] = stereo as Ptr;
+    table[asio_slot::GET_CHANNEL_INFO] = kind::<KIND> as Ptr;
     let mut profile = routes(width);
     if wdm {
         for (group, bank) in [(1, 1), (2, 0), (3, 1)] {
@@ -65,9 +65,9 @@ fn with_stereo_frames<const KIND: i32, R>(
     }
     // The device, its table and both physical buffer halves outlive the stream.
     unsafe {
-        let d = &mut *device.get();
-        d.table = table.as_ptr();
-        for channel in &mut d.samples {
+        let driver = &mut *device.get();
+        driver.table = table.as_ptr();
+        for channel in &mut driver.samples {
             for samples in channel {
                 samples.get_mut().resize(frames * 2, 0.);
             }
@@ -89,9 +89,10 @@ fn with_stereo_frames<const KIND: i32, R>(
 }
 
 fn snapshot<const KIND: i32>(width: usize, usage: BufferUse, embedded: bool) -> Vec<u32> {
-    with_stereo::<KIND, _>(width, usage, true, |stream, d| {
+    with_stereo::<KIND, _>(width, usage, true, |stream, device| {
         let key = stream.add_daw(500).unwrap();
-        let mut daw = multi::Remote::reserve(key, width, F, 48000., &routes(width)).unwrap();
+        let mut daw =
+            multi::Remote::reserve(key, width, BLOCK_FRAMES, 48000., &routes(width)).unwrap();
         let render = |_: multi::Block, input: &[f64], out: &mut [f64]| {
             for (dst, src) in out.iter_mut().zip(input) {
                 *dst += *src * 0.25;
@@ -130,7 +131,7 @@ fn snapshot<const KIND: i32>(width: usize, usage: BufferUse, embedded: bool) -> 
             for (i, (tone, pass)) in modes.into_iter().enumerate() {
                 let half = i % 2;
                 stream.test_signal(tone, pass).unwrap();
-                INPUT.set(Some([123; F]));
+                INPUT.set(Some([123; BLOCK_FRAMES]));
                 CAPTURE.set(None);
                 unsafe {
                     let format = Format::from_asio(KIND).unwrap();
@@ -138,14 +139,21 @@ fn snapshot<const KIND: i32>(width: usize, usage: BufferUse, embedded: bool) -> 
                         format,
                         stride: format.width(),
                     };
-                    let input = &mut *d.samples[0][half].get();
-                    let raw =
-                        std::slice::from_raw_parts_mut(input.as_mut_ptr().cast(), F * codec.stride);
+                    let input = &mut *device.samples[0][half].get();
+                    let raw = std::slice::from_raw_parts_mut(
+                        input.as_mut_ptr().cast(),
+                        BLOCK_FRAMES * codec.stride,
+                    );
                     codec
-                        .encode(&[if half == 0 { -0. } else { -0.25 }; F], raw, 256, None)
+                        .encode(
+                            &[if half == 0 { -0. } else { -0.25 }; BLOCK_FRAMES],
+                            raw,
+                            256,
+                            None,
+                        )
                         .unwrap();
-                    ((*d.callback).switch)(half as i32, 1);
-                    for channel in &d.samples[N..N + 2] {
+                    ((*device.callback).switch)(half as i32, 1);
+                    for channel in &device.samples[BUS_WIDTH..BUS_WIDTH + 2] {
                         result.extend((&*channel[half].get()).iter().map(|x| x.to_bits()));
                     }
                 }
@@ -203,16 +211,18 @@ fn host_to_mix(embedded: bool) {
             }
         }
         let key = stream.add_daw(500).unwrap();
-        let mut daw = multi::Remote::reserve(key, N, F, 48000., &routes(N)).unwrap();
+        let mut daw =
+            multi::Remote::reserve(key, BUS_WIDTH, BLOCK_FRAMES, 48000., &routes(BUS_WIDTH))
+                .unwrap();
         // OUT 09/10 are outside the two hardware outputs. Test silence,
         // a crossfeed, then partial cancellation on the original side.
         const BLOCKS: usize = 6;
         let render = |step: usize, input: &[f64], out: &mut [f64]| {
             let side = step % 2;
-            let sample = input[(14 + side) * F];
+            let sample = input[(14 + side) * BLOCK_FRAMES];
             match step {
-                2 | 3 => out[(9 - side) * F] = 0.25 * sample,
-                4 | 5 => out[(8 + side) * F] = -0.25 * sample,
+                2 | 3 => out[(9 - side) * BLOCK_FRAMES] = 0.25 * sample,
+                4 | 5 => out[(8 + side) * BLOCK_FRAMES] = -0.25 * sample,
                 _ => {}
             }
         };
@@ -244,7 +254,7 @@ fn host_to_mix(embedded: bool) {
                 CAPTURE.set(None);
                 unsafe { ((*device.callback).switch)(side as i32, 1) };
                 let pcm = CAPTURE.take().unwrap();
-                let mut expected = [0.; N];
+                let mut expected = [0.; BUS_WIDTH];
                 expected[4 + side] = if step >= 4 { 0.75 } else { 1. };
                 if matches!(step, 2 | 3) {
                     expected[5 - side] = 0.25;
@@ -265,7 +275,7 @@ fn host_to_mix(embedded: bool) {
                     }
                 }
                 let activity = stream.poll().unwrap();
-                for (i, output) in device.samples[N..N + 2].iter().enumerate() {
+                for (i, output) in device.samples[BUS_WIDTH..BUS_WIDTH + 2].iter().enumerate() {
                     let samples = unsafe { &*output[side].get() };
                     assert!((samples[0] - speakers[i]).abs() < 0.0001);
                     assert!(samples[1..].iter().all(|&x| x == 0.));
@@ -282,7 +292,7 @@ fn host_to_mix(embedded: bool) {
                 );
             }
         });
-        SPEAKER.set(N);
+        SPEAKER.set(BUS_WIDTH);
         assert_eq!(stream.poll().unwrap().timing.missed, 0);
     });
 }
@@ -321,7 +331,7 @@ fn mono_to_stereo_device() {
                 (&mut *device.samples[0][0].get())[0] = 0.5;
                 ((*device.callback).switch)(0, 1);
                 for (i, sample) in expected.iter().enumerate() {
-                    assert_eq!((&*device.samples[N + i][0].get())[0], *sample);
+                    assert_eq!((&*device.samples[BUS_WIDTH + i][0].get())[0], *sample);
                 }
             }
             let report = stream.poll().unwrap();
@@ -353,15 +363,17 @@ fn switch_output_routes() {
             (&legacy, [0.25, -1.5]),
         ] {
             stream.update_from(profile).unwrap();
-            for h in 0..2 {
+            for half in 0..2 {
                 unsafe {
-                    (&mut *device.samples[0][h].get()).fill(0.25);
-                    (&mut *device.samples[1][h].get()).fill(-1.5);
-                    ((*device.callback).switch)(h as i32, 1);
+                    (&mut *device.samples[0][half].get()).fill(0.25);
+                    (&mut *device.samples[1][half].get()).fill(-1.5);
+                    ((*device.callback).switch)(half as i32, 1);
                     for (i, sample) in before_clip.into_iter().enumerate() {
-                        assert!((&*device.samples[N + i][h].get())[..F]
-                            .iter()
-                            .all(|v| v.to_bits() == sample.clamp(-1., 1.).to_bits()));
+                        assert!(
+                            (&*device.samples[BUS_WIDTH + i][half].get())[..BLOCK_FRAMES]
+                                .iter()
+                                .all(|v| v.to_bits() == sample.clamp(-1., 1.).to_bits())
+                        );
                     }
                 }
                 let report = stream.poll().unwrap();
@@ -387,18 +399,21 @@ fn summed_device_peaks() {
             .into_iter()
             .enumerate()
         {
-            let h = block % 2;
+            let half = block % 2;
             unsafe {
                 for (i, sample) in [input, -input].into_iter().enumerate() {
-                    let lane = &mut *device.samples[i][h].get();
+                    let lane = &mut *device.samples[i][half].get();
                     lane.fill(0.);
-                    lane[F / 2] = sample;
+                    lane[BLOCK_FRAMES / 2] = sample;
                 }
-                ((*device.callback).switch)(h as i32, 1);
+                ((*device.callback).switch)(half as i32, 1);
                 for (i, sample) in [input, -input].into_iter().enumerate() {
-                    let mut expected = [0.; F];
-                    expected[F / 2] = (2. * sample).clamp(-1., 1.);
-                    assert_eq!((&*device.samples[N + i][h].get())[..F], expected);
+                    let mut expected = [0.; BLOCK_FRAMES];
+                    expected[BLOCK_FRAMES / 2] = (2. * sample).clamp(-1., 1.);
+                    assert_eq!(
+                        (&*device.samples[BUS_WIDTH + i][half].get())[..BLOCK_FRAMES],
+                        expected
+                    );
                 }
             }
             let report = stream.poll().unwrap();
@@ -429,13 +444,15 @@ fn windows_roundtrip(embedded: bool, wdm: bool) {
                 route(WINDOWS_OUT, 0, 0, 14),
                 route(WINDOWS_OUT, 1, 1, 30),
             ],
-            F,
+            BLOCK_FRAMES,
             [0.25, -0.5],
         );
         let key = stream.add_daw(500).unwrap();
-        let mut daw = multi::Remote::reserve(key, N, F, 48000., &routes(N)).unwrap();
+        let mut daw =
+            multi::Remote::reserve(key, BUS_WIDTH, BLOCK_FRAMES, 48000., &routes(BUS_WIDTH))
+                .unwrap();
         let render = |_: multi::Block, input: &[f64], out: &mut [f64]| {
-            out[30 * F] = input[15 * F] * 0.5;
+            out[30 * BLOCK_FRAMES] = input[15 * BLOCK_FRAMES] * 0.5;
         };
         if embedded {
             assert!(daw.bind_embedded(move |b, input, out| {
@@ -461,13 +478,15 @@ fn windows_roundtrip(embedded: bool, wdm: bool) {
         };
         assert_eq!(peaks.inputs[0].peaks, [0.25, 0.5]);
         assert_eq!(peaks.outputs[0].peaks, [0.25, 0.25]);
-        let mut rejected = routes(N);
+        let mut rejected = routes(BUS_WIDTH);
         rejected.set_wdm_delay(2, 0, f64::NAN).unwrap();
         if wdm {
             assert!(stream.set_mix(&rejected, &Default::default()).is_err());
             assert!(stream.windows_status().inputs[0].online);
         }
-        stream.set_mix(&routes(N), &Default::default()).unwrap();
+        stream
+            .set_mix(&routes(BUS_WIDTH), &Default::default())
+            .unwrap();
         assert_eq!(stream.windows_status(), Default::default());
     });
 }
@@ -523,7 +542,7 @@ fn windows_stall_cannot_interrupt_the_daw() {
                         assert!(!stream.windows_status().inputs[0].online);
                         rack.online(true);
                     }
-                    let h = block % 2;
+                    let half = block % 2;
                     let expected: [[f64; FRAMES]; 2] = std::array::from_fn(|lane| {
                         std::array::from_fn(|n| {
                             let code = (1 + block * FRAMES + n) as f64 / 65536.;
@@ -538,13 +557,13 @@ fn windows_stall_cannot_interrupt_the_daw() {
                     // for at least FRAMES f32 samples. I24 uses three bytes.
                     unsafe {
                         for (i, samples) in expected.iter().enumerate() {
-                            let ptr = (*device.samples[i][h].get()).as_mut_ptr();
+                            let ptr = (*device.samples[i][half].get()).as_mut_ptr();
                             let bytes = std::slice::from_raw_parts_mut(ptr.cast(), FRAMES * 3);
                             codec.encode_device(samples, bytes).unwrap();
                         }
-                        ((*device.callback).switch)(h as i32, 1);
+                        ((*device.callback).switch)(half as i32, 1);
                         for (i, samples) in expected.iter().enumerate() {
-                            let ptr = (*device.samples[N + i][h].get()).as_ptr();
+                            let ptr = (*device.samples[BUS_WIDTH + i][half].get()).as_ptr();
                             let bytes = std::slice::from_raw_parts(ptr.cast(), FRAMES * 3);
                             let mut actual = [0.; FRAMES];
                             codec.decode(bytes, &mut actual, 256, false, None).unwrap();
@@ -616,7 +635,7 @@ fn output_route(bank: u8, row: u8, column: u8, level: i32) -> Route {
 #[ignore = "isolated physical output callback timing"]
 fn measure_output_routes() {
     fn measure(stream: &Standalone, device: &Device, physical: usize) {
-        let legacy = routes(N);
+        let legacy = routes(BUS_WIDTH);
         let mut direct = legacy.clone();
         direct.set(output_route(1, 0, 0, 256)).unwrap();
         let mut mixed = direct.clone();
@@ -641,7 +660,10 @@ fn measure_output_routes() {
             stream.update_from(&profile).unwrap();
             let block = |half| unsafe { ((*device.callback).switch)(half, 1) };
             block(0);
-            assert_eq!(unsafe { (&*device.samples[N + 1][0].get())[0] }, expected);
+            assert_eq!(
+                unsafe { (&*device.samples[BUS_WIDTH + 1][0].get())[0] },
+                expected
+            );
             let mut times = [0; 9];
             for time in &mut times {
                 let start = std::time::Instant::now();
@@ -654,12 +676,14 @@ fn measure_output_routes() {
             println!("outputs-{physical}-{name} {} ns/block", times[4]);
         }
     }
-    with_stereo::<19, _>(N, BufferUse::Mixer, false, |s, d| measure(s, d, 2));
-    let (_table, device) = simulated_device(48000, F);
+    with_stereo::<19, _>(BUS_WIDTH, BufferUse::Mixer, false, |stream, device| {
+        measure(stream, device, 2)
+    });
+    let (_table, device) = simulated_device(48000, BLOCK_FRAMES);
     unsafe {
-        let bridge = Bridge::new(device.get().cast(), routes(N), N).unwrap();
+        let bridge = Bridge::new(device.get().cast(), routes(BUS_WIDTH), BUS_WIDTH).unwrap();
         let stream = Standalone::open(bridge, null_mut()).unwrap();
-        measure(&stream, &*device.get(), N);
+        measure(&stream, &*device.get(), BUS_WIDTH);
     }
 }
 
@@ -668,12 +692,12 @@ fn measure_output_routes() {
 fn measure_desktop_mixer() {
     for width in [2, 32, 64] {
         for usage in [BufferUse::Client, BufferUse::Mixer] {
-            with_stereo::<18, _>(width, usage, false, |_, d| {
+            with_stereo::<18, _>(width, usage, false, |_, device| {
                 let mut times = [0; 9];
                 for time in &mut times {
                     let start = std::time::Instant::now();
                     for i in 0..256 {
-                        unsafe { ((*d.callback).switch)(i % 2, 1) }
+                        unsafe { ((*device.callback).switch)(i % 2, 1) }
                     }
                     *time = start.elapsed().as_nanos() / 256;
                 }

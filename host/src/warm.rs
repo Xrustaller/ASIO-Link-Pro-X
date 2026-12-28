@@ -24,6 +24,7 @@ pub struct Endpoint {
     id: String,
     slot: Option<usize>,
 }
+
 impl Endpoint {
     // The label may change while the confirmation dialog is open. If a
     // wave slot was known at selection, require it again before activation.
@@ -31,6 +32,7 @@ impl Endpoint {
         self.id == id && is_vad_adapter(adapter) && self.slot.is_none_or(|n| slot == Some(n))
     }
 }
+
 const KS_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x233164c8_1b2c_4c7d_bc68_b671687a2567),
     pid: 1,
@@ -42,47 +44,55 @@ pub(crate) const ADAPTER: PROPERTYKEY = PROPERTYKEY {
 /// Zero-based ASIOVADPRO slot. Disabled endpoints leave holes in the numbering.
 pub fn wave_index(path: &str) -> Option<usize> {
     let leaf = path.rsplit('\\').next()?.to_ascii_lowercase();
-    let n = leaf.strip_prefix("wave")?.parse::<usize>().ok()?;
-    (1..=16).contains(&n).then(|| n - 1)
+    let index = leaf.strip_prefix("wave")?.parse::<usize>().ok()?;
+    (1..=16).contains(&index).then(|| index - 1)
 }
+
 pub(crate) unsafe fn property(
     store: &IPropertyStore,
     key: &PROPERTYKEY,
 ) -> windows::core::Result<String> {
-    let mut v = store.GetValue(key)?;
-    let p = PropVariantToStringAlloc(&v);
-    let _ = PropVariantClear(&mut v);
-    let p = p?;
-    let name = p.to_string();
-    CoTaskMemFree(Some(p.0.cast()));
+    let mut value = store.GetValue(key)?;
+    let text = PropVariantToStringAlloc(&value);
+    let _ = PropVariantClear(&mut value);
+    let text = text?;
+    let name = text.to_string();
+    CoTaskMemFree(Some(text.0.cast()));
     Ok(name?)
 }
+
 pub(crate) fn is_vad_adapter(name: &str) -> bool {
     name.eq_ignore_ascii_case("ASIOVADPRO Driver")
 }
-pub(crate) unsafe fn device_id(d: &IMMDevice) -> windows::core::Result<String> {
-    let p = d.GetId()?;
-    let id = p.to_string();
-    CoTaskMemFree(Some(p.0.cast()));
+
+pub(crate) unsafe fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
+    let raw_id = device.GetId()?;
+    let id = raw_id.to_string();
+    CoTaskMemFree(Some(raw_id.0.cast()));
     Ok(id?)
 }
+
 unsafe fn device_slot(store: &IPropertyStore) -> Option<usize> {
     property(store, &KS_PATH)
         .ok()
         .and_then(|path| wave_index(&path))
 }
+
 /// # Safety
 /// Caller has initialized COM on this thread.
 pub unsafe fn list() -> windows::core::Result<Vec<Endpoint>> {
     enumerate(eRender)
 }
+
 unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let devices = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let devices = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
     let mut choices = Vec::new();
     for i in 0..devices.GetCount()? {
-        let Ok(d) = devices.Item(i) else { continue };
-        let Ok(store) = d.OpenPropertyStore(STGM_READ) else {
+        let Ok(device) = devices.Item(i) else {
+            continue;
+        };
+        let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
             continue;
         };
         if !property(&store, &ADAPTER).is_ok_and(|s| is_vad_adapter(&s)) {
@@ -91,11 +101,12 @@ unsafe fn enumerate(flow: EDataFlow) -> windows::core::Result<Vec<Endpoint>> {
         let slot = device_slot(&store);
         let name =
             property(&store, &PKEY_Device_FriendlyName).unwrap_or_else(|_| "ASIOVADPRO".into());
-        let Ok(id) = device_id(&d) else { continue };
+        let Ok(id) = device_id(&device) else { continue };
         choices.push(Endpoint { name, id, slot });
     }
     Ok(choices)
 }
+
 struct State {
     stop: AtomicBool,
     started: AtomicBool,
@@ -175,22 +186,26 @@ impl<'a> Wake<'a> {
 fn enough_frames(frames: u32, rate: u32) -> bool {
     rate != 0 && frames >= rate.div_ceil(10)
 }
+
 pub struct KeepOpen {
     id: String,
     pub name: String,
     state: Arc<State>,
     worker: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
+
 impl KeepOpen {
     /// Blocking compatibility entry point. Desktop uses start_async instead.
     pub fn start(endpoint: Endpoint) -> Result<Self, String> {
         Self::launch(endpoint, true)
     }
+
     /// Returns as soon as the worker exists. Inspect starting() and poll()
     /// on the control thread, including while a stop is pending.
     pub fn start_async(endpoint: Endpoint) -> Result<Self, String> {
         Self::launch(endpoint, false)
     }
+
     fn launch(endpoint: Endpoint, wait: bool) -> Result<Self, String> {
         Self::spawn(endpoint, wait, |endpoint, state, ready| unsafe {
             if state.stop.load(Ordering::Acquire) {
@@ -204,6 +219,7 @@ impl KeepOpen {
             result.map_err(|e| e.to_string())
         })
     }
+
     fn spawn(
         endpoint: Endpoint,
         wait: bool,
@@ -235,30 +251,39 @@ impl KeepOpen {
         }
         Ok(session)
     }
-    pub fn matches(&self, d: &Endpoint) -> bool {
-        self.id == d.id
+
+    pub fn matches(&self, endpoint: &Endpoint) -> bool {
+        self.id == endpoint.id
     }
+
     pub fn id(&self) -> &str {
         &self.id
     }
+
     pub fn starting(&self) -> bool {
         !self.state.started.load(Ordering::Acquire) && !self.stopping()
     }
+
     pub fn stopping(&self) -> bool {
         self.state.stop.load(Ordering::Acquire)
     }
+
     pub fn request_stop(&self) {
         self.state.request_stop();
     }
+
     pub fn empty(&self) -> u64 {
         self.state.empty.load(Ordering::Acquire)
     }
+
     pub fn failed(&self) -> bool {
         !self.stopping() && self.is_finished()
     }
+
     pub fn is_finished(&self) -> bool {
         self.worker.as_ref().is_none_or(|w| w.is_finished())
     }
+
     /// Reap a completed worker once. Never wait for activation, Stop or COM release.
     pub fn poll(&mut self) -> Option<Result<(), String>> {
         if !self.worker.as_ref()?.is_finished() {
@@ -272,6 +297,7 @@ impl KeepOpen {
             result
         })
     }
+
     pub fn close(&mut self) -> Result<(), String> {
         self.request_stop();
         if let Some(w) = self.worker.take() {
@@ -280,17 +306,19 @@ impl KeepOpen {
         Ok(())
     }
 }
+
 impl Drop for KeepOpen {
     fn drop(&mut self) {
         let _ = self.close();
     }
 }
+
 unsafe fn pump(endpoint: &Endpoint, state: &State, ready: &dyn Fn()) -> windows::core::Result<()> {
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let d = en.GetDevice(&HSTRING::from(&endpoint.id))?;
-    let store = d.OpenPropertyStore(STGM_READ)?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let device = enumerator.GetDevice(&HSTRING::from(&endpoint.id))?;
+    let store = device.OpenPropertyStore(STGM_READ)?;
     if !endpoint.matches_output(
-        &device_id(&d)?,
+        &device_id(&device)?,
         &property(&store, &ADAPTER)?,
         device_slot(&store),
     ) {
@@ -304,7 +332,9 @@ unsafe fn pump(endpoint: &Endpoint, state: &State, ready: &dyn Fn()) -> windows:
     if state.stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let result = audio.as_ref().and_then(|e| open(&d, Some(e), state).ok());
+    let result = audio
+        .as_ref()
+        .and_then(|e| open(&device, Some(e), state).ok());
     let mut wake = Wake::new(if result.is_some() {
         audio.as_ref()
     } else {
@@ -313,7 +343,7 @@ unsafe fn pump(endpoint: &Endpoint, state: &State, ready: &dyn Fn()) -> windows:
     let (client, sink, frames, rate) = match result {
         Some(active) => active,
         None if state.stop.load(Ordering::Acquire) => return Ok(()),
-        None => match open(&d, None, state) {
+        None => match open(&device, None, state) {
             Err(_) if state.stop.load(Ordering::Acquire) => return Ok(()),
             result => result?,
         },
@@ -335,33 +365,33 @@ unsafe fn pump(endpoint: &Endpoint, state: &State, ready: &dyn Fn()) -> windows:
 }
 
 unsafe fn open(
-    d: &IMMDevice,
+    device: &IMMDevice,
     audio: Option<&OwnedHandle>,
     state: &State,
 ) -> windows::core::Result<(IAudioClient, IAudioRenderClient, u32, u32)> {
-    let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     if state.stop.load(Ordering::Acquire) {
         return Err(windows::core::Error::from(
             windows::Win32::Foundation::E_ABORT,
         ));
     }
-    let fmt = client.GetMixFormat()?;
-    let rate = (*fmt).nSamplesPerSec;
+    let mix_format = client.GetMixFormat()?;
+    let rate = (*mix_format).nSamplesPerSec;
     // Shared event mode requires a zero requested duration and period.
     let (flags, duration) = if audio.is_some() {
         (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0)
     } else {
-        (0, 1_000_000)
+        (0, 1_000_000) // 100 ms in the 100 ns units used by IAudioClient
     };
     let init = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_NOPERSIST | flags,
         duration,
         0,
-        fmt,
+        mix_format,
         None,
     );
-    CoTaskMemFree(Some(fmt.cast()));
+    CoTaskMemFree(Some(mix_format.cast()));
     init?;
     if let Some(e) = audio {
         client.SetEventHandle(HANDLE(e.as_raw_handle()))?;
@@ -382,10 +412,10 @@ unsafe fn open(
     Ok((client, sink, frames, rate))
 }
 
-unsafe fn fill(sink: &IAudioRenderClient, n: u32) -> windows::core::Result<()> {
-    if n > 0 {
-        sink.GetBuffer(n)?;
-        sink.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+unsafe fn fill(sink: &IAudioRenderClient, frames: u32) -> windows::core::Result<()> {
+    if frames > 0 {
+        sink.GetBuffer(frames)?;
+        sink.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
     }
     Ok(())
 }
@@ -503,9 +533,9 @@ mod tests {
                 for _ in 0..200 {
                     thread::sleep(Duration::from_millis(10));
                     if mode == "event" {
-                        for (_, e, _) in &sessions {
+                        for (_, audio_event, _) in &sessions {
                             unsafe {
-                                SetEvent(HANDLE(e.as_raw_handle())).unwrap();
+                                SetEvent(HANDLE(audio_event.as_raw_handle())).unwrap();
                             }
                         }
                     }
@@ -515,16 +545,17 @@ mod tests {
                     s.request_stop();
                 }
                 let (mut calls, mut cpu, mut empty) = (0, 0, 0);
-                for (_, _, w) in sessions {
-                    let (n, c, e) = w.join().unwrap();
-                    calls += n;
-                    cpu += c;
-                    empty += e;
+                for (_, _, worker) in sessions {
+                    let (wakes, cycles, underruns) = worker.join().unwrap();
+                    calls += wakes;
+                    cpu += cycles;
+                    empty += underruns;
                 }
                 println!("WARM {count} {mode} {:.1} wakes/s, {:.2} Mcycles/s, {empty} simulated underruns",calls as f64/elapsed, cpu as f64/elapsed/1e6);
             }
         }
     }
+
     fn endpoint(id: &str) -> Endpoint {
         Endpoint {
             name: "ASIOVADPRO".into(),
@@ -532,6 +563,7 @@ mod tests {
             slot: None,
         }
     }
+
     #[test]
     fn renamed_output_keeps_its_identity_but_replacements_are_rejected() {
         let mut selected = endpoint("render-15");
@@ -553,6 +585,7 @@ mod tests {
         assert!(!selected.matches_output("render", "", None));
         assert!(!selected.matches_output("other", "ASIOVADPRO Driver", None));
     }
+
     #[test]
     #[ignore = "read-only check of the local Windows endpoint properties"]
     fn inspect_active_slots() {
@@ -572,6 +605,7 @@ mod tests {
             CoUninitialize();
         }
     }
+
     #[test]
     fn slow_activation_and_stop_do_not_block_the_owner() {
         let timeout = Duration::from_secs(3);
@@ -583,16 +617,16 @@ mod tests {
         for id in ["one", "two"] {
             let (done, closing) = sync_channel(1);
             let stopped = stopped.clone();
-            let mut w = KeepOpen::spawn(endpoint(id), false, move |_, s, ready| {
+            let mut worker = KeepOpen::spawn(endpoint(id), false, move |_, state, ready| {
                 ready();
-                while Wake::new(None).wait(s).unwrap() {}
+                while Wake::new(None).wait(state).unwrap() {}
                 stopped.send(()).unwrap();
                 closing.recv_timeout(timeout).unwrap();
                 Ok(())
             })
             .unwrap();
-            assert!(w.poll().is_none());
-            outputs.push(w);
+            assert!(worker.poll().is_none());
+            outputs.push(worker);
             releases.push(done);
         }
         let mut slow = KeepOpen::spawn(endpoint("slow"), false, move |_, state, ready| {
@@ -609,31 +643,31 @@ mod tests {
         assert!(slow.starting() && slow.poll().is_none());
         slow.request_stop();
         assert!(slow.stopping() && !slow.starting() && slow.poll().is_none());
-        for w in &outputs {
-            w.request_stop();
+        for worker in &outputs {
+            worker.request_stop();
         }
         // Both workers have reached their delayed Stop before either is joined.
         for _ in 0..2 {
             cancelled.recv_timeout(timeout).unwrap();
         }
-        for w in &mut outputs {
-            assert!(w.poll().is_none());
+        for worker in &mut outputs {
+            assert!(worker.poll().is_none());
         }
         for finish in releases {
             finish.send(()).unwrap();
         }
         release.send(()).unwrap();
         outputs.push(slow);
-        for w in &mut outputs {
-            assert_eq!(poll_finished(w), Ok(()));
-            assert!(w.poll().is_none());
+        for worker in &mut outputs {
+            assert_eq!(poll_finished(worker), Ok(()));
+            assert!(worker.poll().is_none());
         }
     }
 
-    fn poll_finished(w: &mut KeepOpen) -> Result<(), String> {
+    fn poll_finished(worker: &mut KeepOpen) -> Result<(), String> {
         let start = std::time::Instant::now();
         loop {
-            if let Some(result) = w.poll() {
+            if let Some(result) = worker.poll() {
                 return result;
             }
             assert!(start.elapsed() < Duration::from_secs(3));
@@ -648,18 +682,18 @@ mod tests {
         assert_eq!(poll_finished(&mut failed), Err("activate".into()));
         assert!(failed.poll().is_none());
         let (tx, rx) = sync_channel(1);
-        let mut w = KeepOpen::spawn(endpoint("stop"), false, move |_, s, ready| {
+        let mut worker = KeepOpen::spawn(endpoint("stop"), false, move |_, state, ready| {
             ready();
             tx.send(()).unwrap();
-            while Wake::new(None).wait(s).unwrap() {}
+            while Wake::new(None).wait(state).unwrap() {}
             Err("stop".into())
         })
         .unwrap();
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(!w.starting() && !w.stopping());
-        w.request_stop();
-        assert_eq!(poll_finished(&mut w), Err("stop".into()));
-        assert!(w.poll().is_none());
+        assert!(!worker.starting() && !worker.stopping());
+        worker.request_stop();
+        assert_eq!(poll_finished(&mut worker), Err("stop".into()));
+        assert!(worker.poll().is_none());
     }
 
     #[test]
@@ -674,17 +708,17 @@ mod tests {
             })
             .unwrap()
         };
-        let mut a = start("one");
-        let b = start("two");
-        assert!(a.matches(&endpoint("one")) && !a.matches(&endpoint("two")));
+        let mut first = start("one");
+        let second = start("two");
+        assert!(first.matches(&endpoint("one")) && !first.matches(&endpoint("two")));
         assert!(
             KeepOpen::spawn(endpoint("bad"), true, |_, _, _| Err("unavailable".into())).is_err()
         );
-        a.close().unwrap();
-        a.close().unwrap();
-        assert!(!b.failed() && !b.state.stop.load(Ordering::Acquire));
-        let state = b.state.clone();
-        drop(b);
+        first.close().unwrap();
+        first.close().unwrap();
+        assert!(!second.failed() && !second.state.stop.load(Ordering::Acquire));
+        let state = second.state.clone();
+        drop(second);
         assert!(state.stop.load(Ordering::Acquire));
     }
 }

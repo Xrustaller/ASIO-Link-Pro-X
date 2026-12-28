@@ -21,38 +21,47 @@ fn profile(routes: usize) -> Profile {
 
 #[test]
 fn sparse_and_mixed_routes_match_full_matrices() {
-    let mut p = profile(2);
+    let mut routing = profile(2);
     for (group, bank, row, column) in [(4, 1, 1, 43), (5, 0, 45, 2), (5, 1, 45, 10), (5, 1, 0, 6)] {
-        p.set(Route {
-            group,
-            bank,
-            row,
-            column,
-            level: 128,
-        })
-        .unwrap();
+        routing
+            .set(Route {
+                group,
+                bank,
+                row,
+                column,
+                level: 128,
+            })
+            .unwrap();
     }
-    let mut l = Loop::new(&p, 17).unwrap();
+    let mut looper = Loop::new(&routing, 17).unwrap();
     let mut host = vec![-0.; 17 * 64];
     let mut driver = vec![0.5; 17 * 64];
-    l.last.fill(0.75);
-    let mut tmp = vec![0.; l.last.len()];
+    looper.last.fill(0.75);
+    let mut rendered = vec![0.; looper.last.len()];
     let mut reference = [host.clone(), driver.clone()];
-    for (m, dst) in l.plan.0[..2].iter().zip(&mut reference) {
-        m.render(17, &l.last, &mut tmp).unwrap();
-        for (x, y) in dst.iter_mut().zip(&tmp) {
+    for (matrix, dst) in looper.plan.inputs.iter().zip(&mut reference) {
+        matrix.render(17, &looper.last, &mut rendered).unwrap();
+        for (x, y) in dst.iter_mut().zip(&rendered) {
             *x += *y;
         }
     }
-    l.mix(17, &mut host, &mut driver);
+    looper.mix(17, &mut host, &mut driver);
     for (actual, expected) in host.iter().chain(&driver).zip(reference.iter().flatten()) {
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
-    let mut expected = vec![0.; l.last.len()];
-    l.plan.0[2].render(17, &host, &mut expected).unwrap();
-    l.plan.0[3].render(17, &driver, &mut tmp).unwrap();
-    l.render(17, &host, &driver);
-    for (actual, (a, b)) in l.last.iter().zip(expected.into_iter().zip(tmp)) {
+    let mut expected = vec![0.; looper.last.len()];
+    looper
+        .plan
+        .from_host_in
+        .render(17, &host, &mut expected)
+        .unwrap();
+    looper
+        .plan
+        .from_host_out
+        .render(17, &driver, &mut rendered)
+        .unwrap();
+    looper.render(17, &host, &driver);
+    for (actual, (a, b)) in looper.last.iter().zip(expected.into_iter().zip(rendered)) {
         assert_eq!(actual.to_bits(), (a + b).to_bits());
     }
 }
@@ -98,9 +107,9 @@ fn delayed_return_and_remote_contribution_survive_empty_banks() {
 fn measure_looper() {
     use std::hint::black_box;
     for routes in [0, 2, 64] {
-        let p = profile(routes);
-        let mut ports = Ports::new(Plan::new(&p).unwrap(), 256, 64).unwrap();
-        ports.looping = Some(Loop::new(&p, 256).unwrap());
+        let routing = profile(routes);
+        let mut ports = Ports::new(Plan::new(&routing).unwrap(), 256, 64).unwrap();
+        ports.looping = Some(Loop::new(&routing, 256).unwrap());
         let mut host = vec![0.25; 256 * 64];
         let mut driver = vec![0.125; host.len()];
         let mut ns = [0; 9];

@@ -1,13 +1,15 @@
 use super::*;
 pub(super) unsafe fn discard(win: HWND) -> bool {
-    !app(|a| a.dirty()) || confirm(win, asio_link_host::tr!(CONTINUE_WITHOUT_SAVING_CHANGES))
+    !app(|model| model.dirty())
+        || confirm(win, asio_link_host::tr!(CONTINUE_WITHOUT_SAVING_CHANGES))
 }
+
 pub(super) unsafe fn file(win: HWND, mode: Action) {
     let save = mode != Action::Open;
     if mode != Action::SaveAs && !discard(win) {
         return;
     }
-    let mut buf = vec![0u16; 32768];
+    let mut path_buffer = vec![0u16; PATH_BUFFER_UNITS];
     let filter: Vec<_> = if mode == Action::Create {
         asio_link_host::tr!(FILTER_OAS_ONLY)
     } else if save {
@@ -29,8 +31,8 @@ pub(super) unsafe fn file(win: HWND, mode: Action) {
         hwndOwner: win,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
+        lpstrFile: PWSTR(path_buffer.as_mut_ptr()),
+        nMaxFile: path_buffer.len() as u32,
         Flags: OFN_EXPLORER
             | OFN_NOCHANGEDIR
             | OFN_PATHMUSTEXIST
@@ -51,106 +53,114 @@ pub(super) unsafe fn file(win: HWND, mode: Action) {
     if !ok.as_bool() {
         return;
     }
-    let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
-    let mut path = PathBuf::from(OsString::from_wide(&buf[..n]));
+    let length = path_buffer
+        .iter()
+        .position(|&x| x == 0)
+        .unwrap_or(path_buffer.len());
+    let mut path = PathBuf::from(OsString::from_wide(&path_buffer[..length]));
     if save && path.extension().is_none() {
+        // Win32 filter indices start at one. ALP is the second Save As format.
         path.set_extension(if dialog.nFilterIndex == 2 {
             "ALP"
         } else {
             "OAS"
         });
     }
-    if let Err(e) = app(|a| {
+    if let Err(e) = app(|model| {
         match mode {
-            Action::Create => a.create_profile(&path),
-            Action::SaveAs => a.save_copy(&path),
-            _ => a.load(&path),
+            Action::Create => model.create_profile(&path),
+            Action::SaveAs => model.save_copy(&path),
+            _ => model.load(&path),
         }
         .map(|_| {
-            profiles::remember(a);
-            daw::saved(a);
+            profiles::remember(model);
+            daw::saved(model);
         })
     }) {
         alert(win, &e)
     }
 }
+
 use theme::popup as menu;
 pub(super) unsafe fn action(win: HWND, act: Action) {
     use Action::*;
-    if app(|a| a.switching || (a.live.is_some() && matches!(act, Create | Source))) {
+    if app(|model| model.switching || (model.live.is_some() && matches!(act, Create | Source))) {
         return;
     }
     match act {
         ResetNetwork | ResetAsio | Devices | Record | Net(_) => devices::handle(win, act),
-        Flow => app(|a| {
-            a.flow = !a.flow;
-            a.hover_pin = None;
+        Flow => app(|model| {
+            model.flow = !model.flow;
+            model.hover_pin = None;
         }),
         Audio => live::toggle(win),
         Tool => tool::show(win),
         Update => updates::open(win),
         Rack(id) => {
-            if let Err(e) = app(|a| a.show_pair(id)) {
+            if let Err(e) = app(|model| model.show_pair(id)) {
                 alert(win, &e)
             }
         }
         Profiles => profiles::choose(win),
         Open | Create | SaveAs => file(win, act),
         Save => {
-            if app(|a| a.path.is_none()) {
+            if app(|model| model.path.is_none()) {
                 file(win, SaveAs)
-            } else if app(|a| a.dirty())
+            } else if app(|model| model.dirty())
                 && confirm(
                     win,
-                    &app(|a| asio_link_host::local_format!(FMT_SAVE_CHANGES_TO, a.label())),
+                    &app(|model| asio_link_host::local_format!(FMT_SAVE_CHANGES_TO, model.label())),
                 )
             {
-                if let Err(e) = app(|a| a.save_current().map(|_| daw::saved(a))) {
+                if let Err(e) = app(|model| model.save_current().map(|_| daw::saved(model))) {
                     alert(win, &e)
                 }
             }
         }
-        Undo => app(|a| a.undo()),
-        Delete => app(|a| a.edit(-1)),
+        Undo => app(|model| model.undo()),
+        Delete => app(|model| model.edit(asio_link_core::oas::DISCONNECTED)),
         List => {
-            let (routes, names): (Vec<_>, Vec<_>) = app(|a| {
-                a.available_routes()
-                    .map(|r| (r, route_text(r, a.rack, a.wdm_width())))
+            let (routes, names): (Vec<_>, Vec<_>) = app(|model| {
+                model
+                    .available_routes()
+                    .map(|route| (route, route_text(route, model.rack, model.wdm_width())))
                     .unzip()
             });
             if let Some(i) = menu(win, names) {
-                app(|a| {
-                    a.selected = Some(routes[i]);
+                app(|model| {
+                    model.selected = Some(routes[i]);
                 })
             }
         }
         Source => {
-            let width = app(|a| a.wdm_width());
-            let mut labels = TEST_SOURCES.map(|g| name(g, 4).to_owned()).to_vec();
+            let width = app(|model| model.wdm_width());
+            let mut labels = TEST_SOURCES
+                .map(|group| name(group, NETWORK_TAB).to_owned())
+                .to_vec();
             labels.push(asio_link_host::tr!(DISABLE_TEST).into());
-            if let Some(i) = menu(win, labels) {
-                let n = if i == TEST_SOURCES.len() {
+            if let Some(bank) = menu(win, labels) {
+                let source = if bank == TEST_SOURCES.len() {
                     None
-                } else if let Some(j) = menu(
+                } else if let Some(channel) = menu(
                     win,
-                    (0..32)
-                        .map(|n| src_label(Some(i * 32 + n), width))
+                    (0..PROBE_CHANNELS)
+                        .map(|source| src_label(Some(bank * PROBE_CHANNELS + source), width))
                         .collect(),
                 ) {
-                    Some(i * 32 + j)
+                    Some(bank * PROBE_CHANNELS + channel)
                 } else {
                     return;
                 };
-                app(|a| {
-                    a.note.clear();
-                    a.source = n;
-                    a.measure()
+                app(|model| {
+                    model.note.clear();
+                    model.source = source;
+                    model.measure()
                 })
             }
         }
-        Delay(4, _) => (),
+        Delay(AUX_IN, _) => (),
         Master(_) | Gain | Delay(..) => parameter::ask(win, act),
-        Map(g, k) => {
+        Map(group, bank) => {
             if let Some(i) = menu(
                 win,
                 vec![
@@ -159,25 +169,26 @@ pub(super) unsafe fn action(win: HWND, act: Action) {
                 ],
             ) {
                 if i == 0 || confirm(win, asio_link_host::tr!(CLEAR_ALL_ROUTES_IN_THIS_BANK)) {
-                    app(|a| a.map(g, k, i == 1))
+                    app(|model| model.map(group, bank, i == 1))
                 }
             }
         }
     }
     let _ = InvalidateRect(Some(win), None, false);
 }
+
 pub(super) unsafe fn close_window(win: HWND) -> bool {
-    if app(|a| a.dirty()) && !confirm(win, asio_link_host::tr!(EXIT_WITHOUT_SAVING)) {
+    if app(|model| model.dirty()) && !confirm(win, asio_link_host::tr!(EXIT_WITHOUT_SAVING)) {
         return false;
     }
-    if app(|a| a.live.is_some()) {
+    if app(|model| model.live.is_some()) {
         live::stop(win)
     }
     tool::close();
-    if app(|a| {
-        if let Some(pending) = &mut a.finalizing {
+    if app(|model| {
+        if let Some(pending) = &mut model.finalizing {
             pending.closing = true;
-            a.switching = true;
+            model.switching = true;
             true
         } else {
             false

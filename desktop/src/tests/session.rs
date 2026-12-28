@@ -1,33 +1,34 @@
 use super::*;
-pub(super) unsafe fn exercise_session(win: HWND) {
-    let tmp = std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
-    app(|a| {
-        let live = a.live.as_mut().unwrap();
-        live.jobs[0] = Some(live.stream().record(&tmp).unwrap());
-        assert_eq!(recording(a), Recording::Active);
+pub(super) unsafe fn exercise_session(window: HWND) {
+    let temp_path =
+        std::env::temp_dir().join(format!("{:?}.flac", windows::core::GUID::new().unwrap()));
+    app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
+        live.jobs[crate::live::RECORDING_JOB] = Some(live.stream().record(&temp_path).unwrap());
+        assert_eq!(recording(mixer), Recording::Active);
     });
     if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
-        preview(win, PathBuf::from(path).with_file_name("recording.bmp"));
+        preview(window, PathBuf::from(path).with_file_name("recording.bmp"));
     }
-    app(|a| {
-        let live = a.live.as_mut().unwrap();
+    app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
         live.recover = true;
         assert!(!live.can_recover());
         live.recover = false;
         live.pulse(32);
         live.pulse(33);
     });
-    action(win, Action::Record);
-    wait_flac(win);
-    app(|a| {
-        assert_eq!(recording(a), Recording::Idle);
-        let live = a.live.as_mut().unwrap();
-        let bytes = std::fs::read(&tmp).unwrap();
+    action(window, Action::Record);
+    wait_flac(window);
+    app(|mixer| {
+        assert_eq!(recording(mixer), Recording::Idle);
+        let live = mixer.live.as_mut().unwrap();
+        let bytes = std::fs::read(&temp_path).unwrap();
         assert_eq!(
             u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & 0xfffffffff,
             512
         );
-        std::fs::remove_file(tmp).unwrap();
+        std::fs::remove_file(temp_path).unwrap();
         if let Some(exe) = std::env::var_os("ASIO_TEST_CLIENT_EXE") {
             use asio_link_host::invite::Invite;
             let key = live.stream().add_peer(5).unwrap();
@@ -36,7 +37,8 @@ pub(super) unsafe fn exercise_session(win: HWND) {
                 rate: 48000.,
                 frames: 256,
                 channels: 32,
-                profile: asio_link_core::oas::Document::parse(a.profile.bytes().to_vec()).unwrap(),
+                profile: asio_link_core::oas::Document::parse(mixer.profile.bytes().to_vec())
+                    .unwrap(),
             };
             let ticket = invite.publish(std::path::Path::new(&exe)).unwrap();
             assert!(invite.publish(std::path::Path::new(&exe)).is_err());
@@ -128,41 +130,46 @@ pub(super) unsafe fn exercise_session(win: HWND) {
             // 0.5 and the client 0.25, then both see exactly one block of 0.75.
             use asio_link_core::oas::{Document, Route};
             let key = live.stream().add_peer(500).unwrap();
-            let mut host = a.profile.clone();
-            let mut peer = a.profile.clone();
-            for (p, send, receive, level) in [(&mut host, 0, 9, 128), (&mut peer, 1, 10, 256)] {
-                p.set(Route {
-                    group: 5,
-                    bank: 1,
-                    row: 63,
-                    column: send,
-                    level,
-                })
-                .unwrap();
-                p.set(Route {
-                    group: 4,
-                    bank: 0,
-                    row: 63,
-                    column: receive,
-                    level: 256,
-                })
-                .unwrap();
+            let mut host = mixer.profile.clone();
+            let mut peer = mixer.profile.clone();
+            for (profile, send, receive, level) in [(&mut host, 0, 9, 128), (&mut peer, 1, 10, 256)]
+            {
+                profile
+                    .set(Route {
+                        group: AUX_OUT,
+                        bank: 1,
+                        row: 63,
+                        column: send,
+                        level,
+                    })
+                    .unwrap();
+                profile
+                    .set(Route {
+                        group: AUX_IN,
+                        bank: 0,
+                        row: 63,
+                        column: receive,
+                        level: 256,
+                    })
+                    .unwrap();
             }
-            let mut bytes = a.profile.bytes().to_vec();
+            let mut bytes = mixer.profile.bytes().to_vec();
             for block in bytes.as_chunks_mut::<{ SIZE }>().0.iter_mut() {
-                block[16..0x8010].fill(255);
+                // Fill both banks with disconnected (-1) cells and retain the metadata.
+                block[16..asio_link_core::oas::METADATA].fill(0xff);
             }
-            for g in [4u32, 5] {
+            for group in [AUX_IN, AUX_OUT] {
                 let start = peer
                     .bytes()
                     .as_chunks::<{ SIZE }>()
                     .0
                     .iter()
-                    .position(|b| b[8] == g as u8)
+                    .position(|record| record[8] == group as u8)
                     .unwrap()
                     * SIZE;
                 let mut block = peer.bytes()[start..start + SIZE].to_vec();
-                block[8..12].copy_from_slice(&(g + 2).to_le_bytes());
+                // The LOOPER pair follows the NETWORK pair in the OAS ID space.
+                block[8..12].copy_from_slice(&(group + 2).to_le_bytes());
                 bytes.extend(block);
             }
             let ticket = Invite {
@@ -202,34 +209,37 @@ pub(super) unsafe fn exercise_session(win: HWND) {
             live.stream().remove_peer(key).unwrap();
             live.stream().looper(None).unwrap();
         }
-        let mut aux = a.profile.clone();
+        let mut auxiliary_profile = mixer.profile.clone();
         for (group, bank, column) in [(5, 1, 0), (4, 0, 9)] {
-            aux.set(asio_link_core::oas::Route {
-                group,
-                bank,
-                row: 0,
-                column,
-                level: 256,
-            })
-            .unwrap()
+            auxiliary_profile
+                .set(asio_link_core::oas::Route {
+                    group,
+                    bank,
+                    row: 0,
+                    column,
+                    level: 256,
+                })
+                .unwrap()
         }
-        live.stream().looper(Some(&aux)).unwrap();
+        live.stream().looper(Some(&auxiliary_profile)).unwrap();
         assert_eq!(live.pulse(32)[9], 0.);
         assert_eq!(live.mock().silence().unwrap()[9], 1.);
         assert_eq!(live.mock().silence().unwrap()[9], 0.);
-        let m = live.stream().poll().unwrap();
-        assert_eq!(m.aux_peaks[0].0[0], 1.);
-        assert_eq!(m.aux_peaks[1].0[0], 1.);
+        let activity = live.stream().poll().unwrap();
+        assert_eq!(activity.aux_peaks[0].0[0], 1.);
+        assert_eq!(activity.aux_peaks[1].0[0], 1.);
         live.stream().looper(None).unwrap();
         for (rate, sync, threshold) in [(48000, false, 0.999), (44100, true, 0.5)] {
-            live.stream().secondary(Some(&aux)).unwrap();
+            live.stream().secondary(Some(&auxiliary_profile)).unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
                 unreachable!()
             };
             drop(listener);
-            live.jobs[3] = Some(live.stream().listen(true, addr, 0., sync).unwrap());
-            live.jobs[4] = Some(live.stream().transmit(true, addr, rate, 24).unwrap());
+            live.jobs[crate::live::NETWORK2_IN_JOB] =
+                Some(live.stream().listen(true, addr, 0., sync).unwrap());
+            live.jobs[crate::live::NETWORK2_OUT_JOB] =
+                Some(live.stream().transmit(true, addr, rate, 24).unwrap());
             live.pulse(32);
             let mut received = false;
             for _ in 0..100 {
@@ -240,79 +250,80 @@ pub(super) unsafe fn exercise_session(win: HWND) {
                 }
             }
             assert!(received);
-            let m = live.stream().poll().unwrap();
-            assert!(m.aux_peaks[2].0[0] > threshold);
-            assert!(m.aux_peaks[3].0[0] > 0.);
+            let activity = live.stream().poll().unwrap();
+            assert!(activity.aux_peaks[2].0[0] > threshold);
+            assert!(activity.aux_peaks[3].0[0] > 0.);
             if rate == 48000 {
                 assert!(live.stream().reset_network_input(true, -251.).is_err());
                 live.stream().reset_network_input(true, 10.).unwrap();
                 live.pulse(32);
                 let mut after = None;
-                for i in 0..100 {
+                for poll_index in 0..100 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     if live.mock().silence().unwrap()[9] > threshold {
-                        after = Some(i);
+                        after = Some(poll_index);
                         break;
                     }
                 }
-                assert!(after.is_some_and(|i| i >= 2));
+                assert!(after.is_some_and(|poll_index| poll_index >= 2));
             }
             devices::finish(live, 3).unwrap();
             devices::finish(live, 4).unwrap();
         }
-        let p = a.live.as_mut().unwrap().mock();
+        let probe = mixer.live.as_mut().unwrap().mock();
         // 938 x 256 frames at 48 kHz, then a single impulse at frame 0.
         for _ in 0..938 {
-            assert_eq!(p.silence().unwrap(), [0.; 96]);
+            assert_eq!(probe.silence().unwrap(), [0.; 96]);
         }
-        let data = p.measure(32).unwrap();
-        assert_eq!(data[32], 1.);
-        assert_eq!(data[64], 1.);
-        p.wdm_block(None).unwrap();
+        let levels = probe.measure(32).unwrap();
+        assert_eq!(levels[32], 1.);
+        assert_eq!(levels[64], 1.);
+        probe.wdm_block(None).unwrap();
         let mut first = [0i16; 256];
         first[0] = 32767;
-        assert_eq!(p.wdm_block(Some(first)).unwrap()[32], 1.);
+        assert_eq!(probe.wdm_block(Some(first)).unwrap()[32], 1.);
         assert_eq!(
-            p.stream().poll().unwrap().wdm.unwrap().runs[0].first,
+            probe.stream().poll().unwrap().wdm.unwrap().runs[0].first,
             Some(0)
         );
-        if let Some(dir) = std::env::var_os("ASIO_ONSET_DIR") {
-            let dir = PathBuf::from(dir);
-            let bytes = std::fs::read(dir.join("input.pcm")).unwrap();
+        if let Some(fixture_dir) = std::env::var_os("ASIO_ONSET_DIR") {
+            let fixture_dir = PathBuf::from(fixture_dir);
+            let bytes = std::fs::read(fixture_dir.join("input.pcm")).unwrap();
             for muted in [0, 24] {
-                let mut job = p
+                let mut job = probe
                     .stream()
-                    .record(&dir.join(format!("capture-{muted}.flac")))
+                    .record(&fixture_dir.join(format!("capture-{muted}.flac")))
                     .unwrap();
                 for _ in 0..10 {
-                    p.wdm_block(None).unwrap();
+                    probe.wdm_block(None).unwrap();
                 }
-                for (i, buf) in bytes.chunks(512).enumerate() {
+                for (block_index, buffer) in bytes.chunks(256 * size_of::<i16>()).enumerate() {
                     let mut raw = [0i16; 256];
-                    if i >= muted {
-                        for (v, b) in raw.iter_mut().zip(buf.as_chunks::<2>().0) {
-                            *v = i16::from_le_bytes([b[0], b[1]])
+                    if block_index >= muted {
+                        for (sample, sample_bytes) in raw.iter_mut().zip(buffer.as_chunks::<2>().0)
+                        {
+                            *sample = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]])
                         }
                     }
-                    p.wdm_block(Some(raw)).unwrap();
+                    probe.wdm_block(Some(raw)).unwrap();
                 }
-                p.stream().stop_record();
+                probe.stream().stop_record();
                 job.finish().unwrap();
                 assert_eq!(job.lost(), 0);
-                let stats = p.stream().poll().unwrap().wdm.unwrap();
+                let stats = probe.stream().poll().unwrap().wdm.unwrap();
                 assert!((muted * 256..muted * 256 + 16)
                     .contains(&(stats.runs[0].first.unwrap() as usize)));
             }
         }
-        p.request_rate(44100);
-        let live = a.live.as_mut().unwrap();
+        probe.request_rate(44100);
+        let live = mixer.live.as_mut().unwrap();
 
         live.recover = true;
         assert!(live.can_recover());
     });
-    live::tick(win, 71);
-    app(|a| {
-        let live = a.live.as_mut().unwrap();
+    live::tick(window, 71);
+    app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
         assert_eq!(live.stream().rate(), 44100.);
         assert!(live.recover);
         assert!(live.wdm);
@@ -322,9 +333,9 @@ pub(super) unsafe fn exercise_session(win: HWND) {
         assert!(live.mock().request_buffer_change());
         live.recover = true;
     });
-    live::tick(win, 71);
-    app(|a| {
-        let live = a.live.as_mut().unwrap();
+    live::tick(window, 71);
+    app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
         assert!(live.recover);
         assert_eq!(live.stream().frames(), 512);
         assert_eq!(live.stream().rate(), 44100.);
@@ -332,19 +343,19 @@ pub(super) unsafe fn exercise_session(win: HWND) {
         live.recover = false;
         assert!(live.mock().request_reset());
     });
-    live::tick(win, 71);
-    app(|a| {
-        assert!(a.live.is_none() && a.levels.is_some());
-        assert!(a.note.contains("сброс"));
-        a.probe = None;
-        let mut live = live::Live::simulated(a.profile.clone());
+    live::tick(window, 71);
+    app(|mixer| {
+        assert!(mixer.live.is_none() && mixer.levels.is_some());
+        assert!(mixer.note.contains("сброс"));
+        mixer.probe = None;
+        let mut live = live::Live::simulated(mixer.profile.clone());
         live.recover = true;
         live.mock().request_rate(0);
-        a.live = Some(live);
+        mixer.live = Some(live);
     });
-    live::tick(win, 71);
-    app(|a| {
-        assert!(a.live.is_none() && !a.switching && a.levels.is_some());
-        assert!(a.note.contains("частота"));
+    live::tick(window, 71);
+    app(|mixer| {
+        assert!(mixer.live.is_none() && !mixer.switching && mixer.levels.is_some());
+        assert!(mixer.note.contains("частота"));
     });
 }

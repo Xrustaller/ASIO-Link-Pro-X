@@ -1,168 +1,205 @@
-use super::net::bad;
+use super::{net::invalid_format, MAX_BLOCK_FRAMES, MAX_RATE_HZ, NETWORK_CHANNELS};
 use std::{ffi::c_void, io, ptr::NonNull};
+
+const MAX_RATE_RATIO: u32 = 128;
+const MAX_CHUNK_FRAMES: usize = 1024;
+// Limit drift compensation to ±2000 ppm. Leave extra headroom when constructing the filter.
+const MIN_RATE_FACTOR: f64 = 0.998;
+const MAX_RATE_FACTOR: f64 = 1.002;
+const INITIAL_RATE_FACTOR: f64 = 1.004;
 
 extern "C" {
     fn network_new(bits: i32, from: f64, to: f64, frames: i32, fixed: bool) -> *mut c_void;
-    fn network_delete(p: *mut c_void);
-    fn network_clear(p: *mut c_void);
-    fn network_delay(p: *mut c_void) -> i32;
-    fn network_tune(p: *mut c_void, rate: f64) -> bool;
-    fn network_process(p: *mut c_void, data: *mut f64, n: i32, out: *mut *mut f64) -> i32;
+    fn network_delete(filter: *mut c_void);
+    fn network_clear(filter: *mut c_void);
+    fn network_delay(filter: *mut c_void) -> i32;
+    fn network_tune(filter: *mut c_void, rate: f64) -> bool;
+    fn network_process(filter: *mut c_void, data: *mut f64, frames: i32, out: *mut *mut f64)
+        -> i32;
 }
+
+// Each lane owns one filter until Drop. Its output pointer is borrowed for one call.
 struct Lane(NonNull<c_void>);
 impl Drop for Lane {
     fn drop(&mut self) {
         unsafe { network_delete(self.0.as_ptr()) }
     }
 }
+
 pub(crate) struct Bank {
     lanes: Vec<Lane>,
     work: Vec<f64>,
-    nominal: f64,
-    current: f64,
+    nominal_hz: f64,
+    current_hz: f64,
     pub delay_ms: u32,
 }
+
 impl Bank {
     pub fn new(
-        from: u32,
-        to: u32,
+        input_hz: u32,
+        output_hz: u32,
         bits: u16,
         frames: usize,
         receive: bool,
         sync: bool,
     ) -> io::Result<Self> {
-        Self::with_channels(from, to, bits, frames, receive, sync, 16)
+        Self::with_channels(
+            input_hz,
+            output_hz,
+            bits,
+            frames,
+            receive,
+            sync,
+            NETWORK_CHANNELS,
+        )
     }
 
     // The negotiated channel count is fixed for the life of the connection.
     // Never use a packet's sparse mask here: quiet lanes still have phase and tail.
     pub fn with_channels(
-        from: u32,
-        to: u32,
+        input_hz: u32,
+        output_hz: u32,
         bits: u16,
         frames: usize,
         receive: bool,
         sync: bool,
         channels: usize,
     ) -> io::Result<Self> {
-        if !(1..=655350).contains(&from)
-            || !(1..=655350).contains(&to)
-            || from.max(to) > 128 * from.min(to)
+        if !(1..=MAX_RATE_HZ).contains(&input_hz)
+            || !(1..=MAX_RATE_HZ).contains(&output_hz)
+            || input_hz.max(output_hz) > MAX_RATE_RATIO * input_hz.min(output_hz)
             || frames == 0
-            || !(1..=16).contains(&channels)
+            || !(1..=NETWORK_CHANNELS).contains(&channels)
         {
-            return Err(bad());
+            return Err(invalid_format());
         }
-        let mut b = Self {
+        let mut bank = Self {
             lanes: vec![],
-            work: vec![0.; frames.min(1024)],
-            nominal: to as f64,
-            current: to as f64,
+            work: vec![0.; frames.min(MAX_CHUNK_FRAMES)],
+            nominal_hz: output_hz as f64,
+            current_hz: output_hz as f64,
             delay_ms: 0,
         };
-        if from == to && !sync {
-            return Ok(b);
+        if input_hz == output_hz && !sync {
+            return Ok(bank);
         }
         if receive {
-            b.current = (b.nominal * 1.004).floor().max(b.nominal * 1.002);
+            bank.current_hz = (bank.nominal_hz * INITIAL_RATE_FACTOR)
+                .floor()
+                .max(bank.nominal_hz * MAX_RATE_FACTOR);
             // Equal constructor rates suppress the interpolator entirely.
-            if b.current == from as f64 {
-                b.current += 1.;
+            if bank.current_hz == input_hz as f64 {
+                bank.current_hz += 1.;
             }
         }
         for _ in 0..channels {
-            let p = unsafe {
+            let filter = unsafe {
                 network_new(
                     bits as i32,
-                    from as f64,
-                    b.current,
-                    b.work.len() as i32,
+                    input_hz as f64,
+                    bank.current_hz,
+                    bank.work.len() as i32,
                     !receive,
                 )
             };
-            b.lanes.push(Lane(NonNull::new(p).ok_or_else(bad)?));
+            bank.lanes
+                .push(Lane(NonNull::new(filter).ok_or_else(invalid_format)?));
         }
-        b.delay_ms = unsafe { network_delay(b.lanes[0].0.as_ptr()) } as u32 * 1000 / from;
-        b.tune(b.nominal)?;
-        Ok(b)
+        // network_delay returns input frames. The NETWORK greeting carries whole milliseconds.
+        bank.delay_ms = unsafe { network_delay(bank.lanes[0].0.as_ptr()) } as u32 * 1000 / input_hz;
+        bank.tune(bank.nominal_hz)?;
+        Ok(bank)
     }
+
     pub(crate) fn clear(&mut self) -> io::Result<()> {
         for lane in &self.lanes {
             unsafe { network_clear(lane.0.as_ptr()) };
         }
-        self.tune(self.nominal)
+        self.tune(self.nominal_hz)
     }
 
     pub fn tune(&mut self, rate: f64) -> io::Result<()> {
-        if !(self.nominal * 0.998..=self.nominal * 1.002).contains(&rate) {
-            return Err(bad());
+        if !(self.nominal_hz * MIN_RATE_FACTOR..=self.nominal_hz * MAX_RATE_FACTOR).contains(&rate)
+        {
+            return Err(invalid_format());
         }
-        if rate != self.current {
+        if rate != self.current_hz {
             for lane in &self.lanes {
                 if !unsafe { network_tune(lane.0.as_ptr(), rate) } {
-                    return Err(bad());
+                    return Err(invalid_format());
                 }
             }
-            self.current = rate;
+            self.current_hz = rate;
         }
         Ok(())
     }
+
     pub fn bypass(&self) -> bool {
         self.lanes.is_empty()
     }
+
     pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> io::Result<()> {
         // NETWORK always exchanges complete 16-channel racks.
-        self.process_planar(input, out, 16)
+        self.process_planar(input, out, NETWORK_CHANNELS)
     }
+
     pub(crate) fn process_planar(
         &mut self,
         input: &[f64],
         out: &mut Vec<f64>,
         width: usize,
     ) -> io::Result<()> {
-        if !(1..=16).contains(&width) || width < self.lanes.len() {
-            return Err(bad());
+        if !(1..=NETWORK_CHANNELS).contains(&width) || width < self.lanes.len() {
+            return Err(invalid_format());
         }
         let frames = input.len() / width;
         if frames == 0 || frames * width != input.len() {
-            return Err(bad());
+            return Err(invalid_format());
         }
         out.clear();
         if self.lanes.is_empty() {
             out.extend_from_slice(input);
             return Ok(());
         }
-        let mut expected = None;
+        let mut frames_per_lane = None;
         for (lane, samples) in self.lanes.iter().zip(input.chunks_exact(frames)) {
             let start = out.len();
             for part in samples.chunks(self.work.len()) {
                 self.work[..part.len()].copy_from_slice(part);
-                let mut ptr = std::ptr::null_mut();
+                let mut output_ptr = std::ptr::null_mut();
                 // The filter can overwrite its input or return internal storage.
                 // Copy before touching either buffer again.
-                let n = unsafe {
+                let produced = unsafe {
                     network_process(
                         lane.0.as_ptr(),
                         self.work.as_mut_ptr(),
                         part.len() as i32,
-                        &mut ptr,
+                        &mut output_ptr,
                     )
                 };
-                if n == 0 {
+                if produced == 0 {
                     continue;
                 }
-                if n < 0 || ptr.is_null() || out.len() - start + n as usize > 65535 {
-                    return Err(bad());
+                if produced < 0
+                    || output_ptr.is_null()
+                    || out.len() - start + produced as usize > MAX_BLOCK_FRAMES
+                {
+                    return Err(invalid_format());
                 }
-                out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, n as usize) });
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(output_ptr, produced as usize)
+                });
             }
             let count = out.len() - start;
-            if expected.replace(count).is_some_and(|n| n != count) {
-                return Err(bad());
+            if frames_per_lane
+                .replace(count)
+                .is_some_and(|produced| produced != count)
+            {
+                return Err(invalid_format());
             }
         }
         if self.lanes.len() < width {
-            out.resize(expected.unwrap_or(0) * width, 0.);
+            out.resize(frames_per_lane.unwrap_or(0) * width, 0.);
         }
         Ok(())
     }
@@ -171,84 +208,94 @@ impl Bank {
 // Local time comes from completed ASIO blocks, including silence during underruns.
 pub(super) struct SyncClock {
     hz: f64,
-    base: Option<u64>,
-    start: u64,
-    converted: u64,
-    sum: f64,
-    count: u64,
-    previous: Option<f64>,
-    mean: f64,
+    first_local_frame: Option<u64>,
+    window_start_frame: u64,
+    converted_frames: u64,
+    skew_sum: f64,
+    observations: u64,
+    previous_skew: Option<f64>,
+    mean_hz: f64,
     weight: u32,
-    window: f64,
-    current: f64,
+    window_seconds: f64,
+    current_hz: f64,
 }
+
 impl SyncClock {
     pub fn new(rate: u32) -> Self {
         let hz = rate as f64;
         Self {
             hz,
-            base: None,
-            start: 0,
-            converted: 0,
-            sum: 0.,
-            count: 0,
-            previous: None,
-            mean: hz,
+            first_local_frame: None,
+            window_start_frame: 0,
+            converted_frames: 0,
+            skew_sum: 0.,
+            observations: 0,
+            previous_skew: None,
+            mean_hz: hz,
             weight: 3,
-            window: 1.,
-            current: hz,
+            window_seconds: 1.,
+            current_hz: hz,
         }
     }
-    pub fn observe(&mut self, local: u64, frames: usize) -> f64 {
-        if frames == 0 {
-            return self.current;
+
+    pub fn observe(&mut self, asio_frames: u64, packet_frames: usize) -> f64 {
+        if packet_frames == 0 {
+            return self.current_hz;
         }
-        let origin = *self.base.get_or_insert(local);
-        let elapsed = local - origin;
-        self.sum += self.converted as f64 - elapsed as f64;
-        self.converted += frames as u64;
-        self.count += 1;
-        let seconds = (elapsed - self.start) as f64 / self.hz;
-        if seconds < self.window {
-            return self.current;
+        let origin = *self.first_local_frame.get_or_insert(asio_frames);
+        let elapsed = asio_frames - origin;
+        self.skew_sum += self.converted_frames as f64 - elapsed as f64;
+        self.converted_frames += packet_frames as u64;
+        self.observations += 1;
+        let seconds = (elapsed - self.window_start_frame) as f64 / self.hz;
+        if seconds < self.window_seconds {
+            return self.current_hz;
         }
-        let skew = self.sum / self.count as f64;
-        let ms = self.hz / 1000.;
-        if skew.abs() > 10. * ms {
+        // A positive skew means converted samples are arriving ahead of the ASIO clock.
+        let skew = self.skew_sum / self.observations as f64;
+        let frames_per_ms = self.hz / 1000.;
+        // A discontinuity over 10 ms resets the estimator instead of driving it to a limit.
+        if skew.abs() > 10. * frames_per_ms {
             *self = Self::new(self.hz as u32);
-            return self.current;
+            return self.current_hz;
         }
-        let prev = self.previous.unwrap_or(f64::INFINITY);
-        let diff = (skew - prev).abs();
-        let stable = diff < ms && prev.abs() < ms && skew.abs() < ms;
-        let damping = if skew.abs() > 2. * ms {
+        let previous_skew = self.previous_skew.unwrap_or(f64::INFINITY);
+        let skew_change = (skew - previous_skew).abs();
+        let stable = skew_change < frames_per_ms
+            && previous_skew.abs() < frames_per_ms
+            && skew.abs() < frames_per_ms;
+        // Damping is in observation windows. Correct large errors faster than small jitter.
+        let damping = if skew.abs() > 2. * frames_per_ms {
             2.
         } else if !stable {
             3.
-        } else if diff < ms * 0.25 {
+        } else if skew_change < frames_per_ms * 0.25 {
             5.
         } else {
             4.
         };
-        if stable && diff < ms * 0.5 {
-            self.mean += (self.current - self.mean) / (self.weight + 1) as f64;
+        // Refresh the baseline only during quiet drift. Cycle the averaging weight
+        // so old observations cannot freeze the estimate.
+        if stable && skew_change < frames_per_ms * 0.5 {
+            self.mean_hz += (self.current_hz - self.mean_hz) / (self.weight + 1) as f64;
             self.weight += 1;
             if self.weight > 5 {
                 self.weight = 2
             }
         }
-        self.current =
-            (self.mean - skew / (damping * seconds)).clamp(self.hz * 0.998, self.hz * 1.002);
-        self.window = if stable {
-            (self.window + if damping == 5. { 1. } else { 0.5 }).min(6.66)
+        self.current_hz = (self.mean_hz - skew / (damping * seconds))
+            .clamp(self.hz * MIN_RATE_FACTOR, self.hz * MAX_RATE_FACTOR);
+        // Stable clocks can be sampled over longer windows (up to 6.66 s).
+        self.window_seconds = if stable {
+            (self.window_seconds + if damping == 5. { 1. } else { 0.5 }).min(6.66)
         } else {
             1.
         };
-        self.previous = Some(skew);
-        self.sum = 0.;
-        self.count = 0;
-        self.start = elapsed;
-        self.current
+        self.previous_skew = Some(skew);
+        self.skew_sum = 0.;
+        self.observations = 0;
+        self.window_start_frame = elapsed;
+        self.current_hz
     }
 }
 
@@ -284,21 +331,26 @@ mod tests {
                     .iter()
                     .zip(&expected)
                     .all(|(a, b)| a.to_bits() == b.to_bits()));
-                let n = output.len() / 16;
-                for (i, present) in seen.iter_mut().enumerate() {
-                    *present |= output[i * n..(i + 1) * n].iter().any(|s| s.abs() > 0.05);
+                let output_frames = output.len() / 16;
+                for (channel, present) in seen.iter_mut().enumerate() {
+                    *present |= output[channel * output_frames..(channel + 1) * output_frames]
+                        .iter()
+                        .any(|s| s.abs() > 0.05);
                 }
             }
             assert_eq!(seen, [true, true]);
         }
-        for n in [0, 17] {
-            assert!(Bank::with_channels(44100, 48000, 24, 128, true, true, n).is_err());
+        for invalid_channels in [0, 17] {
+            assert!(
+                Bank::with_channels(44100, 48000, 24, 128, true, true, invalid_channels).is_err()
+            );
         }
     }
+
     #[test]
     fn planar_rate_and_phase() {
         for bits in [16, 24, 32] {
-            for (from, to, rx, sync) in [
+            for (from, to, receive, sync) in [
                 (48000, 44100, false, false),
                 (44100, 48000, true, false),
                 (48000, 48000, true, true),
@@ -307,25 +359,25 @@ mod tests {
                 (96000, 44100, true, true),
                 (48192, 48000, true, true),
             ] {
-                let mut b = Bank::new(from, to, bits, 256, rx, sync).unwrap();
+                let mut bank = Bank::new(from, to, bits, 256, receive, sync).unwrap();
                 let mut data = vec![];
                 let mut out = vec![];
-                let mut n = 0;
+                let mut input_frames = 0;
                 let wave = |i: usize, rate: u32| {
                     (std::f64::consts::TAU * 1000. * i as f64 / rate as f64).sin() * 0.5
                 };
                 for len in [17, 500, 256, 2000, 511, 1024, 5000] {
                     let mut input = vec![0.; len * 16];
                     for i in 0..len {
-                        input[i + 15 * len] = wave(i + n, from)
+                        input[i + 15 * len] = wave(i + input_frames, from)
                     }
-                    b.process(&input, &mut data).unwrap();
-                    n += len;
-                    let f = data.len() / 16;
-                    assert!(data[..f * 15].iter().all(|v| *v == 0.));
-                    out.extend_from_slice(&data[f * 15..]);
+                    bank.process(&input, &mut data).unwrap();
+                    input_frames += len;
+                    let output_frames = data.len() / 16;
+                    assert!(data[..output_frames * 15].iter().all(|v| *v == 0.));
+                    out.extend_from_slice(&data[output_frames * 15..]);
                 }
-                let expected = n * to as usize / from as usize;
+                let expected = input_frames * to as usize / from as usize;
                 assert!(
                     (expected.saturating_sub(1024)..=expected + 1).contains(&out.len()),
                     "{from} {to}: {}",
@@ -341,37 +393,40 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn bypass_and_bounds() {
-        let mut b = Bank::new(48000, 48000, 16, 128, true, false).unwrap();
+        let mut bank = Bank::new(48000, 48000, 16, 128, true, false).unwrap();
         let mut out = vec![];
-        b.process(&[0.123; 16], &mut out).unwrap();
+        bank.process(&[0.123; 16], &mut out).unwrap();
         assert_eq!(out, [0.123; 16]);
         assert!(Bank::new(1, 48000, 16, 1024, true, true).is_err());
         assert!(Bank::new(0, 48000, 16, 1024, true, true).is_err());
     }
+
     #[test]
     fn retune_in_flight() {
         for bits in [16, 24, 32] {
-            let mut b = Bank::new(48000, 48000, bits, 256, true, true).unwrap();
+            let mut bank = Bank::new(48000, 48000, bits, 256, true, true).unwrap();
             let input = vec![0.25; 16 * 256];
             let mut out = vec![];
             for _ in 0..8 {
-                b.process(&input, &mut out).unwrap();
+                bank.process(&input, &mut out).unwrap();
             }
             for rate in [48096., 47904., 48000.] {
-                b.tune(rate).unwrap();
+                bank.tune(rate).unwrap();
                 let mut frames = 0;
                 for _ in 0..188 {
-                    b.process(&input, &mut out).unwrap();
+                    bank.process(&input, &mut out).unwrap();
                     assert!(out.iter().all(|v| (*v - 0.25).abs() < 0.00001));
                     frames += out.len() / 16;
                 }
                 assert!((frames as f64 - 188. * 256. * rate / 48000.).abs() < 2.);
             }
-            assert!(b.tune(48100.).is_err());
+            assert!(bank.tune(48100.).is_err());
         }
     }
+
     #[test]
     #[ignore = "one minute of simulated drift with both resampler widths"]
     fn drift_and_first_impulse() {
@@ -382,8 +437,8 @@ mod tests {
         let (mut output, mut expected) = (Vec::new(), Vec::new());
         let mut converted = 0;
         let mut detected = false;
-        for i in 0..12_020 {
-            if i == 12_000 {
+        for block in 0..12_020 {
+            if block == 12_000 {
                 data[240] = 0.9;
             }
             narrow.process(&data, &mut output).unwrap();
@@ -394,14 +449,17 @@ mod tests {
                 .iter()
                 .zip(&expected)
                 .all(|(a, b)| a.to_bits() == b.to_bits()));
-            let n = output.len() / 16;
-            detected |= output[n..2 * n].iter().any(|x| x.abs() > 0.25);
-            assert!(!detected || i >= 12_000);
-            let local = i * 240 * 10005 / 10000;
-            let hz = tracker.observe(local, n);
+            let output_frames = output.len() / 16;
+            detected |= output[output_frames..2 * output_frames]
+                .iter()
+                .any(|x| x.abs() > 0.25);
+            assert!(!detected || block >= 12_000);
+            // 240 samples per 5 ms block with a +500 ppm local clock error.
+            let local = block * 240 * 10005 / 10000;
+            let hz = tracker.observe(local, output_frames);
             narrow.tune(hz).unwrap();
             reference.tune(hz).unwrap();
-            converted += n as u64;
+            converted += output_frames as u64;
         }
         assert!(detected);
         assert!(converted.abs_diff(12_020 * 240 * 10005 / 10000) < 480);

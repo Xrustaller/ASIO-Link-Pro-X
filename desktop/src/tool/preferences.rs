@@ -1,16 +1,35 @@
-use super::{sizes, ToolConfig, GUID, RATES};
+use super::control;
+use super::{buffer_sizes, ToolConfig, GUID, SAMPLE_RATES_HZ};
+use crate::model::{LOOPER_TAB, NETWORK2_TAB, NETWORK_TAB};
 use asio_link_host::wasapi::Config;
 
 const MAGIC: &[u8; 8] = b"ALTOOL01";
-const FLAGS: usize = 18;
-const DRIVER: usize = FLAGS + 11;
-const HEADER: usize = DRIVER + 16;
+// Tool.bin starts with the magic, two 32-bit values and two channel counts.
+// Keep these offsets independent of Rust padding and the size of usize.
+const RATE: usize = MAGIC.len();
+const BUFFER: usize = RATE + size_of::<u32>();
+const INPUTS: usize = BUFFER + size_of::<i32>();
+const OUTPUTS: usize = INPUTS + 1;
+const FLAGS: usize = OUTPUTS + 1;
+const STORED_FLAG_COUNT: usize = 11;
+const DRIVER: usize = FLAGS + STORED_FLAG_COUNT;
+const HEADER: usize = DRIVER + size_of::<u128>();
+pub(super) const AUTO_START_OFFSET: usize = FLAGS + 1;
+
+// Indices in Prefs::flags(), in the same order as the legacy file bytes.
+pub(super) const EXTRA_TAB_FLAGS: [usize; 2] = [5, 6]; // LOOPER, NETWORK 2
+pub(super) const WDM_START_FLAGS: [usize; 4] = [7, 8, 9, 10]; // clock, format, default device, PCM
+pub(super) const STARTUP_FLAGS: [usize; 3] = [1, 3, 4]; // auto-start, minimized, focus
+const NETWORK_FLAGS: usize = 6;
+const NETWORK_HIDDEN: u8 = 1 << 1;
 const WINDOWS_TAG: &[u8; 8] = b"ALPWAS\x01\0";
+const WINDOWS_STAMP_BYTES: usize = 8;
+const WINDOWS_TRAILER_BYTES: usize = WINDOWS_TAG.len() + WINDOWS_STAMP_BYTES;
 
 // An old snapshot authorizes a session without any Windows devices. This is
 // distinct from not requesting automatic startup at all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WindowsBindings(Option<[u8; 8]>);
+pub struct WindowsBindings(Option<[u8; WINDOWS_STAMP_BYTES]>);
 
 impl WindowsBindings {
     pub(crate) fn matches(self, cfg: &Config) -> bool {
@@ -32,6 +51,7 @@ pub(super) fn common_bytes(base: Option<&[u8]>, prefs: &Prefs) -> Vec<u8> {
     let mut bytes = base
         .map(Vec::from)
         .unwrap_or_else(|| Prefs::default().bytes(None, &[]));
+    // The first two flags select WDM and automatic startup for the standalone host.
     bytes[FLAGS + 2..DRIVER].copy_from_slice(&prefs.stored_flags()[2..]);
     bytes
 }
@@ -55,6 +75,7 @@ pub struct Prefs {
     pub default_audio: bool,
     pub allow32: bool,
 }
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -77,43 +98,59 @@ impl Default for Prefs {
         }
     }
 }
+
 pub(super) fn flag_id(index: usize) -> i32 {
-    // 31 is the startup update check, stored separately.
-    if index == 11 {
-        32
-    } else {
-        20 + index as i32
-    }
+    // NETWORK shares a byte with NETWORK2 on disk. CHECK_UPDATES is stored separately.
+    [
+        control::WDM,
+        control::AUTO_START,
+        control::LOGIN,
+        control::MINIMIZED,
+        control::FOCUS,
+        control::LOOPER,
+        control::NETWORK2,
+        control::STRICT_CLOCK,
+        control::MATCH_FORMAT,
+        control::DEFAULT_DEVICE,
+        control::PCM32,
+        control::NETWORK,
+    ][index]
 }
+
 impl Prefs {
     pub fn tabs(&self) -> impl Iterator<Item = (u8, &'static str)> {
         [
-            (4, "NETWORK", self.network),
-            (6, "LOOPER", self.looper),
-            (8, "NETWORK 2", self.net2),
+            (NETWORK_TAB, "NETWORK", self.network),
+            (LOOPER_TAB, "LOOPER", self.looper),
+            (NETWORK2_TAB, "NETWORK 2", self.net2),
         ]
         .into_iter()
         .filter_map(|(id, label, on)| on.then_some((id, label)))
     }
+
     // Preserve the 45-byte header and the profile offset. Old files have
     // only bit 0 (NETWORK 2) set here, so NETWORK remains visible.
-    fn stored_flags(&self) -> [u8; 11] {
+    fn stored_flags(&self) -> [u8; STORED_FLAG_COUNT] {
         let flags = self.flags();
         let mut bytes = std::array::from_fn(|i| u8::from(flags[i]));
-        bytes[6] |= u8::from(!self.network) << 1;
+        if !self.network {
+            bytes[NETWORK_FLAGS] |= NETWORK_HIDDEN;
+        }
         bytes
     }
+
     pub fn config(&self, width: usize) -> ToolConfig {
-        let same = self.inputs.max(self.outputs) == width;
+        let matches_layout = self.inputs.max(self.outputs) == width;
         ToolConfig {
             hz: self.hz,
             frames: self.frames,
-            inputs: if same { self.inputs } else { width },
-            outputs: if same { self.outputs } else { width },
+            inputs: if matches_layout { self.inputs } else { width },
+            outputs: if matches_layout { self.outputs } else { width },
             strict: self.strict,
             allow32: self.allow32,
         }
     }
+
     pub(crate) fn flags(&self) -> [bool; 12] {
         [
             self.wdm,
@@ -130,6 +167,7 @@ impl Prefs {
             self.network,
         ]
     }
+
     // Driver, ASIO channel layout and WDM enablement belong to the session.
     // Flags 21..30 and 32 are per Windows user, even when restored from a DAW.
     pub fn use_shared(&mut self, shared: &Self) {
@@ -137,6 +175,7 @@ impl Prefs {
         self.clone_from(shared);
         (self.hz, self.frames, self.inputs, self.outputs, self.wdm) = local;
     }
+
     // The menu still shows the previous device until Apply. Only untouched
     // session fields inherit the selected driver's saved values.
     pub(super) fn merge_driver_settings(&mut self, previous: &Self, saved: &Self) {
@@ -161,6 +200,7 @@ impl Prefs {
             (self.inputs, self.outputs) = menu;
         }
     }
+
     // Keep edits from this window, adopting concurrent changes only for
     // untouched shared settings. WDM enablement stays session-local.
     pub(super) fn merge_unchanged(&mut self, baseline: &Self, latest: &Self) {
@@ -180,16 +220,16 @@ impl Prefs {
         frames: i32,
         inputs: usize,
         outputs: usize,
-        b: [bool; 12],
+        flags: [bool; 12],
     ) -> Option<Self> {
-        if !RATES.contains(&hz)
-            || !sizes().contains(&frames)
+        if !SAMPLE_RATES_HZ.contains(&hz)
+            || !buffer_sizes().contains(&frames)
             || !(1..=64).contains(&inputs.max(outputs))
         {
             return None;
         }
         let [wdm, auto, login, minimized, focus, looper, net2, strict, format, default_audio, allow32, network] =
-            b;
+            flags;
         Some(Self {
             hz,
             frames,
@@ -209,18 +249,20 @@ impl Prefs {
             allow32,
         })
     }
+
     pub(crate) fn bytes(&self, id: Option<GUID>, profile: &[u8]) -> Vec<u8> {
-        let mut b = MAGIC.to_vec();
-        b.extend(self.hz.to_le_bytes());
-        b.extend(self.frames.to_le_bytes());
-        b.extend([self.inputs as u8, self.outputs as u8]);
-        b.extend(self.stored_flags());
-        b.extend(id.unwrap_or_default().to_u128().to_le_bytes());
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(self.hz.to_le_bytes());
+        bytes.extend(self.frames.to_le_bytes());
+        bytes.extend([self.inputs as u8, self.outputs as u8]);
+        bytes.extend(self.stored_flags());
+        bytes.extend(id.unwrap_or_default().to_u128().to_le_bytes());
         if self.auto {
-            b.extend(profile)
+            bytes.extend(profile)
         }
-        b
+        bytes
     }
+
     pub(crate) fn session_bytes(
         &self,
         id: Option<GUID>,
@@ -236,50 +278,58 @@ impl Prefs {
         }
         Ok(bytes)
     }
-    pub(crate) fn decode(b: &[u8]) -> Option<Snapshot<'_>> {
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Snapshot<'_>> {
         use asio_link_core::oas::Document;
-        if b.len() < HEADER
-            || &b[..MAGIC.len()] != MAGIC
-            || b[FLAGS..DRIVER]
+        if bytes.len() < HEADER
+            || &bytes[..MAGIC.len()] != MAGIC
+            || bytes[FLAGS..DRIVER]
                 .iter()
                 .enumerate()
-                .any(|(i, &v)| v > if i == 6 { 3 } else { 1 })
+                .any(|(index, &value)| {
+                    value
+                        > if index == NETWORK_FLAGS {
+                            1 | NETWORK_HIDDEN
+                        } else {
+                            1
+                        }
+                })
         {
             return None;
         }
-        let cfg = Self::parse(
-            u32::from_le_bytes(b[8..12].try_into().ok()?),
-            i32::from_le_bytes(b[12..16].try_into().ok()?),
-            b[16] as usize,
-            b[17] as usize,
+        let prefs = Self::parse(
+            u32::from_le_bytes(bytes[RATE..BUFFER].try_into().ok()?),
+            i32::from_le_bytes(bytes[BUFFER..INPUTS].try_into().ok()?),
+            bytes[INPUTS] as usize,
+            bytes[OUTPUTS] as usize,
             std::array::from_fn(|i| {
-                if i == 11 {
-                    b[FLAGS + 6] & 2 == 0
+                if i == STORED_FLAG_COUNT {
+                    bytes[FLAGS + NETWORK_FLAGS] & NETWORK_HIDDEN == 0
                 } else {
-                    b[FLAGS + i] & 1 != 0
+                    bytes[FLAGS + i] & 1 != 0
                 }
             }),
         )?;
-        let guid = GUID::from_u128(u128::from_le_bytes(b[DRIVER..HEADER].try_into().ok()?));
+        let guid = GUID::from_u128(u128::from_le_bytes(bytes[DRIVER..HEADER].try_into().ok()?));
         let id = (guid != GUID::zeroed()).then_some(guid);
-        let mut profile = &b[HEADER..];
+        let mut profile = &bytes[HEADER..];
         let mut windows = WindowsBindings::default();
-        if cfg.auto {
+        if prefs.auto {
             id?;
             // Only inspect a suffix outside valid OAS lengths. The last
             // bytes of a complete legacy record are always profile data.
             if !Document::supports_length(profile.len()) {
-                let (data, trailer) = profile.split_last_chunk::<16>()?;
+                let (data, trailer) = profile.split_last_chunk::<WINDOWS_TRAILER_BYTES>()?;
                 windows =
                     WindowsBindings(Some(trailer.strip_prefix(WINDOWS_TAG)?.try_into().ok()?));
                 profile = data;
             }
             Document::parse(profile.to_vec()).ok()?;
-        } else if b.len() != HEADER {
+        } else if bytes.len() != HEADER {
             return None;
         }
         Some(Snapshot {
-            prefs: cfg,
+            prefs,
             driver: id,
             profile,
             windows,

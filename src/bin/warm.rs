@@ -7,18 +7,19 @@ use windows::Win32::{
 
 unsafe fn name(device: &IMMDevice) -> windows::core::Result<String> {
     let store = device.OpenPropertyStore(STGM_READ)?;
-    let mut v = store.GetValue(&PKEY_Device_FriendlyName)?;
-    let p = PropVariantToStringAlloc(&v);
-    let _ = PropVariantClear(&mut v);
-    let p = p?;
-    let s = p.to_string();
-    CoTaskMemFree(Some(p.0.cast()));
-    Ok(s?)
+    let mut property = store.GetValue(&PKEY_Device_FriendlyName)?;
+    let wide_name = PropVariantToStringAlloc(&property);
+    let _ = PropVariantClear(&mut property);
+    let wide_name = wide_name?;
+    let label = wide_name.to_string();
+    CoTaskMemFree(Some(wide_name.0.cast()));
+    Ok(label?)
 }
+
 unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let devices = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
     let mut found = Vec::new();
     for i in 0..devices.GetCount()? {
         let device = devices.Item(i)?;
@@ -51,23 +52,23 @@ unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Duration must be positive".into());
     }
     let client: IAudioClient = found[0].Activate(CLSCTX_ALL, None)?;
-    let fmt = client.GetMixFormat()?;
-    let init = client.Initialize(
+    let mix_format = client.GetMixFormat()?;
+    let initialized = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_NOPERSIST,
-        1_000_000,
+        1_000_000, // 100 ms in WASAPI’s 100 ns units.
         0,
-        fmt,
+        mix_format,
         None,
     );
-    CoTaskMemFree(Some(fmt.cast()));
-    init?;
+    CoTaskMemFree(Some(mix_format.cast()));
+    initialized?;
     let sink: IAudioRenderClient = client.GetService()?;
     let frames = client.GetBufferSize()?;
-    let fill = |n: u32| -> windows::core::Result<()> {
-        if n > 0 {
-            sink.GetBuffer(n)?;
-            sink.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+    let fill = |available_frames: u32| -> windows::core::Result<()> {
+        if available_frames > 0 {
+            sink.GetBuffer(available_frames)?;
+            sink.ReleaseBuffer(available_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
         }
         Ok(())
     };
@@ -95,6 +96,7 @@ unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("Empty buffer observations: {empty}");
     Ok(())
 }
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;

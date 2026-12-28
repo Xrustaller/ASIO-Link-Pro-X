@@ -9,34 +9,40 @@ use std::{
 use windows::Win32::{Networking::WinHttp::*, UI::Shell::ShellExecuteW};
 
 pub const TIMER: usize = 77;
+const POLL_INTERVAL_MS: u32 = 250;
+// Bound the UI wait independently of the per-operation WinHTTP timeouts.
+const CHECK_DEADLINE: Duration = Duration::from_secs(18);
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const TAG_URL: &str = "https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/";
 type Version = [u32; 3];
 
-fn version(s: &str) -> Option<Version> {
-    let mut parts = s.split('.');
-    let mut out = [0; 3];
-    for n in &mut out {
-        let v = parts.next()?;
-        if !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0')) {
+fn parse_version(text: &str) -> Option<Version> {
+    let mut parts = text.split('.');
+    let mut version_parts = [0; 3];
+    for part in &mut version_parts {
+        let digits = parts.next()?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
             return None;
         }
-        *n = v.parse().ok()?;
+        *part = digits.parse().ok()?;
     }
-    parts.next().is_none().then_some(out)
+    parts.next().is_none().then_some(version_parts)
 }
 
-fn release(location: &str) -> Option<Version> {
-    version(location.strip_prefix(TAG_URL)?.strip_prefix('v')?)
+fn parse_release_location(location: &str) -> Option<Version> {
+    parse_version(location.strip_prefix(TAG_URL)?.strip_prefix('v')?)
 }
 
-struct Handle(*mut c_void);
-impl Handle {
+struct WinHttpHandle(*mut c_void);
+impl WinHttpHandle {
     fn new(raw: *mut c_void) -> Option<Self> {
         (!raw.is_null()).then(|| Self(raw))
     }
 }
-impl Drop for Handle {
+
+impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         unsafe {
             let _ = WinHttpCloseHandle(self.0);
@@ -45,18 +51,19 @@ impl Drop for Handle {
 }
 
 // Read only GitHub's redirect. Never follow a server-supplied link.
-fn latest() -> Option<Version> {
+fn fetch_latest_version() -> Option<Version> {
     unsafe {
-        let session = Handle::new(WinHttpOpen(
+        let session = WinHttpHandle::new(WinHttpOpen(
             w!("ASIO-Link-Pro-X"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 3000, 3000, 4000, 5000).ok()?;
-        let host = Handle::new(WinHttpConnect(session.0, w!("github.com"), 443, 0))?;
-        let req = Handle::new(WinHttpOpenRequest(
+        // Name resolution, connection, send and receive timeouts, in milliseconds.
+        WinHttpSetTimeouts(session.0, 3_000, 3_000, 4_000, 5_000).ok()?;
+        let host = WinHttpHandle::new(WinHttpConnect(session.0, w!("github.com"), 443, 0))?;
+        let request = WinHttpHandle::new(WinHttpOpenRequest(
             host.0,
             w!("HEAD"),
             w!("/Xrustaller/ASIO-Link-Pro-X/releases/latest"),
@@ -66,39 +73,42 @@ fn latest() -> Option<Version> {
             WINHTTP_FLAG_SECURE,
         ))?;
         WinHttpSetOption(
-            Some(req.0),
+            Some(request.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&(WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES).to_ne_bytes()),
         )
         .ok()?;
-        WinHttpSendRequest(req.0, None, None, 0, 0, 0).ok()?;
-        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).ok()?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
         let mut code = 0u32;
-        let mut size = 4;
+        let mut byte_count = size_of_val(&code) as u32;
         WinHttpQueryHeaders(
-            req.0,
+            request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some((&raw mut code).cast()),
-            &mut size,
+            &mut byte_count,
             std::ptr::null_mut(),
         )
         .ok()?;
         if !matches!(code, 301 | 302 | 303 | 307 | 308) {
             return None;
         }
-        let mut buf = [0u16; 512];
-        size = std::mem::size_of_val(&buf) as u32;
+        let mut location_buffer = [0u16; 512];
+        byte_count = std::mem::size_of_val(&location_buffer) as u32;
         WinHttpQueryHeaders(
-            req.0,
+            request.0,
             WINHTTP_QUERY_LOCATION,
             PCWSTR::null(),
-            Some(buf.as_mut_ptr().cast()),
-            &mut size,
+            Some(location_buffer.as_mut_ptr().cast()),
+            &mut byte_count,
             std::ptr::null_mut(),
         )
         .ok()?;
-        release(&String::from_utf16(buf.get(..size as usize / 2)?).ok()?)
+        parse_release_location(
+            &String::from_utf16(location_buffer.get(..byte_count as usize / size_of::<u16>())?)
+                .ok()?,
+        )
     }
 }
 
@@ -110,27 +120,31 @@ enum State {
     New(Version),
     Failed,
 }
-fn result(current: &str, latest: Option<Version>) -> State {
-    match (version(current), latest) {
-        (Some(a), Some(b)) if b > a => State::New(b),
+
+fn compare_versions(current: &str, latest: Option<Version>) -> State {
+    match (parse_version(current), latest) {
+        (Some(installed), Some(published)) if published > installed => State::New(published),
         (Some(_), Some(_)) => State::Current,
         _ => State::Failed,
     }
 }
+
 struct Pending {
     rx: mpsc::Receiver<Option<Version>>,
     deadline: Instant,
 }
+
 thread_local! {
-    static STATUS:Cell<State>=const{Cell::new(State::Idle)};
-    static JOB:RefCell<Option<Pending>>=const{RefCell::new(None)};
+    static STATUS: Cell<State> = const { Cell::new(State::Idle) };
+    static JOB: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 pub fn available() -> Option<String> {
     match STATUS.get() {
-        State::New([a, b, c]) => Some(format!("v{a}.{b}.{c}")),
+        State::New([major, minor, patch]) => Some(format!("v{major}.{minor}.{patch}")),
         _ => None,
     }
 }
+
 pub fn labels() -> (String, String, bool) {
     use asio_link_host::tr;
     let state = STATUS.get();
@@ -153,26 +167,28 @@ pub fn labels() -> (String, String, bool) {
     };
     (label, button, state == State::Checking)
 }
+
 unsafe fn show(state: State) {
     STATUS.set(state);
-    let w = tool::window();
-    if !w.0.is_null() {
-        tool::update_controls(w);
+    let window = tool::window();
+    if !window.0.is_null() {
+        tool::update_controls(window);
     }
 }
+
 pub unsafe fn start(main: HWND) {
     if STATUS.get() == State::Checking {
         return;
     }
     let (tx, rx) = mpsc::channel();
-    if SetTimer(Some(main), TIMER, 250, None) == 0 {
+    if SetTimer(Some(main), TIMER, POLL_INTERVAL_MS, None) == 0 {
         show(State::Failed);
         return;
     }
     if std::thread::Builder::new()
         .name("GitHub releases".into())
         .spawn(move || {
-            let _ = tx.send(latest());
+            let _ = tx.send(fetch_latest_version());
         })
         .is_err()
     {
@@ -182,16 +198,17 @@ pub unsafe fn start(main: HWND) {
     }
     JOB.replace(Some(Pending {
         rx,
-        deadline: Instant::now() + Duration::from_secs(18),
+        deadline: Instant::now() + CHECK_DEADLINE,
     }));
     show(State::Checking);
 }
+
 pub unsafe fn poll(main: HWND) {
     let done = JOB.with_borrow(|job| {
-        let p = job.as_ref()?;
-        match p.rx.try_recv() {
-            Ok(v) => Some(result(CURRENT, v)),
-            Err(mpsc::TryRecvError::Empty) if Instant::now() < p.deadline => None,
+        let pending = job.as_ref()?;
+        match pending.rx.try_recv() {
+            Ok(version) => Some(compare_versions(CURRENT, version)),
+            Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.deadline => None,
             Err(_) => Some(State::Failed),
         }
     });
@@ -202,25 +219,28 @@ pub unsafe fn poll(main: HWND) {
         let _ = InvalidateRect(Some(main), None, false);
     }
 }
-pub unsafe fn open(w: HWND) {
+
+pub unsafe fn open(window: HWND) {
     let Some(tag) = available() else { return };
-    open_github(w, &format!("releases/tag/{tag}"));
+    open_github(window, &format!("releases/tag/{tag}"));
 }
-pub(crate) unsafe fn open_github(w: HWND, path: &str) {
+
+pub(crate) unsafe fn open_github(window: HWND, path: &str) {
     open_link(
-        w,
+        window,
         &format!("https://github.com/Xrustaller/ASIO-Link-Pro-X/{path}"),
     );
 }
 
-pub(crate) unsafe fn open_donation(w: HWND) {
-    open_link(w, "https://dalink.to/xrustaller");
+pub(crate) unsafe fn open_donation(window: HWND) {
+    open_link(window, "https://dalink.to/xrustaller");
 }
 
-unsafe fn open_link(w: HWND, url: &str) {
+unsafe fn open_link(window: HWND, url: &str) {
     let url = HSTRING::from(url);
+    // ShellExecuteW returns an error code at or below 32, despite its handle return type.
     if ShellExecuteW(
-        Some(w),
+        Some(window),
         w!("open"),
         &url,
         PCWSTR::null(),
@@ -230,7 +250,7 @@ unsafe fn open_link(w: HWND, url: &str) {
     .0 as isize
         <= 32
     {
-        alert(w, asio_link_host::tr!(COULD_NOT_OPEN_THE_LINK));
+        alert(window, asio_link_host::tr!(COULD_NOT_OPEN_THE_LINK));
     }
 }
 
@@ -239,8 +259,11 @@ mod tests {
     use super::*;
     #[test]
     fn published_versions() {
-        assert_eq!(release(&format!("{TAG_URL}v1.2.3")), Some([1, 2, 3]));
-        for s in [
+        assert_eq!(
+            parse_release_location(&format!("{TAG_URL}v1.2.3")),
+            Some([1, 2, 3])
+        );
+        for suffix in [
             "1.2.3",
             "v1.2.3-beta",
             "v1.2",
@@ -249,21 +272,25 @@ mod tests {
             "v1.2.+3",
             "v1.2.3?x",
         ] {
-            assert!(release(&format!("{TAG_URL}{s}")).is_none());
+            assert!(parse_release_location(&format!("{TAG_URL}{suffix}")).is_none());
         }
-        assert!(release("https://example.com/v1.2.3").is_none());
-        assert_eq!(result("0.1.9", Some([0, 1, 10])), State::New([0, 1, 10]));
-        assert_eq!(result("0.1.4", Some([0, 1, 3])), State::Current);
-        assert_eq!(result("0.1.4", Some([0, 1, 4])), State::Current);
-        assert_eq!(result("0.1.4", None), State::Failed);
+        assert!(parse_release_location("https://example.com/v1.2.3").is_none());
+        assert_eq!(
+            compare_versions("0.1.9", Some([0, 1, 10])),
+            State::New([0, 1, 10])
+        );
+        assert_eq!(compare_versions("0.1.4", Some([0, 1, 3])), State::Current);
+        assert_eq!(compare_versions("0.1.4", Some([0, 1, 4])), State::Current);
+        assert_eq!(compare_versions("0.1.4", None), State::Failed);
     }
+
     #[test]
     #[ignore = "contacts GitHub Releases"]
     fn github_release() {
-        let v = latest().expect("GitHub release redirect");
+        let version = fetch_latest_version().expect("GitHub release redirect");
         println!(
-            "GitHub {v:?} current {CURRENT} {:?}",
-            result(CURRENT, Some(v))
+            "GitHub {version:?} current {CURRENT} {:?}",
+            compare_versions(CURRENT, Some(version))
         );
     }
 }

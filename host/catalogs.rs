@@ -1,23 +1,29 @@
 use std::{collections::BTreeMap, env, fmt::Write, fs, path::Path};
 
-type Strings = BTreeMap<String, String>;
+type Translations = BTreeMap<String, String>;
 
-fn read(path: &Path) -> Strings {
-    let source = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut entries = Strings::new();
-    for (i, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {
+// Both app.lang and Inno Setup custom messages are UTF-8 key/value files.
+fn read_catalog(path: &Path) -> Translations {
+    let source =
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut entries = Translations::new();
+    for (line_index, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         if line.is_empty() || line.starts_with('#') || line == "[CustomMessages]" {
             continue;
         }
         let (key, value) = line
             .split_once('=')
-            .unwrap_or_else(|| panic!("{}:{} expected key=value", path.display(), i + 1));
+            .unwrap_or_else(|| panic!("{}:{} expected key=value", path.display(), line_index + 1));
         assert!(
             !value.is_empty()
-                && (key == "@name" || key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
+                && (key == "@name"
+                    || key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')),
             "Invalid entry {}:{key}",
             path.display()
         );
+        // Decode the two escapes used by multiline labels and file filters.
         let text = value.replace("\\n", "\n").replace("\\0", "\0");
         assert!(
             entries.insert(key.to_owned(), text).is_none(),
@@ -28,13 +34,16 @@ fn read(path: &Path) -> Strings {
     entries
 }
 
-fn placeholders(value: &str, setup: bool) -> Vec<&str> {
-    let mut fields: Vec<_> = if setup {
+// Setup uses positional %1 fields. App messages use Rust's {name:format}.
+// Compare sorted lists so translations can reorder fields but cannot drop repeats.
+fn placeholders(value: &str, is_setup: bool) -> Vec<&str> {
+    let mut fields: Vec<_> = if is_setup {
         value
             .split('%')
             .skip(1)
-            .map(|s| {
-                s.split_at(s.bytes().take_while(u8::is_ascii_digit).count())
+            .map(|field| {
+                field
+                    .split_at(field.bytes().take_while(u8::is_ascii_digit).count())
                     .0
             })
             .collect()
@@ -42,21 +51,21 @@ fn placeholders(value: &str, setup: bool) -> Vec<&str> {
         value
             .split('{')
             .skip(1)
-            .map(|s| s.split_once('}').expect("unclosed placeholder").0)
+            .map(|field| field.split_once('}').expect("unclosed placeholder").0)
             .collect()
     };
     fields.sort_unstable();
     fields
 }
 
-fn validate(code: &str, entries: &Strings, reference: &Strings, setup: bool) {
+fn validate(code: &str, entries: &Translations, reference: &Translations, is_setup: bool) {
     for (key, english) in reference {
         let text = entries
             .get(key)
             .unwrap_or_else(|| panic!("{code}: missing {key}"));
         assert_eq!(
-            placeholders(text, setup),
-            placeholders(english, setup),
+            placeholders(text, is_setup),
+            placeholders(english, is_setup),
             "{code}: placeholders in {key}"
         );
         // Windows file dialog filters alternate labels and wildcard patterns.
@@ -79,63 +88,78 @@ fn validate(code: &str, entries: &Strings, reference: &Strings, setup: bool) {
 }
 
 pub fn generate() {
-    let root = Path::new("../locales");
-    println!("cargo:rerun-if-changed={}", root.display());
-    let mut codes: Vec<_> = fs::read_dir(root)
+    let locales = Path::new("../locales");
+    println!("cargo:rerun-if-changed={}", locales.display());
+    let mut codes: Vec<_> = fs::read_dir(locales)
         .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.join("app.lang").is_file())
-        .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("app.lang").is_file())
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
         .collect();
     // Preserve the existing combo box order. Only codes are persisted.
-    codes.sort_by_key(|s| {
+    codes.sort_by_key(|code| {
         (
-            match s.as_str() {
+            match code.as_str() {
                 "ru" => 0,
                 "en" => 1,
                 _ => 2,
             },
-            s.clone(),
+            code.clone(),
         )
     });
     assert_eq!(codes.first().map(String::as_str), Some("ru"));
-    let en = read(&root.join("en/app.lang"));
-    let setup = read(&root.join("en/setup.isl"));
-    let mut out = String::from("pub const LANGUAGES:&[(&str,&str)] = &[\n");
+    let english_app = read_catalog(&locales.join("en/app.lang"));
+    let english_setup = read_catalog(&locales.join("en/setup.isl"));
+    let mut generated = String::from("pub const LANGUAGES:&[(&str,&str)] = &[\n");
     let mut catalogs = vec![];
     for code in codes {
-        let dir = root.join(&code);
-        let strings = read(&dir.join("app.lang"));
-        validate(&code, &strings, &en, false);
-        validate(&code, &read(&dir.join("setup.isl")), &setup, true);
-        writeln!(out, "({code:?},{:?}),", strings["@name"]).unwrap();
+        let directory = locales.join(&code);
+        let strings = read_catalog(&directory.join("app.lang"));
+        validate(&code, &strings, &english_app, false);
+        validate(
+            &code,
+            &read_catalog(&directory.join("setup.isl")),
+            &english_setup,
+            true,
+        );
+        writeln!(generated, "({code:?},{:?}),", strings["@name"]).unwrap();
         catalogs.push(strings);
     }
-    out.push_str("];\npub mod messages {\n");
-    for key in en
+    generated.push_str("];\npub mod messages {\n");
+    for key in english_app
         .keys()
-        .filter(|k| !k.starts_with("FMT_") && k.as_str() != "@name")
+        .filter(|key| !key.starts_with("FMT_") && key.as_str() != "@name")
     {
-        let values: Vec<_> = catalogs.iter().map(|c| &c[key]).collect();
-        writeln!(out, "pub const {key}:[&str;{}]={values:?};", values.len()).unwrap();
+        let values: Vec<_> = catalogs.iter().map(|catalog| &catalog[key]).collect();
+        writeln!(
+            generated,
+            "pub const {key}:[&str;{}]={values:?};",
+            values.len()
+        )
+        .unwrap();
     }
     // Keep format! at the call site for compile-time type and argument checks.
-    out.push_str("}\n#[macro_export]\nmacro_rules! local_format {\n");
-    for key in en.keys().filter(|k| k.starts_with("FMT_")) {
+    generated.push_str("}\n#[macro_export]\nmacro_rules! local_format {\n");
+    for key in english_app.keys().filter(|key| key.starts_with("FMT_")) {
         writeln!(
-            out,
+            generated,
             "({key} $($args:tt)*) => {{ match $crate::i18n::language().index() {{"
         )
         .unwrap();
         for (index, catalog) in catalogs.iter().enumerate() {
-            writeln!(out, "{index} => format!({:?} $($args)*),", catalog[key]).unwrap();
+            writeln!(
+                generated,
+                "{index} => format!({:?} $($args)*),",
+                catalog[key]
+            )
+            .unwrap();
         }
-        out.push_str("_ => unreachable!(), } };\n");
+        generated.push_str("_ => unreachable!(), } };\n");
     }
-    out.push_str("}\n");
+    generated.push_str("}\n");
     fs::write(
         Path::new(&env::var_os("OUT_DIR").unwrap()).join("catalogs.rs"),
-        out,
+        generated,
     )
     .unwrap();
 }

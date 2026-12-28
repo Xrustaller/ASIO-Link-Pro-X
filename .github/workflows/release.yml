@@ -38,13 +38,14 @@ jobs:
           python -m pip install -r tests/requirements.txt
       - name: Build, test and package
         run: |
-          $options = @{}
-          if ($env:GITHUB_REF_TYPE -eq 'tag') { $options.Tag = $env:GITHUB_REF_NAME }
-          ./package-desktop.ps1 @options
+          # The packager checks the workspace version against the pushed tag.
+          $packageOptions = @{}
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $packageOptions.Tag = $env:GITHUB_REF_NAME }
+          ./package-desktop.ps1 @packageOptions
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $notes = "releases/$env:GITHUB_REF_NAME.md"
-            if (Test-Path -LiteralPath $notes) {
-              Copy-Item -LiteralPath $notes -Destination target/package/notes.md
+            $releaseNotesPath = "releases/$env:GITHUB_REF_NAME.md"
+            if (Test-Path -LiteralPath $releaseNotesPath) {
+              Copy-Item -LiteralPath $releaseNotesPath -Destination target/package/notes.md
             }
           }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -57,6 +58,8 @@ jobs:
             target/package/SHA256SUMS.txt
             target/package/notes.md
 
+  # Only tag pushes can publish. Reuse the tested Windows artifacts and
+  # verify their checksums before creating the release.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -72,8 +75,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check SHA256SUMS.txt
-          notes=()
-          if [[ -s notes.md ]]; then notes=(--notes-file notes.md); fi
+          notes_args=()
+          if [[ -s notes.md ]]; then notes_args=(--notes-file notes.md); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes "${notes[@]}" --title "ASIO Link Pro X $GITHUB_REF_NAME" \
+            --verify-tag --generate-notes "${notes_args[@]}" --title "ASIO Link Pro X $GITHUB_REF_NAME" \
             ASIO-Link-Pro-X-x64-Setup.exe ASIO-Link-Pro-X-x64.zip SHA256SUMS.txt

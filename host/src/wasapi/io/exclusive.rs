@@ -22,7 +22,9 @@ pub(super) unsafe fn open(
     let layout = Layout::parse(&wave.Format).ok_or(AUDCLNT_E_UNSUPPORTED_FORMAT)?;
     let (mut default, mut minimum) = (0, 0);
     client.GetDevicePeriod(Some(&mut default), Some(&mut minimum))?;
-    let period = default.max(minimum).max(TICKS_PER_SECOND / 100);
+    // Request at least 10 ms and respect a longer hardware period.
+    const MIN_PERIOD_TICKS: i64 = TICKS_PER_SECOND / 100;
+    let period = default.max(minimum).max(MIN_PERIOD_TICKS);
     let client = initialize(
         client,
         period,
@@ -107,18 +109,19 @@ fn negotiate(
             let stride = channels * (bits / 8);
             let mut wave = WAVEFORMATEXTENSIBLE {
                 Format: WAVEFORMATEX {
-                    wFormatTag: 0xfffe,
+                    wFormatTag: EXTENSIBLE_TAG,
                     nChannels: channels,
                     nSamplesPerSec: rate,
                     nAvgBytesPerSec: rate * u32::from(stride),
                     nBlockAlign: stride,
                     wBitsPerSample: bits,
-                    cbSize: 22,
+                    cbSize: EXTENSION_BYTES,
                 },
                 Samples: WAVEFORMATEXTENSIBLE_0 {
                     wValidBitsPerSample: valid,
                 },
-                dwChannelMask: if channels == 2 { 3 } else { 4 },
+                // Front left + right for stereo, front center for mono.
+                dwChannelMask: if channels == 2 { 0b011 } else { 0b100 },
                 SubFormat: kind,
             };
             // Some USB drivers only accept the legacy mono/stereo structure.

@@ -32,23 +32,43 @@ use windows::{
         UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
-thread_local! {static STATE:RefCell<Option<App>>=const{RefCell::new(None)};}
-fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
-    STATE.with(|s| f(s.borrow_mut().as_mut().unwrap()))
+// Space for an extended Windows path and its terminating UTF-16 NUL.
+const PATH_BUFFER_UNITS: usize = 32_768;
+
+// Only messages registered via RegisterWindowMessageW occupy this range.
+const FIRST_REGISTERED_MESSAGE: u32 = 0xc000;
+
+// WM_COMMAND packs a control ID in the low word and a notification in the high word.
+fn command_id(parameter: WPARAM) -> i32 {
+    i32::from(parameter.0 as u16)
 }
+
+fn notification_code(parameter: WPARAM) -> u32 {
+    (parameter.0 >> u16::BITS) as u32
+}
+
+// Each mixer thread owns one App. Drop the borrow before dispatching more window messages.
+thread_local! {
+    static STATE: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+fn app<R>(operation: impl FnOnce(&mut App) -> R) -> R {
+    STATE.with(|slot| operation(slot.borrow_mut().as_mut().unwrap()))
+}
+
 unsafe fn layout(win: HWND) -> (Layout, i32, i32) {
-    let mut r = RECT::default();
-    let _ = GetClientRect(win, &mut r);
+    let mut client = RECT::default();
+    let _ = GetClientRect(win, &mut client);
     (
-        Layout::for_client(r.right, r.bottom, GetDpiForWindow(win) as i32),
-        r.right.max(1),
-        r.bottom.max(1),
+        Layout::for_client(client.right, client.bottom, GetDpiForWindow(win) as i32),
+        client.right.max(1),
+        client.bottom.max(1),
     )
 }
 
 unsafe fn alert(win: HWND, msg: &str) {
     parameter::notice(win, "ASIO Link Pro X", msg, false);
 }
+
 unsafe fn confirm(win: HWND, msg: &str) -> bool {
     parameter::notice(win, "ASIO Link Pro X", msg, true)
 }
@@ -81,20 +101,21 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         let _ = InvalidateRect(Some(win), None, false);
     };
     let mouse = || {
-        let (l, w, h) = layout(win);
-        let client = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
-        (l, l.logical_point(client, w, h))
+        let (grid, width, height) = layout(win);
+        // Captured drags can leave the window, so both packed coordinates are signed.
+        let client = (lp.0 as i16 as i32, (lp.0 >> u16::BITS) as i16 as i32);
+        (grid, grid.logical_point(client, width, height))
     };
     if matches!(
         msg,
         WM_CLOSE | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_TIMER
-    ) && app(|a| a.switching)
+    ) && app(|model| model.switching)
     {
         return LRESULT(0);
     }
     if (matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
-        || (msg == WM_KEYDOWN && wp.0 != 27))
-        && app(|a| a.knob.is_some() || a.pressed_reset.is_some())
+        || (msg == WM_KEYDOWN && wp.0 != VK_ESCAPE.0 as usize))
+        && app(|model| model.knob.is_some() || model.pressed_reset.is_some())
     {
         return LRESULT(0);
     }
@@ -105,13 +126,13 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         }
         WM_TIMER if wp.0 == endpoint_names::TIMER => {
-            if app(|a| {
+            if app(|model| {
                 // A profile or rack change can clear the hover without WM_MOUSELEAVE.
-                if a.endpoints.pin != a.hover_pin {
-                    a.endpoints.select(win, None);
+                if model.endpoints.pin != model.hover_pin {
+                    model.endpoints.select(win, None);
                     return false;
                 }
-                a.endpoints.tick(win, a.wdm_width())
+                model.endpoints.tick(win, model.wdm_width())
             }) {
                 redraw()
             }
@@ -120,8 +141,9 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp.0 == daw::TIMER => daw::tick(win),
         WM_TIMER => live::tick(win, wp.0),
         WM_GETMINMAXINFO => {
-            let i = &mut *(lp.0 as *mut MINMAXINFO);
-            i.ptMinTrackSize = POINT { x: 940, y: 570 };
+            let limits = &mut *(lp.0 as *mut MINMAXINFO);
+            // Minimum outer window size. Layout::for_client applies its own logical minimum after DPI conversion.
+            limits.ptMinTrackSize = POINT { x: 940, y: 570 };
         }
         WM_NCLBUTTONDBLCLK if wp.0 == HTCAPTION as usize => {
             let _ = ShowWindow(
@@ -149,35 +171,37 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_DPICHANGED => {
             surface::invalidate();
             redraw();
-            let r = &*(lp.0 as *const RECT);
+            let suggested_bounds = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(
                 win,
                 None,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
+                suggested_bounds.left,
+                suggested_bounds.top,
+                suggested_bounds.right - suggested_bounds.left,
+                suggested_bounds.bottom - suggested_bounds.top,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
-            let (l, xy) = mouse();
-            app(|a| {
-                a.hover_pin = None;
-                a.endpoints.select(win, None);
+            let (grid, pointer) = mouse();
+            app(|model| {
+                model.hover_pin = None;
+                model.endpoints.select(win, None);
             });
             redraw();
-            let button = app(|a| {
-                l.controls(a).into_iter().find(|(area, act, _, enabled)| {
-                    (*enabled || act.is_reset()) && inside(xy, *area)
-                })
+            let button = app(|model| {
+                grid.controls(model)
+                    .into_iter()
+                    .find(|(area, act, _, enabled)| {
+                        (*enabled || act.is_reset()) && inside(pointer, *area)
+                    })
             });
             if let Some((area, act, _, enabled)) = button {
                 if act.is_reset() {
                     if enabled && msg == WM_LBUTTONDOWN {
-                        app(|a| {
-                            a.pressed_reset = Some(act);
-                            a.hover = Some(act);
+                        app(|model| {
+                            model.pressed_reset = Some(act);
+                            model.hover = Some(act);
                         });
                         if IsWindowVisible(win).as_bool() {
                             let _ = SetCapture(win);
@@ -186,29 +210,30 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     return LRESULT(0);
                 }
                 if let Action::Delay(group, _) | Action::Master(group) = act {
-                    if let Action::Delay(_, i) = act {
+                    if let Action::Delay(_, index) = act {
                         if msg == WM_RBUTTONDOWN {
-                            app(|a| a.reset_delay(group, i));
+                            app(|model| model.reset_delay(group, index));
                             redraw();
                             return LRESULT(0);
                         }
-                        if xy.0 > area.0 + 17 || xy.1 > area.1 + 15 {
-                            if msg == WM_LBUTTONDBLCLK && group != 4 {
+                        // Drag the knob itself. Double-clicking a WDM value opens numeric entry.
+                        if pointer.0 > area.0 + 17 || pointer.1 > area.1 + 15 {
+                            if msg == WM_LBUTTONDBLCLK && group != AUX_IN {
                                 action(win, act);
                             }
                             return LRESULT(0);
                         }
                     }
                     if msg != WM_RBUTTONDOWN {
-                        app(|a| {
+                        app(|model| {
                             let (pair, initial) = match act {
-                                Action::Delay(_, i) => (Some(i), a.delay(group, i)),
-                                _ => (None, a.profile.group_level(group).unwrap() as f64),
+                                Action::Delay(_, index) => (Some(index), model.delay(group, index)),
+                                _ => (None, model.profile.group_level(group).unwrap() as f64),
                             };
-                            a.knob = Some(model::Knob {
+                            model.knob = Some(model::Knob {
                                 group,
                                 pair,
-                                y: xy.1,
+                                y: pointer.1,
                                 initial,
                             });
                         });
@@ -224,68 +249,68 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
                 return LRESULT(0);
             }
-            if msg == WM_RBUTTONDOWN && app(|a| l.route_menu(xy, a)) {
+            if msg == WM_RBUTTONDOWN && app(|model| grid.route_menu(pointer, model)) {
                 action(win, Action::List);
                 redraw();
                 return LRESULT(0);
             }
-            let dragging = app(|a| {
-                let pin = l.pin(xy, a);
+            let dragging = app(|model| {
+                let pin = grid.pin(pointer, model);
                 let wire = if pin.is_none() || msg == WM_LBUTTONDBLCLK {
-                    l.wire(xy, a)
+                    grid.wire(pointer, model)
                 } else {
                     None
                 };
-                if let Some(p) = pin {
-                    a.begin(p, None, xy)
-                } else if let Some((r, p)) = wire {
-                    a.begin(p, Some(r), xy)
+                if let Some(pin) = pin {
+                    model.begin(pin, None, pointer)
+                } else if let Some((route, pin)) = wire {
+                    model.begin(pin, Some(route), pointer)
                 } else {
-                    a.drag = None;
-                    a.selected = None;
-                    a.note.clear()
+                    model.drag = None;
+                    model.selected = None;
+                    model.note.clear()
                 }
                 if msg == WM_LBUTTONDBLCLK {
-                    if let (Some(d), Some((r, _))) = (&mut a.drag, wire) {
+                    if let (Some(drag), Some((route, _))) = (&mut model.drag, wire) {
                         // A line crossing a tile is still clickable. At a shared
                         // dot require a selected cable instead of guessing one.
-                        if !ends(r).contains(&d.origin) || d.cable == Some(r) {
-                            d.delete_at = Some((xy, r));
+                        if !ends(route).contains(&drag.origin) || drag.cable == Some(route) {
+                            drag.delete_at = Some((pointer, route));
                         }
                     }
                 }
                 if msg == WM_RBUTTONDOWN {
-                    a.drag = None
+                    model.drag = None
                 }
-                a.drag.is_some()
+                model.drag.is_some()
             });
             if dragging && IsWindowVisible(win).as_bool() {
                 let _ = SetCapture(win);
             }
-            if msg == WM_RBUTTONDOWN && app(|a| a.selected.is_some()) {
+            if msg == WM_RBUTTONDOWN && app(|model| model.selected.is_some()) {
                 action(win, Action::Gain)
             }
             redraw()
         }
         windows::Win32::UI::Controls::WM_MOUSELEAVE => {
-            if app(|a| {
-                let shown = a.endpoints.pin.is_some();
-                a.endpoints.select(win, None);
-                shown | a.hover.take().is_some() | a.hover_pin.take().is_some()
+            if app(|model| {
+                let shown = model.endpoints.pin.is_some();
+                model.endpoints.select(win, None);
+                shown | model.hover.take().is_some() | model.hover_pin.take().is_some()
             }) {
                 redraw()
             }
         }
         WM_MOUSEMOVE => {
-            let (l, xy) = mouse();
-            if app(|a| {
-                if a.knob.is_some() {
-                    a.turn(xy.1)
-                } else if let Some(d) = &mut a.drag {
-                    d.move_to(xy)
+            let (grid, pointer) = mouse();
+            if app(|model| {
+                if model.knob.is_some() {
+                    model.turn(pointer.1)
+                } else if let Some(drag) = &mut model.drag {
+                    drag.move_to(pointer)
                 } else {
-                    let (hit, hand) = l.hover(a, xy);
-                    if (hand || a.pressed_reset.is_some()) && IsWindowVisible(win).as_bool() {
+                    let (hit, hand) = grid.hover(model, pointer);
+                    if (hand || model.pressed_reset.is_some()) && IsWindowVisible(win).as_bool() {
                         if let Ok(cursor) =
                             LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW })
                         {
@@ -293,14 +318,14 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         }
                     }
                     let pin = if hit.is_none() {
-                        l.hovered_pin(xy, a)
+                        grid.hovered_pin(pointer, model)
                     } else {
                         None
                     };
-                    let wdm = pin.filter(|p| matches!(p.0, 2 | 3));
-                    if hit != a.hover || pin != a.hover_pin || wdm != a.endpoints.pin {
-                        a.hover_pin = pin;
-                        a.endpoints.select(win, wdm);
+                    let wdm = pin.filter(|pin| matches!(pin.0, SPEAKERS_IN | MIX_OUT));
+                    if hit != model.hover || pin != model.hover_pin || wdm != model.endpoints.pin {
+                        model.hover_pin = pin;
+                        model.endpoints.select(win, wdm);
                         if hit.is_some() || pin.is_some() {
                             let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -309,7 +334,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                                 ..Default::default()
                             });
                         }
-                        a.hover = hit;
+                        model.hover = hit;
                         true
                     } else {
                         false
@@ -320,21 +345,24 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         }
         WM_LBUTTONUP => {
-            let (l, xy) = mouse();
-            let clicked = app(|a| {
-                if let Some(pressed) = a.pressed_reset.take() {
-                    let hit = l.controls(a).into_iter().any(|(area, act, _, enabled)| {
-                        act == pressed && enabled && inside(xy, area)
-                    });
-                    a.hover = hit.then_some(pressed);
-                    return a.hover;
+            let (grid, pointer) = mouse();
+            let clicked = app(|model| {
+                if let Some(pressed) = model.pressed_reset.take() {
+                    let hit = grid
+                        .controls(model)
+                        .into_iter()
+                        .any(|(area, act, _, enabled)| {
+                            act == pressed && enabled && inside(pointer, area)
+                        });
+                    model.hover = hit.then_some(pressed);
+                    return model.hover;
                 }
-                if a.knob.is_some() {
-                    a.turn(xy.1);
-                    a.finish_turn(false);
-                } else if let Some(d) = &mut a.drag {
-                    d.move_to(xy);
-                    a.drop_at(l.pin(xy, a))
+                if model.knob.is_some() {
+                    model.turn(pointer.1);
+                    model.finish_turn(false);
+                } else if let Some(drag) = &mut model.drag {
+                    drag.move_to(pointer);
+                    model.drop_at(grid.pin(pointer, model))
                 }
                 None
             });
@@ -347,31 +375,40 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             redraw()
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
-            app(|a| {
-                a.pressed_reset = None;
-                a.drag = None;
-                a.finish_turn(true);
+            app(|model| {
+                model.pressed_reset = None;
+                model.drag = None;
+                model.finish_turn(true);
             });
             redraw()
         }
         WM_KEYDOWN => {
-            let ctrl = GetKeyState(17) < 0;
+            const KEY_F4: usize = VK_F4.0 as usize;
+            const KEY_O: usize = VK_O.0 as usize;
+            const KEY_N: usize = VK_N.0 as usize;
+            const KEY_S: usize = VK_S.0 as usize;
+            const KEY_Z: usize = VK_Z.0 as usize;
+            const KEY_DELETE: usize = VK_DELETE.0 as usize;
+            const KEY_ESCAPE: usize = VK_ESCAPE.0 as usize;
+            let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
             match (ctrl, wp.0) {
-                (_, 115) => action(win, Action::Tool),
-                _ if wp.0 != 27 && app(|a| a.drag.is_some()) => (),
-                (true, 79) => action(win, Action::Open),
-                (true, 78) => action(win, Action::Create),
-                (true, 83) if GetKeyState(16) < 0 => action(win, Action::SaveAs),
-                (true, 83) => action(win, Action::Save),
-                (true, 90) => action(win, Action::Undo),
-                (_, 46) => action(win, Action::Delete),
-                (_, 27) => {
-                    app(|a| {
-                        a.pressed_reset = None;
-                        a.drag = None;
-                        a.finish_turn(true);
-                        a.selected = None;
-                        a.note.clear()
+                (_, KEY_F4) => action(win, Action::Tool),
+                _ if wp.0 != KEY_ESCAPE && app(|model| model.drag.is_some()) => (),
+                (true, KEY_O) => action(win, Action::Open),
+                (true, KEY_N) => action(win, Action::Create),
+                (true, KEY_S) if GetKeyState(i32::from(VK_SHIFT.0)) < 0 => {
+                    action(win, Action::SaveAs)
+                }
+                (true, KEY_S) => action(win, Action::Save),
+                (true, KEY_Z) => action(win, Action::Undo),
+                (_, KEY_DELETE) => action(win, Action::Delete),
+                (_, KEY_ESCAPE) => {
+                    app(|model| {
+                        model.pressed_reset = None;
+                        model.drag = None;
+                        model.finish_turn(true);
+                        model.selected = None;
+                        model.note.clear()
                     });
                     if IsWindowVisible(win).as_bool() {
                         let _ = ReleaseCapture();
@@ -382,7 +419,13 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         }
         WM_CLOSE
-            if app(|a| a.daw.is_some() && a.live.as_ref().is_some_and(|l| l.primary.is_some())) =>
+            if app(|model| {
+                model.daw.is_some()
+                    && model
+                        .live
+                        .as_ref()
+                        .is_some_and(|grid| grid.primary.is_some())
+            }) =>
         {
             let _ = ShowWindow(win, SW_HIDE);
         }
@@ -407,33 +450,39 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     }
     LRESULT(0)
 }
+
 unsafe fn run(embedded: bool) -> windows::core::Result<()> {
     let since = std::time::Instant::now();
+    // A DLL may only adjust its own UI thread. The DAW owns the process-wide DPI policy.
     if embedded {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     } else {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     tool::load_language();
-    let mut a = App::new();
+    let mut model = App::new();
     let auto = if embedded {
-        daw::load(&mut a, std::process::id())?
+        daw::load(&mut model, std::process::id())?
     } else {
         let mut args = std::env::args_os().skip(1);
-        let file = args.next().filter(|s| s != "--startup");
+        // The standalone EXE accepts an optional profile, --startup or --daw PID.
+        let file = args.next().filter(|value| value != "--startup");
         let from_daw = file.as_deref() == Some(std::ffi::OsStr::new("--daw"));
         if from_daw {
-            let Some(pid) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok()) else {
+            let Some(pid) = args
+                .next()
+                .and_then(|value| value.to_str()?.parse::<u32>().ok())
+            else {
                 return Ok(());
             };
-            daw::load(&mut a, pid)?
+            daw::load(&mut model, pid)?
         } else {
-            let auto = tool::load(&mut a, file.is_none());
-            profiles::startup(&mut a, file, auto)
+            let auto = tool::load(&mut model, file.is_none());
+            profiles::startup(&mut model, file, auto)
         }
     };
-    let from_daw = a.daw.is_some();
-    STATE.with(|s| *s.borrow_mut() = Some(a));
+    let from_daw = model.daw.is_some();
+    STATE.with(|value| *value.borrow_mut() = Some(model));
     let win = create_window()?;
     tray::install(win);
     if from_daw {
@@ -455,6 +504,7 @@ unsafe fn run(embedded: bool) -> windows::core::Result<()> {
     }
     Ok(())
 }
+
 pub fn standalone() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--reset-settings")) {
         if let Err(e) = reset::run() {
@@ -483,7 +533,7 @@ fn session(embedded: bool) {
         if let Err(e) = run(embedded) {
             alert(HWND::default(), &e.to_string())
         }
-        drop(STATE.with(|s| s.borrow_mut().take()));
+        drop(STATE.with(|slot| slot.borrow_mut().take()));
         CoUninitialize();
     }
 }
@@ -499,17 +549,18 @@ unsafe fn own_module() -> windows::core::Result<HMODULE> {
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
-    let inst = HINSTANCE(own_module()?.0);
-    let class_name = HSTRING::from(app(|a| {
-        a.daw
+    let instance = HINSTANCE(own_module()?.0);
+    let class_name = HSTRING::from(app(|model| {
+        model
+            .daw
             .as_ref()
-            .map(|d| format!("AsioLinkProX-{}", d.pid))
+            .map(|session| format!("AsioLinkProX-{}", session.pid))
             .unwrap_or_else(|| "AsioRustDesktopX64".into())
     }));
     let class = PCWSTR(class_name.as_ptr());
-    let wc = WNDCLASSW {
+    let window_class = WNDCLASSW {
         lpfnWndProc: Some(proc),
-        hInstance: inst,
+        hInstance: instance,
         lpszClassName: class,
         hCursor: LoadCursorW(None, IDC_ARROW)?,
         hIcon: theme::icon(32),
@@ -517,7 +568,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         ..Default::default()
     };
     // A pinned DLL can reopen its window after the DAW releases ASIO.
-    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+    if RegisterClassW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
         return Err(windows::core::Error::from_thread());
     }
     let win = CreateWindowExW(
@@ -529,16 +580,18 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
+        // Leave space for the desktop margins and taskbar on small screens.
         1240.min(GetSystemMetrics(SM_CXSCREEN) - 40),
         770.min(GetSystemMetrics(SM_CYSCREEN) - 85),
         None,
         None,
-        Some(inst),
+        Some(instance),
         None,
     )?;
     theme::caption(win);
     Ok(win)
 }
+
 #[cfg(test)]
 mod tests;
 

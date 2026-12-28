@@ -1,4 +1,17 @@
 use std::time::Duration;
+
+// Stable row order shared with Activity and the desktop meter display.
+pub(super) mod row {
+    pub const DRIVER_OUT: usize = 0;
+    pub const DRIVER_IN: usize = 1;
+    pub const SPEAKERS: usize = 2;
+    pub const MIX: usize = 3;
+    pub const NETWORK_IN: usize = 4;
+    pub const NETWORK_OUT: usize = 5;
+    pub const HOST_IN: usize = 6;
+    pub const HOST_OUT: usize = 7;
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Meter(pub [f32; 64]);
 impl Default for Meter {
@@ -6,21 +19,26 @@ impl Default for Meter {
         Self([0.; 64])
     }
 }
+
 impl Meter {
     pub(super) fn active_channels(&self) -> u64 {
-        self.0
-            .iter()
-            .enumerate()
-            .fold(0, |bits, (i, x)| bits | (u64::from(*x > 0.) << i))
+        self.0.iter().enumerate().fold(0, |bits, (channel, peak)| {
+            bits | (u64::from(*peak > 0.) << channel)
+        })
     }
 
     pub(crate) fn record(&mut self, samples: &[f64], frames: usize) {
         for (peak, channel) in self.0.iter_mut().zip(samples.chunks_exact(frames)) {
-            // Test for digital silence without treating subnormals as zero.
+            // Shift away only the sign bit. Both +0 and -0 count as silence,
+            // while subnormal samples still take the regular peak path.
             // Gate the full scan on the first sample, so active channels keep
             // the single-pass peak loop below.
             if channel[0].to_bits() << 1 == 0
-                && channel.iter().fold(0_u64, |bits, x| bits | x.to_bits()) << 1 == 0
+                && channel
+                    .iter()
+                    .fold(0_u64, |bits, sample| bits | sample.to_bits())
+                    << 1
+                    == 0
             {
                 *peak = peak.max(0.);
                 continue;
@@ -31,25 +49,28 @@ impl Meter {
             let mut maxima = [0.0_f64; 4];
             for group in groups {
                 for i in 0..4 {
-                    let x = group[i].abs();
-                    if x > maxima[i] {
-                        maxima[i] = x;
+                    let sample = group[i].abs();
+                    if sample > maxima[i] {
+                        maxima[i] = sample;
                     }
                 }
             }
             let value = maxima.into_iter().fold(0.0_f64, f64::max);
-            let value = tail.iter().fold(value, |p, x| p.max(x.abs()));
+            let value = tail
+                .iter()
+                .fold(value, |maximum, sample| maximum.max(sample.abs()));
             *peak = peak.max(value as f32);
         }
     }
 }
+
 pub(crate) fn active(samples: &[f64], frames: usize) -> u64 {
     samples
         .chunks_exact(frames)
         .take(64)
         .enumerate()
-        .fold(0, |bits, (i, ch)| {
-            bits | ((ch.iter().any(|&v| v != 0.) as u64) << i)
+        .fold(0, |bits, (index, channel)| {
+            bits | ((channel.iter().any(|&sample| sample != 0.) as u64) << index)
         })
 }
 
@@ -70,6 +91,7 @@ pub struct Timing {
     pub missed: u64,
     pub overloads: u64,
 }
+
 impl Timing {
     pub(crate) fn begin(&mut self, graph_wait: Duration) {
         self.graph_wait = graph_wait.as_micros() as u64;
@@ -78,6 +100,7 @@ impl Timing {
         self.clients = 0;
         self.output = 0;
     }
+
     pub(crate) fn finish(&mut self, elapsed: Duration, period: Duration) {
         self.processing = elapsed.as_micros() as u64;
         self.max_processing = self.max_processing.max(self.processing);
@@ -88,12 +111,15 @@ impl Timing {
         }
     }
 }
+
 /// Activity since the last successful poll, including single-sample transients.
 #[derive(Default, Debug)]
 pub struct Activity {
     pub timing: Timing,
     pub wdm: Option<asio_link_core::wdm::Monitor>,
     pub wdm_waits: Option<crate::vad::TransferWaits>,
+    /// One bit per channel. Row order is DRIVER OUT, DRIVER IN, SPEAKERS,
+    /// MIX, NETWORK IN/OUT and HOST IN/OUT.
     pub rows: [u64; 8],
     pub peaks: [Meter; 8],
     pub aux_peaks: [Meter; 4],
@@ -102,6 +128,7 @@ pub struct Activity {
     pub reset_reason: Option<ResetReason>,
     pub daw_progress: Option<(u64, u64)>,
 }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResetReason {
     Stalled,
@@ -154,8 +181,8 @@ mod tests {
             let mut expected = [0.0_f32; 64];
             for block in 0..4 {
                 let mut samples = vec![0.; 64 * frames];
-                for (i, ch) in samples.chunks_exact_mut(frames).enumerate() {
-                    ch[(i + block) % frames] = match (i + block) % 9 {
+                for (i, channel) in samples.chunks_exact_mut(frames).enumerate() {
+                    channel[(i + block) % frames] = match (i + block) % 9 {
                         0 => f64::NAN,
                         1 => f64::NEG_INFINITY,
                         2 => -0.,
@@ -163,7 +190,9 @@ mod tests {
                         4 => 1.25,
                         _ => -(i as f64) / 64.,
                     };
-                    let peak = ch.iter().fold(0.0_f64, |p, x| p.max(x.abs()));
+                    let peak = channel
+                        .iter()
+                        .fold(0.0_f64, |maximum, sample| maximum.max(sample.abs()));
                     expected[i] = expected[i].max(peak as f32);
                 }
                 meter.record(&samples, frames);
@@ -182,13 +211,13 @@ mod tests {
                 .map(|i| (i % 113) as f64 / 55. - 1.)
                 .collect();
             let mut times = [0; 9];
-            for ns in &mut times {
+            for elapsed_ns in &mut times {
                 let start = Instant::now();
                 for _ in 0..512 {
                     meter.record(black_box(&samples), frames);
                     black_box(&meter);
                 }
-                *ns = start.elapsed().as_nanos() / 512;
+                *elapsed_ns = start.elapsed().as_nanos() / 512;
             }
             times.sort_unstable();
             println!("METER 64 {frames} {}", times[4]);

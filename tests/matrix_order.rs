@@ -3,24 +3,24 @@ use asio_link_core::matrix::{transfer, Matrix};
 #[test]
 fn unity_routes_copy_only_available_channels_and_clear_the_rest() {
     let samples = [-0.0, f64::from_bits(0x7ff8_0000_0000_0042), -1.5, 0.25, 0.0];
-    let f = samples.len();
+    let frames = samples.len();
     for n in [0, 1, 3, 64] {
         let matrix = Matrix::new((0..n).rev().map(|i| (i, i, 1.)).collect()).unwrap();
         assert!(matrix.is_identity(n));
         assert!(!matrix.is_identity(n + 1));
         for (inputs, outputs) in [(0, 4), (4, 0), (1, 3), (3, 1), (64, 64), (64, 65)] {
             let input = samples.repeat(inputs);
-            let mut out = vec![1.; f * outputs];
-            matrix.render(f, &input, &mut out).unwrap();
-            let copied = n.min(inputs).min(outputs) * f;
+            let mut out = vec![1.; frames * outputs];
+            matrix.render(frames, &input, &mut out).unwrap();
+            let copied = n.min(inputs).min(outputs) * frames;
             for (i, sample) in out.iter().enumerate() {
                 let expected = if i < copied { input[i] } else { 0. };
                 assert_eq!(sample.to_bits(), expected.to_bits());
             }
         }
         assert!(matrix.render(0, &[], &mut []).is_err());
-        assert!(matrix.render(f, &[1.], &mut []).is_err());
-        assert!(matrix.render(f, &[], &mut [1.]).is_err());
+        assert!(matrix.render(frames, &[1.], &mut []).is_err());
+        assert!(matrix.render(frames, &[], &mut [1.]).is_err());
     }
 }
 

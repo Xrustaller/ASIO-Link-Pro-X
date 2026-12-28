@@ -25,12 +25,16 @@ impl TestDaw {
             .spawn()
             .unwrap();
         // All phases share the original deadline, including the first marker.
-        let seconds = if mode == "negotiate" { 8 } else { 16 };
+        let timeout = if mode == "negotiate" {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(16)
+        };
         let mut client = Self {
             child,
             marker,
             mode: mode.into(),
-            deadline: Instant::now() + Duration::from_secs(seconds),
+            deadline: Instant::now() + timeout,
         };
         client.wait_marker(5);
         client

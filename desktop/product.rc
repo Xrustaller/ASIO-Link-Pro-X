@@ -1,16 +1,18 @@
+// resources.rs adds the active tray icon as resource 102.
 101 ICON "asiolink.ico"
 1 VERSIONINFO
 FILEVERSION ASIO_VERSION_NUM
 PRODUCTVERSION ASIO_VERSION_NUM
-FILEOS 0x40004
+FILEOS 0x40004 // VOS_NT_WINDOWS32
 #ifdef DRIVER_DLL
-FILETYPE 2
+FILETYPE 2 // VFT_DLL
 #else
-FILETYPE 1
+FILETYPE 1 // VFT_APP
 #endif
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
+  // Match VarFileInfo below. 0409 is US English, 04B0 is Unicode code page 1200.
   BLOCK "040904B0"
   BEGIN
    VALUE "ProductName", "ASIO Link Pro X\0"

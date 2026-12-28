@@ -1,18 +1,18 @@
 use super::*;
 
-pub fn name(g: u32, rack: u8) -> &'static str {
-    match g {
-        1 => "ASIO DRIVER IN",
-        2 => "ASIOVADPRO SPEAKERS IN",
-        3 => "ASIOVADPRO MIX OUT",
-        4 if rack == 6 => "LOOPER IN",
-        5 if rack == 6 => "LOOPER OUT",
-        4 if rack == 8 => "NETWORK 2 IN",
-        5 if rack == 8 => "NETWORK 2 OUT",
-        4 => "NETWORK IN",
-        5 => "NETWORK OUT",
-        6 => "ASIO HOST IN",
-        7 => "ASIO HOST OUT",
+pub fn name(group: u32, rack: u8) -> &'static str {
+    match group {
+        DRIVER_IN => "ASIO DRIVER IN",
+        SPEAKERS_IN => "ASIOVADPRO SPEAKERS IN",
+        MIX_OUT => "ASIOVADPRO MIX OUT",
+        AUX_IN if rack == LOOPER_TAB => "LOOPER IN",
+        AUX_OUT if rack == LOOPER_TAB => "LOOPER OUT",
+        AUX_IN if rack == NETWORK2_TAB => "NETWORK 2 IN",
+        AUX_OUT if rack == NETWORK2_TAB => "NETWORK 2 OUT",
+        AUX_IN => "NETWORK IN",
+        AUX_OUT => "NETWORK OUT",
+        HOST_IN => "ASIO HOST IN",
+        HOST_OUT => "ASIO HOST OUT",
         WINDOWS_IN => "WINDOWS IN",
         WINDOWS_OUT => "WINDOWS OUT",
         DRIVER_OUT => "ASIO DRIVER OUT",
@@ -49,20 +49,20 @@ impl WdmChannel {
 pub(crate) fn pin_text(Pin(group, index): Pin, rack: u8, width: u8) -> String {
     let title = name(group, rack);
     if matches!(group, WINDOWS_IN | WINDOWS_OUT) {
-        format!("{title} {}", WdmChannel::new(index, 2).label())
-    } else if matches!(group, 2 | 3) {
+        format!("{title} {}", WdmChannel::new(index, LANES_PER_SLOT).label())
+    } else if matches!(group, SPEAKERS_IN | MIX_OUT) {
         format!("{title} {}", WdmChannel::new(index, width).label())
     } else {
         format!("{title} {:02}", index + 1)
     }
 }
 
-pub(crate) fn route_text(r: Route, rack: u8, width: u8) -> String {
+pub(crate) fn route_text(route: Route, rack: u8, width: u8) -> String {
     // OAS stores the rack end first even when it receives the signal.
-    let [rack_pin, bus] = ends(r);
-    let (from, to) = match r.group {
-        1 | 2 | 4 | WINDOWS_IN => (rack_pin, bus),
-        3 | 5 | DRIVER_OUT | WINDOWS_OUT => (bus, rack_pin),
+    let [rack_pin, bus] = ends(route);
+    let (from, to) = match route.group {
+        DRIVER_IN | SPEAKERS_IN | AUX_IN | WINDOWS_IN => (rack_pin, bus),
+        MIX_OUT | AUX_OUT | DRIVER_OUT | WINDOWS_OUT => (bus, rack_pin),
         _ => unreachable!(),
     };
     format!(
@@ -73,11 +73,18 @@ pub(crate) fn route_text(r: Route, rack: u8, width: u8) -> String {
 }
 
 // The three banks in Probe::measure are driver input, WDM and DAW return.
-pub(crate) const TEST_SOURCES: [u32; 3] = [1, 2, 7];
+pub(crate) const TEST_SOURCES: [u32; 3] = [DRIVER_IN, SPEAKERS_IN, HOST_OUT];
 
 pub(crate) fn src_label(source: Option<usize>, width: u8) -> String {
     match source {
-        Some(n) => pin_text(Pin(TEST_SOURCES[n / 32], (n % 32) as u8), 4, width),
+        Some(source_index) => pin_text(
+            Pin(
+                TEST_SOURCES[source_index / PROBE_CHANNELS],
+                (source_index % PROBE_CHANNELS) as u8,
+            ),
+            NETWORK_TAB,
+            width,
+        ),
         None => asio_link_host::tr!(OFF).into(),
     }
 }
@@ -95,10 +102,10 @@ mod tests {
                 for sub in 1..=width {
                     let suffix = format!("{device:02} · {channel} {sub}");
                     let speakers = format!("ASIOVADPRO SPEAKERS IN {suffix}");
-                    assert_eq!(pin_text(Pin(2, index), 4, width), speakers);
+                    assert_eq!(pin_text(Pin(SPEAKERS_IN, index), 4, width), speakers);
                     assert_eq!(src_label(Some(32 + usize::from(index)), width), speakers);
                     assert_eq!(
-                        pin_text(Pin(3, index), 4, width),
+                        pin_text(Pin(MIX_OUT, index), 4, width),
                         format!("ASIOVADPRO MIX OUT {suffix}")
                     );
                     index += 1;

@@ -2,9 +2,10 @@ use super::*;
 use asio_link_host::{wasapi, Meter};
 
 pub(super) const TIMER: usize = 79;
-const FAST: u32 = 15;
-const IDLE: u32 = 30;
-const RELEASE: Duration = Duration::from_millis(250);
+const ACTIVE_INTERVAL_MS: u32 = 15;
+const IDLE_INTERVAL_MS: u32 = 30;
+const SAME_BLOCK_GRACE: Duration = Duration::from_millis(100);
+const LEVEL_RELEASE: Duration = Duration::from_millis(250);
 const IDLE_AFTER: Duration = Duration::from_millis(500);
 const PEAK_FALL: Duration = Duration::from_millis(900);
 
@@ -18,10 +19,10 @@ struct PeakMarker {
 
 impl PeakMarker {
     fn advance(&mut self, level: &mut f32, raw: f32, elapsed: Duration, fall: f32) -> bool {
-        let previous = self.line;
+        let previous_line = self.line;
         self.update(raw, elapsed);
         let next = raw.clamp(0., 1.).max(*level - fall);
-        let changed = next != *level || self.line != previous;
+        let changed = next != *level || self.line != previous_line;
         *level = next;
         changed
     }
@@ -30,8 +31,8 @@ impl PeakMarker {
         self.age = self.age.saturating_add(elapsed);
         if self.age > PEAK_HOLD {
             // Smoothstep uses elapsed time so a delayed frame never extends the fall.
-            let t = ((self.age - PEAK_HOLD).as_secs_f32() / PEAK_FALL.as_secs_f32()).min(1.);
-            self.line = self.value.min(1.) * (1. - t * t * (3. - 2. * t));
+            let progress = ((self.age - PEAK_HOLD).as_secs_f32() / PEAK_FALL.as_secs_f32()).min(1.);
+            self.line = self.value.min(1.) * (1. - progress * progress * (3. - 2. * progress));
         }
         if raw > 0. && (raw >= self.value || (self.age > PEAK_HOLD && raw >= self.line)) {
             self.value = raw;
@@ -41,10 +42,10 @@ impl PeakMarker {
     }
 }
 
-struct PeakRow([PeakMarker; 64]);
+struct PeakRow([PeakMarker; METER_CHANNELS]);
 impl Default for PeakRow {
     fn default() -> Self {
-        Self([PeakMarker::default(); 64])
+        Self([PeakMarker::default(); METER_CHANNELS])
     }
 }
 
@@ -63,12 +64,12 @@ struct MeterClock {
 
 #[derive(Default)]
 pub(super) struct Display {
-    pub(super) service_changes: [u64; 12],
+    pub(super) service_changes: [u64; METER_ROWS],
     pub(super) previous: Option<refresh::Frame>,
-    levels: [Meter; 12],
-    markers: [PeakRow; 12],
+    levels: [Meter; METER_ROWS],
+    markers: [PeakRow; METER_ROWS],
     // Fast reads drain the host. Return their maxima to the next service poll.
-    pending: [Meter; 12],
+    pending: [Meter; METER_ROWS],
     clock: MeterClock,
     // The service timer also drains the main rows. Windows peaks are read
     // only by the fast timer, so measure elapsed time independently.
@@ -83,25 +84,31 @@ impl MeterClock {
     fn step(&mut self, blocks: u64, now: Instant) -> (Duration, f32) {
         // A second read of the same block is not silence. Still decay if audio stalls.
         let hold = match self.block {
-            Some((id, at)) if id == blocks => {
-                now.saturating_duration_since(at) < Duration::from_millis(100)
+            Some((last_block, first_seen)) if last_block == blocks => {
+                now.saturating_duration_since(first_seen) < SAME_BLOCK_GRACE
             }
             _ => {
                 self.block = Some((blocks, now));
                 false
             }
         };
-        let elapsed = self
-            .last
-            .replace(now)
-            .map_or(RELEASE, |t| now.saturating_duration_since(t));
+        let elapsed = self.last.replace(now).map_or(LEVEL_RELEASE, |last_tick| {
+            now.saturating_duration_since(last_tick)
+        });
         let fall = if hold {
             0.
         } else {
-            elapsed.as_secs_f32() / RELEASE.as_secs_f32()
+            elapsed.as_secs_f32() / LEVEL_RELEASE.as_secs_f32()
         };
         (elapsed, fall)
     }
+}
+
+// Even a mono endpoint reserves two lanes so reconnecting it cannot move
+// any later endpoint's meters or leave a stale right-channel peak behind.
+fn windows_lanes(slot: usize) -> std::ops::Range<usize> {
+    let first = 2 * slot;
+    first..first + 2
 }
 
 impl Display {
@@ -122,7 +129,7 @@ impl Display {
             for (slot, port) in ports.iter_mut().enumerate() {
                 if self.windows_sessions[row][slot] != sessions[row][slot] {
                     *port = wasapi::PortStatus::default();
-                    self.windows[row][2 * slot..2 * slot + 2].fill(WindowsLane::default());
+                    self.windows[row][windows_lanes(slot)].fill(WindowsLane::default());
                 }
             }
         }
@@ -139,12 +146,12 @@ impl Display {
     ) -> bool {
         let (elapsed, fall) = self.windows_clock.step(blocks, now);
         let mut dirty = previous != next;
-        for (row, old, new) in [
+        for (row, previous_ports, current_ports) in [
             (0, &previous.inputs, &next.inputs),
             (1, &previous.outputs, &next.outputs),
         ] {
-            for (slot, (before, port)) in old.iter().zip(new).enumerate() {
-                let pair = &mut self.windows[row][2 * slot..2 * slot + 2];
+            for (slot, (before, port)) in previous_ports.iter().zip(current_ports).enumerate() {
+                let pair = &mut self.windows[row][windows_lanes(slot)];
                 if before.online != port.online
                     || before.rate != port.rate
                     || before.channels != port.channels
@@ -182,24 +189,24 @@ impl Display {
         blocks: u64,
         now: Instant,
         fast: bool,
-    ) -> [u64; 12] {
+    ) -> [u64; METER_ROWS] {
         let (elapsed, fall) = self.clock.step(blocks, now);
-        let mut dirty = [0; 12];
-        for (r, meter) in rows.enumerate() {
-            for (ch, &raw) in meter.0.iter().enumerate() {
-                let shown = &mut self.levels[r].0[ch];
-                let marker = &mut self.markers[r].0[ch];
+        let mut dirty = [0; METER_ROWS];
+        for (row, meter) in rows.enumerate() {
+            for (channel, &raw) in meter.0.iter().enumerate() {
+                let shown = &mut self.levels[row].0[channel];
+                let marker = &mut self.markers[row].0[channel];
                 if raw > 0. {
                     self.active = Some(now);
                     if fast {
-                        let peak = &mut self.pending[r].0[ch];
+                        let peak = &mut self.pending[row].0[channel];
                         *peak = peak.max(raw);
                     }
                 } else if *shown == 0. && marker.line == 0. {
                     continue;
                 }
                 if marker.advance(shown, raw, elapsed, fall) || raw > 1. {
-                    dirty[r] |= 1 << ch;
+                    dirty[row] |= 1 << channel;
                 }
             }
         }
@@ -213,18 +220,18 @@ impl Display {
             now,
             false,
         );
-        for (r, meter) in activity
+        for (row, meter) in activity
             .peaks
             .iter_mut()
             .chain(&mut activity.aux_peaks)
             .enumerate()
         {
-            for (ch, peak) in meter.0.iter_mut().enumerate() {
-                let pending = std::mem::take(&mut self.pending[r].0[ch]);
+            for (channel, peak) in meter.0.iter_mut().enumerate() {
+                let pending = std::mem::take(&mut self.pending[row].0[channel]);
                 if pending > 0. {
                     *peak = peak.max(pending);
-                    if r < 8 {
-                        activity.rows[r] |= 1 << ch;
+                    if row < PRIMARY_METER_ROWS {
+                        activity.rows[row] |= 1 << channel;
                     }
                 }
             }
@@ -234,18 +241,23 @@ impl Display {
     fn interval(&self, now: Instant) -> u32 {
         if self
             .active
-            .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_AFTER)
+            .is_some_and(|last_signal| now.saturating_duration_since(last_signal) >= IDLE_AFTER)
         {
-            IDLE
+            IDLE_INTERVAL_MS
         } else {
-            FAST
+            ACTIVE_INTERVAL_MS
         }
     }
 }
 
 impl Live {
-    pub(crate) fn windows_meter(&self, Pin(group, i): Pin, raw: f32, now: Instant) -> WindowsMeter {
-        let lane = &self.meters.windows[usize::from(group == WINDOWS_OUT)][usize::from(i)];
+    pub(crate) fn windows_meter(
+        &self,
+        Pin(group, channel): Pin,
+        raw: f32,
+        now: Instant,
+    ) -> WindowsMeter {
+        let lane = &self.meters.windows[usize::from(group == WINDOWS_OUT)][usize::from(channel)];
         WindowsMeter {
             level: lane.level.max(raw.min(1.)),
             line: lane.marker.line.max(raw.min(1.)),
@@ -270,7 +282,7 @@ impl Live {
         self.meters.markers[row].0[channel].value
     }
 
-    fn sample_meters(&mut self, now: Instant) -> [u64; 12] {
+    fn sample_meters(&mut self, now: Instant) -> [u64; METER_ROWS] {
         let (blocks, main, aux) = self.stream().take_meter_peaks();
         if self.windows_active {
             let (sessions, status) = self.stream().take_windows_readings();
@@ -288,22 +300,22 @@ impl Live {
     }
 }
 
-pub(super) unsafe fn stop(win: HWND) {
-    let _ = KillTimer(Some(win), TIMER);
+pub(super) unsafe fn stop(window: HWND) {
+    let _ = KillTimer(Some(window), TIMER);
 }
 
 // WM_SIZE can arrive while a dialog or a driver call has borrowed the model.
-pub(crate) unsafe fn sync_timer(win: HWND) -> bool {
-    let visible = IsWindowVisible(win).as_bool() && !IsIconic(win).as_bool();
+pub(crate) unsafe fn sync_timer(window: HWND) -> bool {
+    let visible = IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool();
     STATE.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
             return;
         };
-        if state.as_ref().is_some_and(|a| a.switching) {
+        if state.as_ref().is_some_and(|mixer| mixer.switching) {
             return;
         }
-        let Some(live) = state.as_mut().and_then(|a| a.live.as_mut()) else {
-            stop(win);
+        let Some(live) = state.as_mut().and_then(|mixer| mixer.live.as_mut()) else {
+            stop(window);
             return;
         };
         let display = &mut live.meters;
@@ -313,34 +325,35 @@ pub(crate) unsafe fn sync_timer(win: HWND) -> bool {
         }
         if !visible || !live.started {
             if display.interval != 0 {
-                stop(win);
+                stop(window);
                 display.interval = 0;
             }
             return;
         }
         display.active.get_or_insert(now);
         let interval = display.interval(now);
-        if interval != display.interval && SetTimer(Some(win), TIMER, interval, None) != 0 {
+        if interval != display.interval && SetTimer(Some(window), TIMER, interval, None) != 0 {
             display.interval = interval;
         }
     });
     visible
 }
 
-pub(super) unsafe fn frame(win: HWND) {
-    if !IsWindowVisible(win).as_bool() || IsIconic(win).as_bool() {
-        sync_timer(win);
+pub(super) unsafe fn frame(window: HWND) {
+    if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+        sync_timer(window);
         return;
     }
-    let changes = app(|a| {
-        a.live
+    let changes = app(|mixer| {
+        mixer
+            .live
             .as_mut()
-            .filter(|l| l.started)
-            .map(|l| l.sample_meters(Instant::now()))
+            .filter(|live| live.started)
+            .map(|live| live.sample_meters(Instant::now()))
     });
-    sync_timer(win);
+    sync_timer(window);
     if let Some(changes) = changes {
-        surface::refresh_meters(win, changes);
+        surface::refresh_meters(window, changes);
     }
 }
 
@@ -420,10 +433,10 @@ fn windows_levels_hold_clip_and_retain_the_last_peak_until_disconnect() {
     let mut quiet = pulse;
     quiet.inputs[3].peaks = [0.; 2];
     quiet.outputs[3].peaks = [0.; 2];
-    display.service(&mut Activity::default(), now + RELEASE / 4);
-    assert!(display.update_windows(&pulse, &quiet, 2, now + RELEASE / 2));
+    display.service(&mut Activity::default(), now + LEVEL_RELEASE / 4);
+    assert!(display.update_windows(&pulse, &quiet, 2, now + LEVEL_RELEASE / 2));
     assert_eq!(display.windows[0][6].level, 0.5);
-    assert!(display.update_windows(&quiet, &quiet, 3, now + RELEASE));
+    assert!(display.update_windows(&quiet, &quiet, 3, now + LEVEL_RELEASE));
     assert_eq!(display.windows[0][6].level, 0.);
     assert_eq!(display.windows[0][6].clip, Some(now));
     let end = now + PEAK_HOLD;
@@ -445,25 +458,29 @@ fn windows_levels_hold_clip_and_retain_the_last_peak_until_disconnect() {
 fn marker_holds_then_falls_without_losing_the_readout() {
     let mut display = Display::default();
     let now = Instant::now();
-    let mut input = [Meter::default(); 12];
+    let mut input = [Meter::default(); METER_ROWS];
     input[7].0[63] = 1.5;
     input[11].0[63] = 0.5;
     display.update(input.iter(), 1, now, true);
     let mut report = Activity::default();
-    display.service(&mut report, now + RELEASE);
+    display.service(&mut report, now + LEVEL_RELEASE);
     assert_eq!(report.peaks[7].0[63], 1.5);
     assert_eq!(display.levels[7].0[63], 0.);
     assert_eq!(display.markers[7].0[63].line, 1.);
     assert_eq!(display.markers[11].0[63].line, 0.5);
     assert_eq!(display.markers[7].0[62].line, 0.);
     let end = now + PEAK_HOLD;
-    let silence = [Meter::default(); 12];
-    assert_eq!(display.update(silence.iter(), 2, end, true), [0; 12]);
-    for (i, expected) in [(1, 0.84375), (2, 0.5), (3, 0.15625), (4, 0.)] {
+    let silence = [Meter::default(); METER_ROWS];
+    assert_eq!(
+        display.update(silence.iter(), 2, end, true),
+        [0; METER_ROWS]
+    );
+    // Smoothstep evaluated at each quarter of the fall interval.
+    for (quarter, expected) in [(1, 0.84375), (2, 0.5), (3, 0.15625), (4, 0.)] {
         let dirty = display.update(
             silence.iter(),
-            3 + u64::from(i),
-            end + PEAK_FALL * i / 4,
+            3 + u64::from(quarter),
+            end + PEAK_FALL * quarter / 4,
             true,
         );
         assert_eq!(dirty[7], 1 << 63);
@@ -474,7 +491,7 @@ fn marker_holds_then_falls_without_losing_the_readout() {
     assert_eq!(display.markers[7].0[63].value, 1.5);
     assert_eq!(
         display.update(silence.iter(), 8, end + PEAK_FALL * 2, true),
-        [0; 12]
+        [0; METER_ROWS]
     );
 }
 
@@ -499,7 +516,7 @@ fn marker_tracks_new_peaks_and_catches_up_after_a_timer_gap() {
 fn fast_peaks_decay_but_service_keeps_the_original_transient() {
     let mut display = Display::default();
     let now = Instant::now();
-    let mut input = [Meter::default(); 12];
+    let mut input = [Meter::default(); METER_ROWS];
     input[7].0[63] = 1.25;
     input[11].0[2] = 0.75;
     let dirty = display.update(input.iter(), 1, now, true);
@@ -507,18 +524,18 @@ fn fast_peaks_decay_but_service_keeps_the_original_transient() {
     assert_eq!(dirty[11], 4);
     assert_eq!(display.levels[7].0[63], 1.);
     let mut report = Activity::default();
-    display.service(&mut report, now + RELEASE / 2);
+    display.service(&mut report, now + LEVEL_RELEASE / 2);
     assert_eq!(report.rows[7], 1 << 63);
     assert_eq!(report.peaks[7].0[63], 1.25);
     assert_eq!(report.aux_peaks[3].0[2], 0.75);
     assert_eq!(display.levels[7].0[63], 0.5);
     let mut next = Activity::default();
-    display.service(&mut next, now + RELEASE);
+    display.service(&mut next, now + LEVEL_RELEASE);
     assert_eq!(next.rows[7], 0);
     assert_eq!(display.levels[7].0[63], 0.);
-    assert_eq!(display.interval(now + IDLE_AFTER), IDLE);
+    assert_eq!(display.interval(now + IDLE_AFTER), IDLE_INTERVAL_MS);
     display.update(input.iter(), 2, now + IDLE_AFTER, true);
-    assert_eq!(display.interval(now + IDLE_AFTER), FAST);
+    assert_eq!(display.interval(now + IDLE_AFTER), ACTIVE_INTERVAL_MS);
 }
 
 #[test]
@@ -530,11 +547,11 @@ fn repeated_poll_holds_until_next_block_or_stall() {
     display.update(input.iter(), 9, now, true);
     input[0].0[0] = 0.;
     let dirty = display.update(input.iter(), 9, now + Duration::from_millis(30), true);
-    assert_eq!(dirty, [0; 12]);
+    assert_eq!(dirty, [0; METER_ROWS]);
     assert_eq!(display.levels[0].0[0], 1.);
     display.update(input.iter(), 10, now + Duration::from_millis(45), true);
     assert!(display.levels[0].0[0] < 1.);
-    display.update(input.iter(), 10, now + RELEASE * 2, true);
+    display.update(input.iter(), 10, now + LEVEL_RELEASE * 2, true);
     assert_eq!(display.levels[0].0[0], 0.);
 }
 
@@ -552,19 +569,25 @@ pub(crate) fn check_fast_read(live: &mut Live) {
 fn measure_meter_frames() {
     use windows::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
     unsafe {
-        let mut a = App::example();
-        a.probe = None;
-        a.channels = 64;
-        a.live = Some(Live::simulated(a.profile.clone()));
-        STATE.with(|s| *s.borrow_mut() = Some(a));
-        let win = create_window().unwrap();
-        assert!(!IsWindowVisible(win).as_bool());
-        let _ = InvalidateRect(Some(win), None, false);
-        paint(win);
+        let mut mixer = App::example();
+        mixer.probe = None;
+        mixer.channels = 64;
+        mixer.live = Some(Live::simulated(mixer.profile.clone()));
+        STATE.with(|state| *state.borrow_mut() = Some(mixer));
+        let window = create_window().unwrap();
+        assert!(!IsWindowVisible(window).as_bool());
+        let _ = InvalidateRect(Some(window), None, false);
+        paint(window);
         let (dc, _, _) = surface::cached().unwrap();
-        let (layout, w, h) = layout(win);
-        let (left, _, _, bottom) = app(|a| layout.cell(Pin(2, 0), a));
-        let pixel = || GetPixel(dc, (left + 4) * w / layout.w, (bottom - 5) * h / layout.h);
+        let (layout, width, height) = layout(window);
+        let (left, _, _, bottom) = app(|mixer| layout.cell(Pin(SPEAKERS_IN, 0), mixer));
+        let pixel = || {
+            GetPixel(
+                dc,
+                (left + 4) * width / layout.w,
+                (bottom - 5) * height / layout.h,
+            )
+        };
         let before = pixel();
         let count = || {
             GetGuiResources(
@@ -573,25 +596,25 @@ fn measure_meter_frames() {
             )
         };
         let mut handles = count();
-        assert_ne!(SetTimer(Some(win), TIMER, FAST, None), 0);
+        assert_ne!(SetTimer(Some(window), TIMER, ACTIVE_INTERVAL_MS, None), 0);
         let start = Instant::now();
         let mut last_service = start;
         let mut frames = 0;
         let mut services = 0;
         let mut times = Vec::new();
         while start.elapsed() < Duration::from_secs(3) {
-            let mut msg = MSG::default();
-            assert!(GetMessageW(&mut msg, Some(win), WM_TIMER, WM_TIMER).0 > 0);
-            if msg.wParam.0 != TIMER {
+            let mut message = MSG::default();
+            assert!(GetMessageW(&mut message, Some(window), WM_TIMER, WM_TIMER).0 > 0);
+            if message.wParam.0 != TIMER {
                 continue;
             }
             let now = Instant::now();
-            let dirty = app(|a| {
-                let l = a.live.as_mut().unwrap();
-                l.pulse(32 + frames % 8);
-                l.sample_meters(now)
+            let dirty = app(|mixer| {
+                let live = mixer.live.as_mut().unwrap();
+                live.pulse(32 + frames % 8);
+                live.sample_meters(now)
             });
-            surface::refresh_meters(win, dirty);
+            surface::refresh_meters(window, dirty);
             let _ = GdiFlush();
             if frames == 0 {
                 assert_ne!(pixel(), before, "first pulse was not drawn");
@@ -606,13 +629,13 @@ fn measure_meter_frames() {
             }
             if last_service.elapsed() >= Duration::from_millis(80) {
                 last_service = now;
-                app(|a| assert!(a.live.as_mut().unwrap().tick(&a.profile)));
-                let _ = InvalidateRect(Some(win), None, false);
-                paint(win);
+                app(|mixer| assert!(mixer.live.as_mut().unwrap().tick(&mixer.profile)));
+                let _ = InvalidateRect(Some(window), None, false);
+                paint(window);
                 services += 1;
             }
         }
-        stop(win);
+        stop(window);
         times.sort_unstable();
         println!(
             "METERS {:.1} polls/s, {services} service polls, partial frame median {} us, p95 {} us",
@@ -621,7 +644,7 @@ fn measure_meter_frames() {
             times[frames * 95 / 100]
         );
         assert_eq!(count(), handles);
-        app(|a| a.live = None);
-        DestroyWindow(win).unwrap();
+        app(|mixer| mixer.live = None);
+        DestroyWindow(window).unwrap();
     }
 }

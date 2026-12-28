@@ -10,11 +10,13 @@ pub(super) fn windows_group(group: u32) -> bool {
     matches!(group, WINDOWS_IN | WINDOWS_OUT)
 }
 
-fn ports(cfg: &WindowsAudio, group: u32) -> &[Option<Endpoint>; SLOTS] {
+const PINS_PER_SLOT: u8 = 2;
+
+fn ports(config: &WindowsAudio, group: u32) -> &[Option<Endpoint>; SLOTS] {
     if group == WINDOWS_IN {
-        &cfg.inputs
+        &config.inputs
     } else {
-        &cfg.outputs
+        &config.outputs
     }
 }
 
@@ -23,7 +25,7 @@ impl App {
         ports(&self.windows, group)
             .iter()
             .rposition(Option::is_some)
-            .map_or(0, |i| ((i + 1) * 2) as u8)
+            .map_or(0, |slot| ((slot + 1) * usize::from(PINS_PER_SLOT)) as u8)
     }
 
     pub fn windows_port(&self, Pin(group, channel): Pin) -> Option<&Endpoint> {
@@ -31,21 +33,22 @@ impl App {
             return None;
         }
         let port = ports(&self.windows, group)
-            .get(usize::from(channel / 2))?
+            .get(usize::from(channel / PINS_PER_SLOT))?
             .as_ref()?;
-        (usize::from(channel % 2) < port.channels).then(|| self.windows_names.lookup(port))
+        (usize::from(channel % PINS_PER_SLOT) < port.channels)
+            .then(|| self.windows_names.lookup(port))
     }
 
     pub fn windows_status(&self, pin: Pin) -> Option<PortStatus> {
         self.windows_port(pin)?;
-        let live = self.live.as_ref().filter(|l| l.started)?;
+        let live = self.live.as_ref().filter(|live| live.started)?;
         let status = &live.windows_status;
         let slots = if pin.0 == WINDOWS_IN {
             &status.inputs
         } else {
             &status.outputs
         };
-        slots.get(usize::from(pin.1 / 2)).copied()
+        slots.get(usize::from(pin.1 / PINS_PER_SLOT)).copied()
     }
 
     pub(super) fn has_pin(&self, pin: Pin) -> bool {
@@ -105,14 +108,14 @@ impl App {
             .routes
             .iter()
             .copied()
-            .filter(|r| {
-                let slot = usize::from(r.row / 2);
-                let before = ports(&self.windows, r.group)
+            .filter(|route| {
+                let slot = usize::from(route.row / PINS_PER_SLOT);
+                let before = ports(&self.windows, route.group)
                     .get(slot)
                     .and_then(Option::as_ref);
-                let after = ports(&next, r.group).get(slot).and_then(Option::as_ref);
+                let after = ports(&next, route.group).get(slot).and_then(Option::as_ref);
                 before.zip(after).is_some_and(|(old, new)| {
-                    old.id == new.id && usize::from(r.row % 2) < new.channels
+                    old.id == new.id && usize::from(route.row % PINS_PER_SLOT) < new.channels
                 })
             })
             .collect();
@@ -153,7 +156,10 @@ impl App {
             _ => return Err(tr!(SESSION_ENDED).into()),
         };
         let current = slots.get_mut(slot).ok_or(tr!(SESSION_ENDED))?;
-        if group == WINDOWS_OUT && current.as_ref().map(|p| &p.id) != port.as_ref().map(|p| &p.id) {
+        if group == WINDOWS_OUT
+            && current.as_ref().map(|endpoint| &endpoint.id)
+                != port.as_ref().map(|endpoint| &endpoint.id)
+        {
             exclusive_outputs[slot] = false;
         }
         *current = port;
@@ -165,7 +171,7 @@ impl App {
             if self.windows.inputs != next.inputs || self.windows.outputs != next.outputs {
                 self.windows_names.invalidate();
             }
-            if let Some(live) = self.live.as_mut().filter(|l| l.started) {
+            if let Some(live) = self.live.as_mut().filter(|live| live.started) {
                 live.set_windows(next)?;
             }
         }
@@ -177,37 +183,41 @@ impl App {
     pub(super) fn change_windows_route(&mut self, before: Option<Route>, after: Route) -> bool {
         let mut next = self.windows.clone();
         let mut profile = None;
-        for r in before
-            .map(|r| Route { level: -1, ..r })
+        for route in before
+            .map(|route| Route {
+                level: DISCONNECTED,
+                ..route
+            })
             .into_iter()
             .chain([after])
         {
-            if windows_group(r.group) {
-                if !self.has_pin(Pin(r.group, r.row))
-                    || r.bank > 1
-                    || r.column >= 64
-                    || !(-1..=256).contains(&r.level)
+            if windows_group(route.group) {
+                if !self.has_pin(Pin(route.group, route.row))
+                    || route.bank > 1
+                    || route.column >= 64
+                    || !(DISCONNECTED..=UNITY).contains(&route.level)
                 {
                     return false;
                 }
-                next.routes.retain(|existing| ends(*existing) != ends(r));
-                if r.level >= 0 {
-                    next.routes.push(r);
+                next.routes
+                    .retain(|existing| ends(*existing) != ends(route));
+                if route.level >= 0 {
+                    next.routes.push(route);
                 }
             } else if profile
                 .get_or_insert_with(|| self.profile.clone())
-                .set(r)
+                .set(route)
                 .is_err()
             {
                 return false;
             }
         }
         next.routes
-            .sort_unstable_by_key(|r| (r.group, r.bank, r.row, r.column));
+            .sort_unstable_by_key(|route| (route.group, route.bank, route.row, route.column));
         if next == self.windows
             && profile
                 .as_ref()
-                .is_none_or(|p| p.bytes() == self.profile.bytes())
+                .is_none_or(|updated| updated.bytes() == self.profile.bytes())
         {
             return true;
         }
@@ -216,8 +226,8 @@ impl App {
         } else {
             self.apply_windows(&next)
         };
-        if let Err(e) = result {
-            self.note = e;
+        if let Err(error) = result {
+            self.note = error;
             return false;
         }
         self.push_undo(self.canonical(self.profile.bytes()));

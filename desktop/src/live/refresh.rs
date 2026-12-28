@@ -2,6 +2,15 @@
 //! cadence. Compare only what it can change on screen, never the block counter.
 use super::*;
 
+// Logical pixels. Extend the repaint beyond the cell to cover its label and border.
+const TOOLBAR_BOTTOM: i32 = 98;
+const HINT_HEIGHT: i32 = 34;
+const LABEL_HEIGHT: i32 = 32;
+const FOOTER_HEIGHT: i32 = 44;
+const NETWORK_CONTROLS_WIDTH: i32 = 350;
+const RACK_MARGIN: i32 = 10;
+const WDM_ROWS: [u32; 2] = [SPEAKERS_IN, MIX_OUT];
+
 #[derive(PartialEq)]
 struct WdmLabel {
     code: u32,
@@ -17,81 +26,87 @@ pub(super) struct Frame {
     reset: bool,
     recording: Recording,
     network: [Option<(u8, bool)>; 2],
-    lost: [bool; 12],
+    lost: [bool; METER_ROWS],
     wdm: Option<[[WdmLabel; 16]; 2]>,
     width: u8,
 }
 
 impl Frame {
-    fn read(a: &App, now: Instant) -> Option<Self> {
-        let l = a.live.as_ref()?;
-        let wdm = l.activity.wdm.as_ref().map(|m| {
-            let rate = l.stream().rate();
-            std::array::from_fn(|i| {
-                std::array::from_fn(|p| {
-                    let stream = m.streams[i][p];
+    fn read(mixer: &App, now: Instant) -> Option<Self> {
+        let live = mixer.live.as_ref()?;
+        let wdm = live.activity.wdm.as_ref().map(|monitor| {
+            let rate = live.stream().rate();
+            std::array::from_fn(|direction| {
+                std::array::from_fn(|device_index| {
+                    let stream = monitor.streams[direction][device_index];
                     WdmLabel {
                         code: stream.code,
-                        mismatch: if i == 0 {
-                            m.mismatched_hz[p]
+                        mismatch: if direction == 0 {
+                            monitor.mismatched_hz[device_index]
                         } else {
-                            m.mix_mismatched_hz[p]
+                            monitor.mix_mismatched_hz[device_index]
                         },
                         latency: stream
-                            .latency_ms(rate, a.delay(i as u32 + 2, p))
-                            .map(|ms| ms as i32),
+                            .latency_ms(rate, mixer.delay(WDM_ROWS[direction], device_index))
+                            .map(|milliseconds| milliseconds as i32),
                     }
                 })
             })
         });
         Some(Self {
-            peak_hint: PeakHint::read(a, now),
-            status: l
+            peak_hint: PeakHint::read(mixer, now),
+            status: live
                 .warnings
                 .iter()
                 .next()
                 .cloned()
-                .unwrap_or_else(|| l.status()),
-            note: a.note.clone(),
-            waiting: l.waiting(),
-            reset: l.requested_driver().is_none()
-                && matches!(l.activity.daw_progress, Some((1, _))),
-            recording: recording(a),
-            network: std::array::from_fn(|i| {
-                l.jobs[1 + i].as_ref().map(|j| (j.status(), j.lost() != 0))
+                .unwrap_or_else(|| live.status()),
+            note: mixer.note.clone(),
+            waiting: live.waiting(),
+            reset: live.requested_driver().is_none()
+                && matches!(live.activity.daw_progress, Some((DAW_ACTIVE, _))),
+            recording: recording(mixer),
+            network: std::array::from_fn(|direction| {
+                live.jobs[NETWORK_IN_JOB + direction]
+                    .as_ref()
+                    .map(|job| (job.status(), job.lost() != 0))
             }),
-            lost: std::array::from_fn(|row| l.lost_row(row, now)),
+            lost: std::array::from_fn(|row| live.lost_row(row, now)),
             wdm,
-            width: a.wdm_width(),
+            width: mixer.wdm_width(),
         })
     }
 }
 
-fn changes(a: &mut App, layout: Layout, now: Instant) -> Option<([u64; 12], Vec<Area>)> {
-    let next = Frame::read(a, now)?;
-    let l = a.live.as_mut()?;
-    let previous = l.meters.previous.replace(next)?;
-    let next = l.meters.previous.as_ref()?;
+fn changes(
+    mixer: &mut App,
+    layout: Layout,
+    now: Instant,
+) -> Option<([u64; METER_ROWS], Vec<Area>)> {
+    let next = Frame::read(mixer, now)?;
+    let live = mixer.live.as_mut()?;
+    let previous = live.meters.previous.replace(next)?;
+    let next = live.meters.previous.as_ref()?;
     if previous.width != next.width || previous.wdm.is_some() != next.wdm.is_some() {
         return None;
     }
-    let mut dirty = std::mem::take(&mut l.meters.service_changes);
+    let mut dirty = std::mem::take(&mut live.meters.service_changes);
     // Expiration is time based, including when a previously overloaded channel
     // has fallen completely silent and no further peak reaches the fast timer.
     for (row, bits) in dirty.iter_mut().enumerate() {
         if previous.lost[row] != next.lost[row] {
             *bits = u64::MAX;
         }
-        for (ch, at) in l.clips.0[row].iter_mut().enumerate() {
+        for (channel, at) in live.clips.0[row].iter_mut().enumerate() {
             if at.is_some_and(|t| now.saturating_duration_since(t) >= PEAK_HOLD) {
                 *at = None;
-                *bits |= 1 << ch;
+                *bits |= 1 << channel;
             }
         }
     }
     let mut areas = Vec::new();
     if previous.recording != next.recording || previous.reset != next.reset {
-        areas.push((0, 0, layout.w, 98));
+        areas.push((0, 0, layout.w, TOOLBAR_BOTTOM));
     }
     let mut footer = previous.status != next.status
         || previous.note != next.note
@@ -100,14 +115,18 @@ fn changes(a: &mut App, layout: Layout, now: Instant) -> Option<([u64; 12], Vec<
     let network = previous.network != next.network;
     let mut labels = [false; 2];
     if let (Some(before), Some(after)) = (&previous.wdm, &next.wdm) {
-        for i in 0..2 {
-            for p in 0..(32 / next.width) as usize {
-                if before[i][p] != after[i][p] {
-                    labels[i] = true;
-                    if before[i][p].code != after[i][p].code
-                        || before[i][p].mismatch != after[i][p].mismatch
+        for direction in 0..2 {
+            for device_index in 0..(32 / next.width) as usize {
+                if before[direction][device_index] != after[direction][device_index] {
+                    labels[direction] = true;
+                    if before[direction][device_index].code != after[direction][device_index].code
+                        || before[direction][device_index].mismatch
+                            != after[direction][device_index].mismatch
                     {
-                        dirty[i + 2] |= ((1u64 << next.width) - 1) << (p * usize::from(next.width));
+                        // One endpoint changes all of its adjacent channel cells at once.
+                        let device_mask = (1u64 << next.width) - 1;
+                        let first_channel = device_index * usize::from(next.width);
+                        dirty[WDM_ROWS[direction] as usize] |= device_mask << first_channel;
                         footer = true;
                     }
                 }
@@ -117,36 +136,41 @@ fn changes(a: &mut App, layout: Layout, now: Instant) -> Option<([u64; 12], Vec<
     // The hint lies above the channel, outside the fast meter repaint region.
     if previous.peak_hint != next.peak_hint {
         if let Some(hint) = next.peak_hint.or(previous.peak_hint) {
-            let top = layout.cell(hint.pin, a).1;
-            areas.push((0, top - 34, layout.w, top + 2));
+            let top = layout.cell(hint.pin, mixer).1;
+            areas.push((0, top - HINT_HEIGHT, layout.w, top + 2));
         }
     }
-    for (i, changed) in labels.into_iter().enumerate() {
+    for (direction, changed) in labels.into_iter().enumerate() {
         if changed {
-            let (_, z) = layout.row(i as u32 + 2, a);
-            areas.push((10, z - 32, layout.w - 10, z));
+            let (_, bottom) = layout.row(WDM_ROWS[direction], mixer);
+            areas.push((
+                RACK_MARGIN,
+                bottom - LABEL_HEIGHT,
+                layout.w - RACK_MARGIN,
+                bottom,
+            ));
         }
     }
-    if network && a.tab() == 4 && a.tab_visible(4) {
+    if network && mixer.tab() == NETWORK_TAB && mixer.tab_visible(NETWORK_TAB) {
         areas.push((
-            layout.w - 350,
-            layout.row(4, a).0,
-            layout.w - 10,
-            layout.row(5, a).1,
+            layout.w - NETWORK_CONTROLS_WIDTH,
+            layout.row(AUX_IN, mixer).0,
+            layout.w - RACK_MARGIN,
+            layout.row(AUX_OUT, mixer).1,
         ));
     }
     if footer {
-        areas.push((0, layout.h - 44, layout.w, layout.h));
+        areas.push((0, layout.h - FOOTER_HEIGHT, layout.w, layout.h));
     }
     Some((dirty, areas))
 }
 
-pub(super) unsafe fn service(win: HWND) {
-    let (layout, _, _) = layout(win);
-    match app(|a| changes(a, layout, Instant::now())) {
-        Some((dirty, areas)) => surface::refresh_areas(win, dirty, &areas),
+pub(super) unsafe fn service(window: HWND) {
+    let (layout, _, _) = layout(window);
+    match app(|mixer| changes(mixer, layout, Instant::now())) {
+        Some((dirty, areas)) => surface::refresh_areas(window, dirty, &areas),
         None => {
-            let _ = InvalidateRect(Some(win), None, false);
+            let _ = InvalidateRect(Some(window), None, false);
         }
     }
 }

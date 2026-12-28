@@ -4,18 +4,18 @@ use super::*;
 #[ignore = "isolated saved profile comparison benchmark"]
 fn measure_saved_profile() {
     use std::{hint::black_box, time::Instant};
-    let mut a = App::new();
-    a.show_pair(6).unwrap();
-    a.show_pair(8).unwrap();
-    a.saved = a.encode(false).unwrap();
-    for rack in [4, 6, 8] {
-        a.show_pair(rack).unwrap();
-        assert!(!a.dirty());
+    let mut mixer = App::new();
+    mixer.show_pair(LOOPER_TAB).unwrap();
+    mixer.show_pair(NETWORK2_TAB).unwrap();
+    mixer.saved = mixer.encode(false).unwrap();
+    for rack in [NETWORK_TAB, LOOPER_TAB, NETWORK2_TAB] {
+        mixer.show_pair(rack).unwrap();
+        assert!(!mixer.dirty());
         let mut times = [0; 7];
         for time in &mut times {
             let start = Instant::now();
             for _ in 0..512 {
-                black_box(black_box(&a).dirty());
+                black_box(black_box(&mixer).dirty());
             }
             *time = start.elapsed().as_nanos() / 512;
         }
@@ -26,32 +26,32 @@ fn measure_saved_profile() {
 
 #[test]
 fn saved_comparison_matches_disk_order_for_every_record() {
-    let mut a = App::new();
-    a.prefs.looper = true;
-    a.prefs.net2 = true;
-    a.show_pair(6).unwrap();
-    a.show_pair(8).unwrap();
-    let mut disk = a.encode(false).unwrap();
+    let mut mixer = App::new();
+    mixer.prefs.looper = true;
+    mixer.prefs.net2 = true;
+    mixer.show_pair(LOOPER_TAB).unwrap();
+    mixer.show_pair(NETWORK2_TAB).unwrap();
+    let mut disk = mixer.encode(false).unwrap();
     // The five base records can occur in any order. Give every payload
     // a distinct byte so that swapped NETWORK and LOOPER are observable.
     disk.as_chunks_mut::<SIZE>().0.swap(0, 4);
-    for (i, record) in disk.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
-        record[SIZE - 1] = i as u8;
+    for (index, record) in disk.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
+        record[SIZE - 1] = index as u8;
     }
-    a.restore_tool(&disk);
-    for rack in [4, 6, 8, 4] {
-        a.show_pair(rack).unwrap();
-        assert!(a.encode(false).unwrap() == disk);
-        assert!(!a.dirty());
+    mixer.restore_tool(&disk);
+    for rack in [NETWORK_TAB, LOOPER_TAB, NETWORK2_TAB, NETWORK_TAB] {
+        mixer.show_pair(rack).unwrap();
+        assert!(mixer.encode(false).unwrap() == disk);
+        assert!(!mixer.dirty());
         for start in (0..disk.len()).step_by(SIZE) {
-            for byte in [8, 12, SIZE - 1] {
-                a.saved[start + byte] ^= 1;
+            for byte in [GROUP_ID, GROUP_GAIN, SIZE - 1] {
+                mixer.saved[start + byte] ^= 1;
                 assert!(
-                    a.dirty(),
+                    mixer.dirty(),
                     "rack {rack}, record {}, byte {byte}",
                     start / SIZE
                 );
-                a.saved[start + byte] ^= 1;
+                mixer.saved[start + byte] ^= 1;
             }
         }
     }
@@ -62,16 +62,16 @@ fn concurrent_saves_cannot_both_replace_the_same_profile_revision() {
     use std::{fs, sync::Barrier, thread};
     for extension in ["oas", "alp"] {
         let path = std::env::temp_dir().join(format!("{:?}.{extension}", GUID::new().unwrap()));
-        let mut a = App::new();
-        a.driver = Some(GUID::new().unwrap());
-        a.save_copy(&path).unwrap();
+        let mut mixer = App::new();
+        mixer.driver = Some(GUID::new().unwrap());
+        mixer.save_copy(&path).unwrap();
         let revision = fs::read(&path).unwrap();
         let barrier = Barrier::new(4);
         let outcomes = thread::scope(|scope| {
             let save = |delay| {
                 let mut editor = App::new();
                 editor.load(&path).unwrap();
-                editor.parameter(3, Some(0), delay);
+                editor.parameter(MIX_OUT, Some(0), delay);
                 barrier.wait();
                 let result = editor.save_current();
                 (delay, result.is_ok(), editor.dirty())
@@ -80,16 +80,16 @@ fn concurrent_saves_cannot_both_replace_the_same_profile_revision() {
             jobs.map(|job| job.join().unwrap())
         });
         let bytes = fs::read(&path).unwrap();
-        a.load(&path).unwrap();
+        mixer.load(&path).unwrap();
         fs::remove_file(path).unwrap();
         assert!(bytes != revision);
         assert_eq!(
-            outcomes.iter().filter(|o| o.1).count(),
+            outcomes.iter().filter(|outcome| outcome.1).count(),
             1,
             "{extension} {outcomes:?}"
         );
         for (delay, saved, dirty) in outcomes {
-            assert_eq!(saved, delay == a.delay(3, 0));
+            assert_eq!(saved, delay == mixer.delay(MIX_OUT, 0));
             assert_ne!(saved, dirty);
         }
     }
@@ -98,50 +98,52 @@ fn concurrent_saves_cannot_both_replace_the_same_profile_revision() {
 #[test]
 fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
     use std::fs;
-    for ext in ["oas", "alp"] {
-        let path = std::env::temp_dir().join(format!("{:?}.{ext}", GUID::new().unwrap()));
-        let backup = path.with_extension(format!("{ext}.bak"));
-        let mut a = App::with_profile(Profile::empty(), None);
-        a.driver = Some(GUID::new().unwrap());
-        a.save_copy(&path).unwrap();
+    for extension in ["oas", "alp"] {
+        let path = std::env::temp_dir().join(format!("{:?}.{extension}", GUID::new().unwrap()));
+        let backup = path.with_extension(format!("{extension}.bak"));
+        let mut mixer = App::with_profile(Profile::empty(), None);
+        mixer.driver = Some(GUID::new().unwrap());
+        mixer.save_copy(&path).unwrap();
         let mut original = fs::read(&path).unwrap();
-        if ext == "alp" {
-            original[8..44].make_ascii_lowercase();
+        if extension == "alp" {
+            original[8..ALP_CHANNEL_COUNT_OFFSET].make_ascii_lowercase();
             fs::write(&path, &original).unwrap();
         }
-        a.load(&path).unwrap();
-        assert_eq!(a.available_routes().count(), 2);
-        assert!(a
+        mixer.load(&path).unwrap();
+        assert_eq!(mixer.available_routes().count(), 2);
+        assert!(mixer
             .available_routes()
-            .all(|r| r.group == DRIVER_OUT && r.bank == 1 && r.row == r.column));
-        assert!(!a.dirty());
-        a.map(DRIVER_OUT, 1, true);
-        assert!(a.dirty());
-        a.undo();
-        assert!(!a.dirty());
-        assert_eq!(a.encode(ext == "alp").unwrap(), original);
+            .all(|route| route.group == DRIVER_OUT
+                && route.bank == 1
+                && route.row == route.column));
+        assert!(!mixer.dirty());
+        mixer.map(DRIVER_OUT, 1, true);
+        assert!(mixer.dirty());
+        mixer.undo();
+        assert!(!mixer.dirty());
+        assert_eq!(mixer.encode(extension == "alp").unwrap(), original);
         assert!(!backup.exists());
-        a.map(DRIVER_OUT, 1, true);
-        a.save_current().unwrap();
+        mixer.map(DRIVER_OUT, 1, true);
+        mixer.save_current().unwrap();
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert!(fs::read(&path).unwrap().starts_with(&original));
-        a.load(&path).unwrap();
-        assert!(a.routes.is_empty());
-        a.begin(Pin(7, 15), None, (0, 0));
-        a.drop_at(Some(Pin(DRIVER_OUT, 0)));
-        a.edit(128);
-        if ext == "oas" {
-            a.show_pair(8).unwrap();
-            a.show_pair(6).unwrap();
-            a.map(4, 0, false);
+        mixer.load(&path).unwrap();
+        assert!(mixer.routes.is_empty());
+        mixer.begin(Pin(HOST_OUT, 15), None, (0, 0));
+        mixer.drop_at(Some(Pin(DRIVER_OUT, 0)));
+        mixer.edit(128);
+        if extension == "oas" {
+            mixer.show_pair(NETWORK2_TAB).unwrap();
+            mixer.show_pair(LOOPER_TAB).unwrap();
+            mixer.map(AUX_IN, 0, false);
         }
-        a.save_current().unwrap();
-        assert!(!a.dirty());
+        mixer.save_current().unwrap();
+        assert!(!mixer.dirty());
         let encoded = fs::read(&path).unwrap();
-        a.load(&path).unwrap();
-        assert_eq!(a.encode(ext == "alp").unwrap(), encoded);
+        mixer.load(&path).unwrap();
+        assert_eq!(mixer.encode(extension == "alp").unwrap(), encoded);
         assert_eq!(
-            a.routes,
+            mixer.routes,
             [Route {
                 group: DRIVER_OUT,
                 bank: 1,
@@ -150,11 +152,11 @@ fn legacy_hardware_migration_preserves_files_and_disconnected_outputs() {
                 level: 128
             }]
         );
-        if ext == "oas" {
-            assert!(a.has_pair(6) && a.has_pair(8));
-            a.show_pair(6).unwrap();
-            assert_eq!(a.encode(false).unwrap(), encoded);
-            assert!(!a.dirty());
+        if extension == "oas" {
+            assert!(mixer.has_pair(LOOPER_TAB) && mixer.has_pair(NETWORK2_TAB));
+            mixer.show_pair(LOOPER_TAB).unwrap();
+            assert_eq!(mixer.encode(false).unwrap(), encoded);
+            assert!(!mixer.dirty());
         }
         assert_eq!(fs::read(&backup).unwrap(), original);
         fs::remove_file(backup).unwrap();
@@ -173,27 +175,32 @@ impl App {
         self.profile = empty_profile();
         self.saved = self.profile.bytes().to_vec();
         self.extra.clear();
-        self.rack = 4;
+        self.rack = NETWORK_TAB;
         self.preview = None;
         self.undo.clear();
         self.source = None;
         self.refresh();
     }
+
     pub fn restore_tool(&mut self, bytes: &[u8]) {
-        self.show_document(bytes.to_vec(), 4);
+        self.show_document(bytes.to_vec(), NETWORK_TAB);
         self.sync_tabs();
         self.saved = bytes.to_vec();
     }
+
     pub fn label(&self) -> String {
         self.path
             .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or(asio_link_host::tr!(NO_PROFILE).into())
     }
+
     pub fn profile_matches_driver(&self) -> bool {
-        self.saved_session.is_none_or(|s| self.driver == Some(s.id))
+        self.saved_session
+            .is_none_or(|session| self.driver == Some(session.id))
     }
+
     pub fn host_snapshot(&self) -> Result<Vec<u8>, String> {
         // An on-disk profile must be compared to its last saved revision on restart.
         if self.path.is_some() {
@@ -202,12 +209,14 @@ impl App {
             self.encode(false)
         }
     }
+
     pub fn dirty(&self) -> bool {
-        self.saved_session.is_some_and(|s| {
+        self.saved_session.is_some_and(|session| {
             // DAW startup clears the recent ALP driver before asking for a device.
             // Only a concrete replacement changes the driver in that session.
             let picking_driver = self.daw.is_some() && self.driver.is_none();
-            self.channels != s.channels || (!picking_driver && self.driver != Some(s.id))
+            self.channels != session.channels
+                || (!picking_driver && self.driver != Some(session.id))
         }) || self.windows != self.saved_windows
             || !self.matches_saved()
     }
@@ -218,7 +227,7 @@ impl App {
             return false;
         }
         let (original, outputs) = main.split_at(PROFILE_SIZE);
-        if self.rack == 4 {
+        if self.rack == NETWORK_TAB {
             return self.saved.starts_with(original)
                 && self.saved[PROFILE_SIZE..].starts_with(&self.extra)
                 && self.saved.ends_with(outputs);
@@ -232,18 +241,19 @@ impl App {
             .into_iter()
             .flat_map(|bytes| bytes.as_chunks::<SIZE>().0.iter());
         for ((payload, record), disk) in payloads.iter_mut().zip(records).zip(saved.clone()) {
-            if record[..12] != disk[..12] {
+            if record[..GROUP_GAIN] != disk[..GROUP_GAIN] {
                 return false;
             }
-            *payload = &record[12..];
+            *payload = &record[GROUP_GAIN..];
         }
-        for (i, j) in Self::rack_swaps(original, &self.extra, self.rack) {
-            payloads.swap(i, j);
+        for (main_index, extra_index) in Self::rack_swaps(original, &self.extra, self.rack) {
+            payloads.swap(main_index, extra_index);
         }
         saved
             .zip(payloads)
-            .all(|(disk, payload)| &disk[12..] == payload)
+            .all(|(disk, payload)| &disk[GROUP_GAIN..] == payload)
     }
+
     // Commit the audio graph before publishing a new document or changing the recent list.
     pub(super) fn apply_document(&mut self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
         self.check_document(profile, extra)?;
@@ -252,76 +262,90 @@ impl App {
         }
         Ok(())
     }
+
     pub(super) fn check_document(&self, profile: &Profile, extra: &[u8]) -> Result<(), String> {
-        let Some(l) = &self.live else { return Ok(()) };
-        if (l.looping || l.jobs[3..].iter().any(Option::is_some)) && extra != self.extra {
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        if (live.looping
+            || live.jobs[crate::live::NETWORK2_IN_JOB..]
+                .iter()
+                .any(Option::is_some))
+            && extra != self.extra
+        {
             return Err(asio_link_host::tr!(STOP_LOOPER_AND_NETWORK_2_BEFORE_CHANGING).into());
         }
-        for g in [4, 5] {
-            if l.jobs[(g - 3) as usize].is_none() {
+        // Job 0 records FLAC. Network receive and send occupy jobs 1 and 2.
+        for (job_index, group) in [
+            (crate::live::NETWORK_IN_JOB, AUX_IN),
+            (crate::live::NETWORK_OUT_JOB, AUX_OUT),
+        ] {
+            if live.jobs[job_index].is_none() {
                 continue;
             }
-            let base = self.block(g);
+            let base = self.block(group);
             let block = profile
                 .bytes()
                 .as_chunks::<SIZE>()
                 .0
                 .iter()
-                .find(|b| b[8] == g as u8)
+                .find(|record| record[GROUP_ID] == group as u8)
                 .unwrap();
-            if self.profile.bytes()[base + 0x8010..base + SIZE] != block[0x8010..] {
+            if self.profile.bytes()[base + METADATA..base + SIZE] != block[METADATA..] {
                 return Err(asio_link_host::tr!(DISCONNECT_THE_NETWORK_STREAM_FIRST).into());
             }
         }
         Ok(())
     }
+
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
-        let len = path.metadata().map_err(|e| e.to_string())?.len();
-        if !Preset::supports_length(len as usize)
-            && !asio_link_core::oas::Document::supports_length(len as usize)
+        let file_len = path.metadata().map_err(|error| error.to_string())?.len();
+        if !Preset::supports_length(file_len as usize)
+            && !asio_link_core::oas::Document::supports_length(file_len as usize)
         {
             return Err(asio_link_host::tr!(SELECT_AN_OAS_PROFILE_OR_ALP_SESSION).into());
         }
-        let b = std::fs::read(path).map_err(|e| e.to_string())?;
-        let windows = crate::windows_store::load(path, &b).map_err(|e| e.to_string())?;
-        let alp = Preset::supports_length(b.len());
-        let (p, session) = if alp {
-            let s =
-                Preset::parse(&b).map_err(|_| asio_link_host::tr!(INVALID_ALP_SESSION_HEADER))?;
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let windows =
+            crate::windows_store::load(path, &bytes).map_err(|error| error.to_string())?;
+        let alp = Preset::supports_length(bytes.len());
+        let (profile, session) = if alp {
+            let preset = Preset::parse(&bytes)
+                .map_err(|_| asio_link_host::tr!(INVALID_ALP_SESSION_HEADER))?;
             if self.live.is_some() {
-                if self.driver != Some(s.id) || self.channels != s.channels {
+                if self.driver != Some(preset.id) || self.channels != preset.channels {
                     return Err(asio_link_host::tr!(STOP_ASIO_TO_CHANGE_DRIVERS_OR_CHANNELS).into());
                 }
-                self.apply_mix(&s.profile, &[], &windows)?;
+                self.apply_mix(&preset.profile, &[], &windows)?;
             } else {
                 self.apply_windows(&windows)?;
-                self.driver = Some(s.id);
-                self.channels = s.channels;
-                self.prefs.inputs = s.channels;
-                self.prefs.outputs = s.channels;
+                self.driver = Some(preset.id);
+                self.channels = preset.channels;
+                self.prefs.inputs = preset.channels;
+                self.prefs.outputs = preset.channels;
             }
             self.extra.clear();
             (
-                s.profile,
+                preset.profile,
                 Some(SavedSession {
-                    id: s.id,
-                    channels: s.channels,
-                    header: b[..48].try_into().unwrap(),
+                    id: preset.id,
+                    channels: preset.channels,
+                    header: bytes[..ALP_HEADER_BYTES].try_into().unwrap(),
                 }),
             )
         } else {
-            let doc = asio_link_core::oas::Document::parse(b)
+            let document = asio_link_core::oas::Document::parse(bytes)
                 .map_err(|_| asio_link_host::tr!(INVALID_OAS_PROFILE_STRUCTURE))?;
-            self.apply_mix(&doc.main, &doc.extra, &windows)?;
-            self.extra = doc.extra;
-            (doc.main, None)
+            self.apply_mix(&document.main, &document.extra, &windows)?;
+            self.extra = document.extra;
+            (document.main, None)
         };
         self.saved_session = session;
         self.saved_windows = windows.clone();
         self.windows = windows;
-        self.rack = 4;
-        self.saved = self.canonical(p.bytes());
-        self.profile = p;
+        self.rack = NETWORK_TAB;
+        self.saved = self.canonical(profile.bytes());
+        self.profile = profile;
         self.path = Some(path.into());
         self.undo.clear();
         self.preview = None;
@@ -332,6 +356,7 @@ impl App {
         }
         Ok(())
     }
+
     pub fn encode(&self, alp: bool) -> Result<Vec<u8>, String> {
         if !alp {
             return Ok(self.canonical(self.profile.bytes()));
@@ -342,9 +367,9 @@ impl App {
         let id = self
             .driver
             .ok_or(asio_link_host::tr!(SELECT_AN_ASIO_DRIVER_FOR_THE_ALP))?;
-        let mut data = Vec::with_capacity(48 + self.profile.bytes().len());
-        if let Some(saved) = self.saved_session.filter(|s| s.id == id) {
-            data.extend_from_slice(&saved.header[..44]);
+        let mut data = Vec::with_capacity(ALP_HEADER_BYTES + self.profile.bytes().len());
+        if let Some(saved) = self.saved_session.filter(|session| session.id == id) {
+            data.extend_from_slice(&saved.header[..ALP_CHANNEL_COUNT_OFFSET]);
         } else {
             data.extend_from_slice(b"ALPX64\x01\0");
             data.extend(format!("{id:?}").bytes());
@@ -353,48 +378,52 @@ impl App {
         data.extend_from_slice(self.profile.bytes());
         Ok(data)
     }
+
     pub fn save_copy(&mut self, path: &Path) -> Result<(), String> {
         self.write_new(path, false)
     }
+
     pub fn create_profile(&mut self, path: &Path) -> Result<(), String> {
         self.write_new(path, true)
     }
+
     fn write_new(&mut self, path: &Path, empty: bool) -> Result<(), String> {
-        let ext = path
+        let extension = path
             .extension()
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        if ext != "oas" && ext != "alp" {
+        if extension != "oas" && extension != "alp" {
             return Err(asio_link_host::tr!(CHOOSE_OAS_OR_ALP).into());
         }
         let data = if empty {
-            if ext != "oas" {
+            if extension != "oas" {
                 return Err(asio_link_host::tr!(USE_THE_OAS_EXTENSION).into());
             }
             empty_profile().bytes().to_vec()
         } else {
-            self.encode(ext == "alp")?
+            self.encode(extension == "alp")?
         };
         let blank = WindowsAudio::default();
         crate::profiles::create_with(path, &data, || {
             crate::windows_store::save(path, &data, if empty { &blank } else { &self.windows })
         })
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
                 asio_link_host::tr!(FILE_ALREADY_EXISTS).to_string()
             } else {
-                e.to_string()
+                error.to_string()
             }
         })?;
         if empty {
             self.clear_document();
         }
-        self.remember_write(data, ext == "alp");
+        self.remember_write(data, extension == "alp");
         self.path = Some(path.into());
         self.note.clear();
         Ok(())
     }
+
     pub fn save_current(&mut self) -> Result<(), String> {
         use std::{io::Read, os::windows::fs::OpenOptionsExt};
 
@@ -410,16 +439,18 @@ impl App {
             .write(true)
             .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
             .open(path)
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
         let mut disk = Vec::with_capacity(data.len());
-        current.read_to_end(&mut disk).map_err(|e| e.to_string())?;
-        let unchanged = if let Some(s) = self.saved_session {
-            disk.strip_prefix(&s.header[..]) == Some(self.saved.as_slice())
+        current
+            .read_to_end(&mut disk)
+            .map_err(|error| error.to_string())?;
+        let unchanged = if let Some(session) = self.saved_session {
+            disk.strip_prefix(&session.header[..]) == Some(self.saved.as_slice())
         } else {
             disk == self.saved
         };
         if !unchanged
-            || crate::windows_store::load(path, &disk).map_err(|e| e.to_string())?
+            || crate::windows_store::load(path, &disk).map_err(|error| error.to_string())?
                 != self.saved_windows
         {
             return Err(asio_link_host::tr!(FILE_CHANGED_ON_DISK_SAVE_A_COPY).into());
@@ -427,10 +458,10 @@ impl App {
         // All legacy documents have an odd number of records. The versioned
         // output record makes it even, including ALP's profile after its header.
         if !self.profile.legacy_outputs() && !(self.saved.len() / SIZE).is_multiple_of(2) {
-            crate::profiles::backup_legacy(path, &disk).map_err(|e| e.to_string())?;
+            crate::profiles::backup_legacy(path, &disk).map_err(|error| error.to_string())?;
         }
         crate::windows_store::replace(path, &disk, &data, &self.windows)
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
         drop(current);
         self.remember_write(data, self.saved_session.is_some());
         self.note.clear();
@@ -444,9 +475,9 @@ impl App {
             let session = SavedSession {
                 id: self.driver.expect("encoded ALP requires a driver"),
                 channels: self.channels,
-                header: data[..48].try_into().unwrap(),
+                header: data[..ALP_HEADER_BYTES].try_into().unwrap(),
             };
-            data.drain(..48);
+            data.drain(..ALP_HEADER_BYTES);
             session
         });
         self.saved = data;
@@ -455,55 +486,64 @@ impl App {
     // Expose one auxiliary pair through the same two editable slots as
     // NETWORK. Swap only the payload, retaining original OAS ordering and IDs.
     fn rack_swaps(main: &[u8], extra: &[u8], rack: u8) -> [(usize, usize); 2] {
-        let pair = extra
+        let pair_index = extra
             .as_chunks::<{ 2 * SIZE }>()
             .0
             .iter()
-            .position(|b| b[8] == rack)
+            .position(|record| record[GROUP_ID] == rack)
             .expect("active auxiliary rack");
-        [4, 5].map(|group| {
-            let i = main
+        [AUX_IN as u8, AUX_OUT as u8].map(|group| {
+            let main_index = main
                 .as_chunks::<SIZE>()
                 .0
                 .iter()
-                .position(|b| b[8] == group)
+                .position(|record| record[GROUP_ID] == group)
                 .expect("validated network rack");
-            (i, PROFILE_SIZE / SIZE + pair * 2 + usize::from(group - 4))
+            (
+                main_index,
+                PROFILE_SIZE / SIZE + pair_index * 2 + usize::from(group - AUX_IN as u8),
+            )
         })
     }
 
     fn swap_pair(bytes: &mut [u8], rack: u8) {
-        if rack == 4 {
+        if rack == NETWORK_TAB {
             return;
         }
         let (main, extra) = bytes.split_at(PROFILE_SIZE);
-        for (i, j) in Self::rack_swaps(main, extra, rack) {
-            let (before, after) = bytes.split_at_mut(j * SIZE);
-            before[i * SIZE + 12..(i + 1) * SIZE].swap_with_slice(&mut after[12..SIZE]);
+        for (main_index, extra_index) in Self::rack_swaps(main, extra, rack) {
+            let (before, after) = bytes.split_at_mut(extra_index * SIZE);
+            before[main_index * SIZE + GROUP_GAIN..(main_index + 1) * SIZE]
+                .swap_with_slice(&mut after[GROUP_GAIN..SIZE]);
         }
     }
+
     pub(super) fn canonical(&self, main: &[u8]) -> Vec<u8> {
-        let mut b = asio_link_core::oas::Document::compose(main, &self.extra);
-        Self::swap_pair(&mut b, self.rack);
-        b
+        let mut bytes = asio_link_core::oas::Document::compose(main, &self.extra);
+        Self::swap_pair(&mut bytes, self.rack);
+        bytes
     }
-    pub(super) fn show_document(&mut self, mut b: Vec<u8>, rack: u8) {
-        Self::swap_pair(&mut b, rack);
-        let doc = asio_link_core::oas::Document::parse(b).expect("validated document snapshot");
-        self.extra = doc.extra;
-        self.profile = doc.main;
+
+    pub(super) fn show_document(&mut self, mut bytes: Vec<u8>, rack: u8) {
+        Self::swap_pair(&mut bytes, rack);
+        let document =
+            asio_link_core::oas::Document::parse(bytes).expect("validated document snapshot");
+        self.extra = document.extra;
+        self.profile = document.main;
         self.rack = rack;
         self.refresh()
     }
+
     pub fn has_pair(&self, rack: u8) -> bool {
-        rack == 4
+        rack == NETWORK_TAB
             || self
                 .extra
                 .as_chunks::<{ 2 * SIZE }>()
                 .0
                 .iter()
-                .any(|p| p[8] == rack)
+                .any(|pair| pair[GROUP_ID] == rack)
     }
+
     pub fn show_pair(&mut self, rack: u8) -> Result<(), String> {
         if rack == WINDOWS_TAB {
             if !self.has_windows() {
@@ -522,17 +562,22 @@ impl App {
         self.note.clear();
         Ok(())
     }
+
     // Starting ASIO always requires the canonical NETWORK records, even
     // while the user is looking at the separate Windows device tab.
     pub(crate) fn prepare_main_pair(&mut self) {
-        self.show_oas_pair(4).expect("base NETWORK pair");
+        self.show_oas_pair(NETWORK_TAB).expect("base NETWORK pair");
     }
+
     fn show_oas_pair(&mut self, rack: u8) -> Result<(), String> {
-        if self.live.is_some() && matches!(rack, 4 | 6 | 8) && self.has_pair(rack) {
-            self.preview = (rack != 4).then_some(rack);
+        if self.live.is_some()
+            && matches!(rack, NETWORK_TAB | LOOPER_TAB | NETWORK2_TAB)
+            && self.has_pair(rack)
+        {
+            self.preview = (rack != NETWORK_TAB).then_some(rack);
             return Ok(());
         }
-        if self.live.is_some() || !matches!(rack, 4 | 6 | 8) {
+        if self.live.is_some() || !matches!(rack, NETWORK_TAB | LOOPER_TAB | NETWORK2_TAB) {
             return Err(asio_link_host::tr!(STOP_THE_SESSION_BEFORE_SWITCHING_GROUPS).into());
         }
         if self.rack == rack {
@@ -540,21 +585,23 @@ impl App {
         }
         let mut bytes = self.canonical(self.profile.bytes());
         if !self.has_pair(rack) {
-            if rack == 6 && self.has_pair(5) {
+            if rack == LOOPER_TAB && self.has_pair(5) {
                 return Err(asio_link_host::tr!(LOOPER_UNAVAILABLE_DUPLICATE_GROUP_5).into());
             }
             self.push_undo(bytes.clone());
             let template = empty_profile();
-            let at = if rack == 6 {
+            let insert_at = if rack == LOOPER_TAB {
                 PROFILE_SIZE
             } else {
                 PROFILE_SIZE + self.extra.len()
             };
-            let mut pair = template.bytes()[3 * SIZE..PROFILE_SIZE].to_vec();
-            for (i, b) in pair.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
-                b[8..12].copy_from_slice(&(rack as u32 + i as u32).to_le_bytes());
+            // Only the last two records of a fresh profile are a network pair.
+            let mut pair = template.bytes()[PROFILE_SIZE - 2 * SIZE..PROFILE_SIZE].to_vec();
+            for (direction, record) in pair.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
+                record[GROUP_ID..GROUP_GAIN]
+                    .copy_from_slice(&(rack as u32 + direction as u32).to_le_bytes());
             }
-            bytes.splice(at..at, pair);
+            bytes.splice(insert_at..insert_at, pair);
         }
         self.show_document(bytes, rack);
         Ok(())

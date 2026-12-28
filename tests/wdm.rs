@@ -1,4 +1,18 @@
 use asio_link_core::{wdm::*, LegacyDeviceLayout};
+
+// The fake driver deliberately uses the wire offsets rather than importing
+// them from the decoder. Moving a field in production must fail these tests.
+const RECORD_BYTES: usize = 0x8128;
+const FORMAT_BYTES: usize = 18; // WAVEFORMATEX
+const REQUEST_FORMATS: usize = 0x64;
+const STATUS: usize = 0x188;
+const PACKET_ERROR: usize = 0x1c8;
+const SPEAKER_FORMATS: usize = 0x24c;
+const MIX_FORMATS: usize = 0x36c;
+const SPEAKER_ACTIVE: usize = 0x48c;
+const MIX_ACTIVE: usize = 0x4cc;
+const FORMAT_CHANGED: usize = 0x50c;
+
 #[test]
 fn packet_reference() {
     for line in include_str!("wdm.txt").lines() {
@@ -8,18 +22,18 @@ fn packet_reference() {
         } else {
             Direction::Read
         };
-        let mut num = || fields.next().unwrap().parse::<u32>().unwrap();
-        let count = num();
-        let connected = num() != 0;
-        let flag = num();
-        let mode = num();
-        let offsets: Vec<_> = (0..count as i32).map(|i| i - 8).collect();
+        let mut next_number = || fields.next().unwrap().parse::<u32>().unwrap();
+        let count = next_number();
+        let connected = next_number() != 0;
+        let flag = next_number();
+        let mode = next_number();
+        let offsets: Vec<_> = (0..count as i32).map(|index| index - 8).collect();
         let mut packet = Packet::new(
             LegacyDeviceLayout::from_settings(count, 32 / count).unwrap(),
             1024,
         )
         .unwrap();
-        let req = Request {
+        let request = Request {
             direction,
             frames: 256,
             rate: 48000,
@@ -31,7 +45,7 @@ fn packet_reference() {
         };
         let mut called = false;
         let outcome = packet
-            .exchange(req, connected, |_| {
+            .exchange(request, connected, |_| {
                 called = true;
                 Some(RESPONSE)
             })
@@ -50,17 +64,19 @@ fn packet_reference() {
         );
         let mut expected = [0u8; HEADER];
         for part in fields {
-            let (i, x) = part.split_once(':').unwrap();
-            let pos = i.parse::<usize>().unwrap() * 4;
-            expected[pos..pos + 4].copy_from_slice(&x.parse::<u32>().unwrap().to_le_bytes());
+            let (index, value) = part.split_once(':').unwrap();
+            let offset = index.parse::<usize>().unwrap() * 4;
+            expected[offset..offset + 4]
+                .copy_from_slice(&value.parse::<u32>().unwrap().to_le_bytes());
         }
         assert_eq!(&packet.bytes()[..HEADER], &expected, "{}", line);
     }
 }
+
 #[test]
 fn response_codes() {
     let mut packet = Packet::new(LegacyDeviceLayout::SixteenStereo, 1024).unwrap();
-    let req = || Request {
+    let request = || Request {
         direction: Direction::Write,
         frames: 256,
         rate: 48000,
@@ -70,60 +86,66 @@ fn response_codes() {
         strict: false,
         offsets: &[0; 16],
     };
-    assert_eq!(packet.exchange(req(), true, |_| None), Ok(Outcome::Failed));
+    assert_eq!(
+        packet.exchange(request(), true, |_| None),
+        Ok(Outcome::Failed)
+    );
     assert_eq!(packet.status(15), Some(0x80000064));
     assert_eq!(
-        packet.exchange(req(), true, |b| {
-            b[0x1c8] = 5;
+        packet.exchange(request(), true, |reply| {
+            reply[PACKET_ERROR] = 5;
             Some(RESPONSE)
         }),
         Ok(Outcome::Reported(5))
     );
     assert_eq!(packet.status(0), Some(0x80000066));
     assert_eq!(
-        packet.exchange(req(), true, |b| {
-            b[0x1c8] = 0;
-            b[0x50c] = 1;
+        packet.exchange(request(), true, |reply| {
+            reply[PACKET_ERROR] = 0;
+            reply[FORMAT_CHANGED] = 1;
             Some(0)
         }),
         Ok(Outcome::Short)
     );
     assert!(packet.changed());
-    packet.exchange(req(), false, |_| unreachable!()).unwrap();
+    packet
+        .exchange(request(), false, |_| unreachable!())
+        .unwrap();
     assert!(!packet.changed());
 }
 
 #[test]
 fn latency_frames_preserve_sign_and_truncate() {
     use asio_link_core::oas::Profile;
-    let mut raw = vec![0u8; 5 * 0x8128];
-    for (i, b) in raw.as_chunks_mut::<0x8128>().0.iter_mut().enumerate() {
-        for (j, val) in [0x404a7f_u32, 0x8128, (i + 1) as u32, 256]
-            .iter()
-            .enumerate()
-        {
-            b[j * 4..j * 4 + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        b[0x80a8..0x80b0].copy_from_slice(&25f64.to_le_bytes());
-        b[0x8120..0x8128].copy_from_slice(&(-1.25f64).to_le_bytes());
+    let mut raw = empty_profile().bytes().to_vec();
+    const FIRST_DELAY: usize = 0x80a8;
+    const LAST_DELAY: usize = FIRST_DELAY + 15 * size_of::<f64>();
+    for record in raw.as_chunks_mut::<RECORD_BYTES>().0 {
+        record[FIRST_DELAY..FIRST_DELAY + 8].copy_from_slice(&25f64.to_le_bytes());
+        record[LAST_DELAY..LAST_DELAY + 8].copy_from_slice(&(-1.25f64).to_le_bytes());
     }
-    let p = Profile::parse(raw.clone()).unwrap();
-    let a = p.wdm_offsets(2, 44100).unwrap();
-    let b = p.wdm_offsets(3, 44100).unwrap();
-    assert_eq!((a[0], b[0], a[15], b[15]), (-1102, 1102, 55, -55));
-    raw[0x8128 + 0x80a8..0x8128 + 0x80b0].copy_from_slice(&f64::NAN.to_le_bytes());
+    let profile = Profile::parse(raw.clone()).unwrap();
+    let speakers = profile.wdm_offsets(2, 44100).unwrap();
+    let mix = profile.wdm_offsets(3, 44100).unwrap();
+    // Read and write advance in opposite directions. Fractional frames truncate toward zero.
+    assert_eq!(
+        (speakers[0], mix[0], speakers[15], mix[15]),
+        (-1102, 1102, 55, -55)
+    );
+    let first_speaker = RECORD_BYTES + FIRST_DELAY;
+    raw[first_speaker..first_speaker + 8].copy_from_slice(&f64::NAN.to_le_bytes());
     assert!(Profile::parse(raw).unwrap().wdm_offsets(2, 48000).is_none());
 }
 
 fn empty_profile() -> asio_link_core::oas::Profile {
-    let mut raw = vec![0u8; 5 * 0x8128];
-    for (i, b) in raw.as_chunks_mut::<0x8128>().0.iter_mut().enumerate() {
-        for (dst, val) in
-            b.as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip([0x404a7f_u32, 0x8128, i as u32 + 1, 256])
-        {
+    let mut raw = vec![0u8; 5 * RECORD_BYTES];
+    for (i, record) in raw.as_chunks_mut::<RECORD_BYTES>().0.iter_mut().enumerate() {
+        for (dst, val) in record.as_chunks_mut::<4>().0.iter_mut().zip([
+            0x404a7f_u32,
+            RECORD_BYTES as u32,
+            i as u32 + 1,
+            256,
+        ]) {
             dst.copy_from_slice(&val.to_le_bytes());
         }
     }
@@ -140,17 +162,17 @@ fn pcm_reply_bits(packet: &mut [u8], devices: usize, active: usize, bits: u8) ->
     let stride = channels * usize::from(bits / 8);
     for i in 0..devices {
         let running = u8::from(i < active);
-        packet[0x188 + 4 * i] = running;
-        for (base, flags) in [(0x24c, 0x48c), (0x36c, 0x4cc)] {
+        packet[STATUS + 4 * i] = running;
+        for (base, flags) in [(SPEAKER_FORMATS, SPEAKER_ACTIVE), (MIX_FORMATS, MIX_ACTIVE)] {
             packet[flags + 4 * i] = running;
-            let pos = base + 18 * i;
-            let fmt = &mut packet[pos..pos + 18];
-            fmt[0] = 1;
-            fmt[2] = channels as u8;
-            fmt[4..8].copy_from_slice(&48000u32.to_le_bytes());
-            fmt[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
-            fmt[12] = stride as u8;
-            fmt[14] = bits;
+            let pos = base + FORMAT_BYTES * i;
+            let wave_format = &mut packet[pos..pos + FORMAT_BYTES];
+            wave_format[0] = 1;
+            wave_format[2] = channels as u8;
+            wave_format[4..8].copy_from_slice(&48000u32.to_le_bytes());
+            wave_format[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
+            wave_format[12] = stride as u8;
+            wave_format[14] = bits;
         }
     }
     Some(RESPONSE)
@@ -184,19 +206,19 @@ fn silent_shared_mix_keeps_format_negotiation_and_first_pulse() {
         {
             let stamp = i as u64;
             assert_eq!(
-                bus.read(&mut host, &mut driver, stamp, |b| pcm_reply(
-                    b, devices, active
+                bus.read(&mut host, &mut driver, stamp, |buffer| pcm_reply(
+                    buffer, devices, active
                 ))
                 .unwrap(),
                 Outcome::Complete
             );
             let shared = signal.then_some(mix.as_slice());
             let result = bus
-                .write_shared(&host, &driver, shared, stamp, |b| {
+                .write_shared(&host, &driver, shared, stamp, |buffer| {
                     let expected = if signal { 32767_i16 } else { 0 };
-                    assert_eq!(&b[HEADER..HEADER + 2], &expected.to_le_bytes());
-                    assert!(b[HEADER + 2..].iter().all(|&b| b == 0));
-                    pcm_reply(b, devices, active)
+                    assert_eq!(&buffer[HEADER..HEADER + 2], &expected.to_le_bytes());
+                    assert!(buffer[HEADER + 2..].iter().all(|&buffer| buffer == 0));
+                    pcm_reply(buffer, devices, active)
                 })
                 .unwrap();
             assert_eq!(result, Outcome::Complete);
@@ -216,14 +238,14 @@ fn shared_mix_moves_across_device_boundaries_without_stale_samples() {
         LegacyDeviceLayout::FourEightChannel,
     ] {
         let devices = layout.settings().0 as usize;
-        let per = 32 / devices;
+        let channels_per_device = 32 / devices;
         let mut bus = Bus::new(layout, &empty_profile(), 4, 48000, 32).unwrap();
         bus.use_native_packets();
         bus.shared_speakers(true);
         let mut host = [0.; 128];
         let mut driver = [0.; 128];
-        bus.read(&mut host, &mut driver, 0, |b| {
-            pcm_reply(b, devices, devices)
+        bus.read(&mut host, &mut driver, 0, |buffer| {
+            pcm_reply(buffer, devices, devices)
         })
         .unwrap();
         driver[0] = 1.;
@@ -241,13 +263,16 @@ fn shared_mix_moves_across_device_boundaries_without_stale_samples() {
             bus.swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
                 .unwrap();
             let dst = dst as usize;
-            let offset = dst / per * per * 4 * 4 + dst % per * 2;
+            // The device slab reserves four bytes per sample, but this
+            // PCM16 reply packs the two-byte samples at the start of it.
+            let offset = dst / channels_per_device * channels_per_device * 4 * 4
+                + dst % channels_per_device * 2;
             let outcome = bus
-                .write(&host, &driver, i as u64 + 1, |b| {
+                .write(&host, &driver, i as u64 + 1, |buffer| {
                     let mut expected = [0u8; 128 * 4];
                     expected[offset..offset + 2].copy_from_slice(&32767_i16.to_le_bytes());
-                    assert_eq!(&b[HEADER..], &expected);
-                    pcm_reply(b, devices, devices)
+                    assert_eq!(&buffer[HEADER..], &expected);
+                    pcm_reply(buffer, devices, devices)
                 })
                 .unwrap();
             assert_eq!(outcome, Outcome::Complete);
@@ -272,46 +297,47 @@ fn sparse_mix_combines_both_banks_and_clears_the_previous_peer_return() {
             })
             .unwrap();
     }
-    const F: usize = 7;
+    const FRAMES: usize = 7;
     for layout in [
         LegacyDeviceLayout::SixteenStereo,
         LegacyDeviceLayout::FourEightChannel,
     ] {
         let devices = layout.settings().0 as usize;
-        let per = 32 / devices;
+        let channels_per_device = 32 / devices;
         for bits in [16, 24, 32] {
-            let mut bus = Bus::new(layout, &profile, F, 48000, 32).unwrap();
+            let mut bus = Bus::new(layout, &profile, FRAMES, 48000, 32).unwrap();
             bus.use_native_packets();
             bus.shared_speakers(true);
-            let reply = |b: &mut [u8]| pcm_reply_bits(b, devices, devices, bits);
-            let mut host = [0.; 2 * F];
-            let mut driver = [0.; 2 * F];
+            let reply = |buffer: &mut [u8]| pcm_reply_bits(buffer, devices, devices, bits);
+            let mut host = [0.; 2 * FRAMES];
+            let mut driver = [0.; 2 * FRAMES];
             bus.read(&mut host, &mut driver, 0, reply).unwrap();
-            host[F - 1] = 0.75;
-            driver[F - 1] = 0.5;
-            host[2 * F - 1] = 1.;
-            driver[2 * F - 1] = 1.;
-            let mut peer = [0.; 32 * F];
-            peer[17 * F - 1] = 1.;
+            host[FRAMES - 1] = 0.75;
+            driver[FRAMES - 1] = 0.5;
+            host[2 * FRAMES - 1] = 1.;
+            driver[2 * FRAMES - 1] = 1.;
+            let mut peer = [0.; 32 * FRAMES];
+            peer[17 * FRAMES - 1] = 1.;
             for enabled in [false, true, false] {
-                let mut packet = [0u8; F * 128];
-                let mut samples = [0.; F * 32];
+                let mut packet = [0u8; FRAMES * 128];
+                let mut samples = [0.; FRAMES * 32];
                 let mut peaks = [0.; 32];
                 let width = usize::from(bits / 8);
                 for ch in [5, 6, 16, 31] {
                     if ch == 16 && !enabled {
                         continue;
                     }
-                    let offset = ch / per * per * F * 4 + ((F - 1) * per + ch % per) * width;
+                    let offset = ch / channels_per_device * channels_per_device * FRAMES * 4
+                        + ((FRAMES - 1) * channels_per_device + ch % channels_per_device) * width;
                     packet[offset..offset + width]
                         .copy_from_slice(&i32::MAX.to_le_bytes()[4 - width..]);
-                    samples[(ch + 1) * F - 1] = 1.;
+                    samples[(ch + 1) * FRAMES - 1] = 1.;
                     peaks[ch] = if ch == 31 { 1.25 } else { 1. };
                 }
                 let outcome = bus
-                    .write_shared(&host, &driver, enabled.then_some(&peer), 1, |b| {
-                        assert_eq!(&b[HEADER..], &packet);
-                        reply(b)
+                    .write_shared(&host, &driver, enabled.then_some(&peer), 1, |buffer| {
+                        assert_eq!(&buffer[HEADER..], &packet);
+                        reply(buffer)
                     })
                     .unwrap();
                 assert_eq!(outcome, Outcome::Complete);
@@ -364,9 +390,9 @@ fn measure_sparse_capture() {
                     let start = std::time::Instant::now();
                     for _ in 0..repeats {
                         let result = bus
-                            .write_shared(&samples, &samples, shared, stamp, |b| {
-                                std::hint::black_box(&b[HEADER..]);
-                                pcm_reply(b, devices, devices)
+                            .write_shared(&samples, &samples, shared, stamp, |buffer| {
+                                std::hint::black_box(&buffer[HEADER..]);
+                                pcm_reply(buffer, devices, devices)
                             })
                             .unwrap();
                         assert_eq!(result, Outcome::Complete);
@@ -405,22 +431,22 @@ fn inactive_endpoints_resume_on_the_first_negotiated_block() {
             let mut driver = [0.; 128];
             driver[16] = 0.5;
             let result = bus
-                .read(&mut host, &mut driver, block as u64, |b| {
-                    b[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
-                    pcm_reply(b, devices, active)
+                .read(&mut host, &mut driver, block as u64, |buffer| {
+                    buffer[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
+                    pcm_reply(buffer, devices, active)
                 })
                 .unwrap();
             assert_eq!(result, Outcome::Complete);
             assert_eq!(host[0], if active == 0 { 0. } else { 1. });
             assert_eq!(bus.speaker_samples()[0], host[0]);
             let result = bus
-                .write_shared(&host, &driver, Some(&shared), block as u64, |b| {
+                .write_shared(&host, &driver, Some(&shared), block as u64, |buffer| {
                     let end = HEADER + active * (32 / devices) * 4 * 4;
-                    assert!(b[end..].iter().all(|&x| x == 0));
+                    assert!(buffer[end..].iter().all(|&x| x == 0));
                     if active > 0 {
-                        assert_eq!(&b[HEADER..HEADER + 2], &(-32767i16).to_le_bytes());
+                        assert_eq!(&buffer[HEADER..HEADER + 2], &(-32767i16).to_le_bytes());
                     }
-                    pcm_reply(b, devices, active)
+                    pcm_reply(buffer, devices, active)
                 })
                 .unwrap();
             assert_eq!(result, Outcome::Complete);
@@ -454,7 +480,7 @@ fn failed_partial_mix_preserves_samples_and_resumes_without_stale_audio() {
     shared[8] = 0.25;
     shared[124] = -1.5;
     driver[16] = 0.5;
-    bus.read(&mut host, &mut driver, 0, |b| pcm_reply(b, 16, 1))
+    bus.read(&mut host, &mut driver, 0, |buffer| pcm_reply(buffer, 16, 1))
         .unwrap();
     assert_eq!(
         bus.write_shared(&host, &driver, Some(&shared), 0, |_| None)
@@ -465,13 +491,18 @@ fn failed_partial_mix_preserves_samples_and_resumes_without_stale_audio() {
     assert_eq!(bus.capture_samples()[8], 0.75);
     assert_eq!(bus.capture_samples()[124], -1.);
     assert_eq!(bus.capture_peaks(), &[0.; 32]);
-    bus.read(&mut host, &mut driver, 1, |b| pcm_reply(b, 16, 16))
-        .unwrap();
+    bus.read(&mut host, &mut driver, 1, |buffer| {
+        pcm_reply(buffer, 16, 16)
+    })
+    .unwrap();
     driver[16] = -0.5;
-    bus.write(&host, &driver, 1, |b| {
-        assert_eq!(&b[HEADER + 32..HEADER + 34], &(-16383i16).to_le_bytes());
-        assert!(b[HEADER + 34..].iter().all(|&x| x == 0));
-        pcm_reply(b, 16, 16)
+    bus.write(&host, &driver, 1, |buffer| {
+        assert_eq!(
+            &buffer[HEADER + 32..HEADER + 34],
+            &(-16383i16).to_le_bytes()
+        );
+        assert!(buffer[HEADER + 34..].iter().all(|&x| x == 0));
+        pcm_reply(buffer, 16, 16)
     })
     .unwrap();
     assert_eq!(bus.capture_samples()[8], -0.5);
@@ -500,12 +531,12 @@ fn measure_wdm_activity() {
                 for t in &mut times {
                     let start = Instant::now();
                     for block in 0..128 {
-                        bus.read(&mut host, &mut driver, block, |b| {
-                            pcm_reply(b, devices, active)
+                        bus.read(&mut host, &mut driver, block, |buffer| {
+                            pcm_reply(buffer, devices, active)
                         })
                         .unwrap();
-                        bus.write_shared(&host, &driver, Some(&shared), block, |b| {
-                            pcm_reply(black_box(b), devices, active)
+                        bus.write_shared(&host, &driver, Some(&shared), block, |buffer| {
+                            pcm_reply(black_box(buffer), devices, active)
                         })
                         .unwrap();
                         black_box(&bus);
@@ -529,13 +560,15 @@ fn measure_wdm_formats() {
     ] {
         let devices = layout.settings().0 as usize;
         for frames in [64, 256] {
-            let n = 32 * frames;
-            let mut host = vec![0.; n];
-            let mut driver = vec![0.; n];
-            let signal: Vec<_> = (0..n + 128)
+            let sample_count = 32 * frames;
+            let mut host = vec![0.; sample_count];
+            let mut driver = vec![0.; sample_count];
+            let signal: Vec<_> = (0..sample_count + 128)
                 .map(|i| (i % 251) as f64 / 100. - 1.25)
                 .collect();
-            let bytes: Vec<_> = (0..4 * n + 128).map(|i| (i * 37) as u8).collect();
+            let bytes: Vec<_> = (0..4 * sample_count + 128)
+                .map(|i| (i * 37) as u8)
+                .collect();
             for bits in [16, 24, 32] {
                 let mut bus = Bus::new(layout, &empty_profile(), frames, 48000, 32).unwrap();
                 bus.use_native_packets();
@@ -544,17 +577,18 @@ fn measure_wdm_formats() {
                 for t in &mut times {
                     let start = Instant::now();
                     for block in 0..128 {
-                        bus.read(&mut host, &mut driver, block as u64, |b| {
-                            b[HEADER..HEADER + 4 * n].copy_from_slice(&bytes[block..block + 4 * n]);
-                            pcm_reply_bits(b, devices, devices, bits)
+                        bus.read(&mut host, &mut driver, block as u64, |buffer| {
+                            buffer[HEADER..HEADER + 4 * sample_count]
+                                .copy_from_slice(&bytes[block..block + 4 * sample_count]);
+                            pcm_reply_bits(buffer, devices, devices, bits)
                         })
                         .unwrap();
                         bus.write_shared(
                             &host,
                             &driver,
-                            Some(&signal[block..block + n]),
+                            Some(&signal[block..block + sample_count]),
                             block as u64,
-                            |b| pcm_reply_bits(black_box(b), devices, devices, bits),
+                            |buffer| pcm_reply_bits(black_box(buffer), devices, devices, bits),
                         )
                         .unwrap();
                         black_box(&bus);
@@ -569,70 +603,82 @@ fn measure_wdm_formats() {
         }
     }
 }
+
 #[test]
 fn delay_update_requires_unchanged_routes_and_record_order() {
     use asio_link_core::oas::Profile;
-    const SIZE: usize = 0x8128;
     let mut raw = empty_profile().bytes().to_vec();
-    raw.rotate_left(SIZE * 2);
-    let p = Profile::parse(raw.clone()).unwrap();
-    for block in raw.as_chunks_mut::<SIZE>().0 {
+    raw.rotate_left(RECORD_BYTES * 2);
+    let profile = Profile::parse(raw.clone()).unwrap();
+    for block in raw.as_chunks_mut::<RECORD_BYTES>().0 {
         if matches!(block[8], 2 | 3) {
             block[0x80a8..].fill(1);
         }
     }
-    assert!(p.matches_except_wdm_delays(&Profile::parse(raw.clone()).unwrap()));
-    for index in [12, 16, 0x80a7, SIZE + 0x80a8, 3 * SIZE - 1, 4 * SIZE - 1] {
+    assert!(profile.matches_except_wdm_delays(&Profile::parse(raw.clone()).unwrap()));
+    for index in [
+        12,
+        16,
+        0x80a7,
+        RECORD_BYTES + 0x80a8,
+        3 * RECORD_BYTES - 1,
+        4 * RECORD_BYTES - 1,
+    ] {
         let mut changed = raw.clone();
         changed[index] ^= 1;
-        assert!(!p.matches_except_wdm_delays(&Profile::parse(changed).unwrap()));
+        assert!(!profile.matches_except_wdm_delays(&Profile::parse(changed).unwrap()));
     }
-    raw.rotate_left(SIZE);
-    assert!(!p.matches_except_wdm_delays(&Profile::parse(raw).unwrap()));
+    raw.rotate_left(RECORD_BYTES);
+    assert!(!profile.matches_except_wdm_delays(&Profile::parse(raw).unwrap()));
 }
 
 fn mic_bus(speakers: bool) -> Bus {
     mic_bus_for(speakers, LegacyDeviceLayout::SixteenStereo)
 }
+
 fn mic_bus_for(speakers: bool, layout: LegacyDeviceLayout) -> Bus {
     use asio_link_core::oas::Route;
-    let mut p = empty_profile();
+    let mut profile = empty_profile();
     for c in 0..2 {
-        p.set(Route {
-            group: 3,
-            bank: 1,
-            row: 2 + c,
-            column: 4 + c,
-            level: 256,
-        })
-        .unwrap();
+        profile
+            .set(Route {
+                group: 3,
+                bank: 1,
+                row: 2 + c,
+                column: 4 + c,
+                level: 256,
+            })
+            .unwrap();
     }
     if speakers {
-        p.set(Route {
-            group: 2,
-            bank: 0,
-            row: 0,
-            column: 0,
-            level: 256,
-        })
-        .unwrap();
+        profile
+            .set(Route {
+                group: 2,
+                bank: 0,
+                row: 0,
+                column: 0,
+                level: 256,
+            })
+            .unwrap();
     }
-    let mut bus = Bus::new(layout, &p, 4, 48000, 32).unwrap();
+    let mut bus = Bus::new(layout, &profile, 4, 48000, 32).unwrap();
     bus.use_native_packets();
     bus
 }
 
 // Active MIX 02, WAVE_FORMAT_EXTENSIBLE with packed 24-bit stereo.
-fn mix_reply(b: &mut [u8], hz: u32) -> Option<usize> {
-    b[0x4d0..0x4d4].copy_from_slice(&1u32.to_le_bytes());
-    let pos = 0x36c + 18;
-    b[pos..pos + 18]
+fn mix_reply(buffer: &mut [u8], hz: u32) -> Option<usize> {
+    buffer[MIX_ACTIVE + 4..MIX_ACTIVE + 8].copy_from_slice(&1u32.to_le_bytes());
+    let pos = MIX_FORMATS + FORMAT_BYTES;
+    buffer[pos..pos + FORMAT_BYTES]
         .copy_from_slice(&[0xfe, 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 24, 0, 22, 0]);
-    b[pos + 4..pos + 8].copy_from_slice(&hz.to_le_bytes());
-    b[pos + 8..pos + 12].copy_from_slice(&(hz * 6).to_le_bytes());
-    b[0x18c..0x190].copy_from_slice(&(if hz == 48000 { 1u32 } else { 0x80000000 }).to_le_bytes());
+    buffer[pos + 4..pos + 8].copy_from_slice(&hz.to_le_bytes());
+    buffer[pos + 8..pos + 12].copy_from_slice(&(hz * 6).to_le_bytes());
+    buffer[STATUS + 4..STATUS + 8]
+        .copy_from_slice(&(if hz == 48000 { 1u32 } else { 0x80000000 }).to_le_bytes());
     Some(RESPONSE)
 }
+
 #[test]
 fn native_out_5_6_to_mix_02_survives_speaker_failure_and_format_change() {
     let mut bus = mic_bus(true);
@@ -641,12 +687,12 @@ fn native_out_5_6_to_mix_02_survives_speaker_failure_and_format_change() {
     out[20] = -0.5;
     for block in 0..4 {
         let read = bus
-            .read(&mut [0.; 128], &mut [0.; 128], block, |b| {
-                assert_eq!((b[8], b[12], b[16]), (1, 1, 0));
+            .read(&mut [0.; 128], &mut [0.; 128], block, |buffer| {
+                assert_eq!((buffer[8], buffer[12], buffer[16]), (1, 1, 0));
                 if block == 1 {
                     return None;
                 }
-                mix_reply(b, 48000)
+                mix_reply(buffer, 48000)
             })
             .unwrap();
         assert_eq!(
@@ -657,15 +703,21 @@ fn native_out_5_6_to_mix_02_survives_speaker_failure_and_format_change() {
                 Outcome::Complete
             }
         );
-        bus.write(&[0.; 128], &out, block, |b| {
-            assert_eq!((b[8], b[12], b[16]), (1, 1, 1));
-            assert_eq!(&b[0x64 + 18..0x64 + 36], &b[0x36c + 18..0x36c + 36]);
-            assert_eq!(&b[HEADER + 32..HEADER + 38], &[255, 255, 63, 0, 0, 192]);
-            assert!(b[HEADER..HEADER + 32]
+        bus.write(&[0.; 128], &out, block, |buffer| {
+            assert_eq!((buffer[8], buffer[12], buffer[16]), (1, 1, 1));
+            assert_eq!(
+                &buffer[REQUEST_FORMATS + FORMAT_BYTES..REQUEST_FORMATS + 2 * FORMAT_BYTES],
+                &buffer[MIX_FORMATS + FORMAT_BYTES..MIX_FORMATS + 2 * FORMAT_BYTES]
+            );
+            assert_eq!(
+                &buffer[HEADER + 32..HEADER + 38],
+                &[255, 255, 63, 0, 0, 192]
+            );
+            assert!(buffer[HEADER..HEADER + 32]
                 .iter()
-                .chain(&b[HEADER + 38..])
+                .chain(&buffer[HEADER + 38..])
                 .all(|x| *x == 0));
-            mix_reply(b, if block == 2 { 44100 } else { 48000 })
+            mix_reply(buffer, if block == 2 { 44100 } else { 48000 })
         })
         .unwrap();
         assert_eq!(bus.capture_samples()[8], if block == 2 { 0. } else { 0.5 });
@@ -682,10 +734,10 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
     let mut bus = mic_bus(false);
     for block in 0..3 {
         assert_eq!(
-            bus.read(&mut [0.; 128], &mut [0.; 128], block, |b| {
+            bus.read(&mut [0.; 128], &mut [0.; 128], block, |buffer| {
                 assert_eq!(block, 0);
-                assert_eq!((b[8], b[12], b[16]), (0, 0, 2));
-                mix_reply(b, 48000)
+                assert_eq!((buffer[8], buffer[12], buffer[16]), (0, 0, 2));
+                mix_reply(buffer, 48000)
             })
             .unwrap(),
             if block == 0 {
@@ -695,13 +747,13 @@ fn native_mix_only_queries_before_first_write_and_recovers() {
             }
         );
         let result = bus
-            .write(&[0.; 128], &[0.5; 128], block, |b| {
-                assert_eq!((b[8], b[12], b[16]), (1, 0, 1));
-                assert_ne!(b[HEADER + 32], 0);
+            .write(&[0.; 128], &[0.5; 128], block, |buffer| {
+                assert_eq!((buffer[8], buffer[12], buffer[16]), (1, 0, 1));
+                assert_ne!(buffer[HEADER + 32], 0);
                 if block == 1 {
                     return None;
                 }
-                mix_reply(b, 48000)
+                mix_reply(buffer, 48000)
             })
             .unwrap();
         assert_eq!(
@@ -724,17 +776,17 @@ fn mix_only_delivers_the_first_pulse_when_routes_resume_after_idle() {
         LegacyDeviceLayout::FourEightChannel,
     ] {
         let devices = layout.settings().0 as usize;
-        let per = 32 / devices;
+        let channels_per_device = 32 / devices;
         let mut bus = mic_bus_for(false, layout);
         let mut routes = Routing::prepare(&empty_profile(), 48000).unwrap();
         for cycle in 0..2 {
             bus.swap_routing(&mut routes).unwrap();
             let mut idle_queries = 0;
             for _ in 0..3 {
-                transfer(&mut bus, Direction::Read, |b| {
+                transfer(&mut bus, Direction::Read, |buffer| {
                     idle_queries += 1;
-                    assert_eq!((b[8], b[12], b[16]), (0, 0, 2));
-                    pcm_reply(b, devices, 0)
+                    assert_eq!((buffer[8], buffer[12], buffer[16]), (0, 0, 2));
+                    pcm_reply(buffer, devices, 0)
                 });
                 assert_eq!(
                     transfer(&mut bus, Direction::Write, |_| unreachable!()),
@@ -744,21 +796,23 @@ fn mix_only_delivers_the_first_pulse_when_routes_resume_after_idle() {
             assert_eq!(idle_queries, 3);
             // Windows opens the destination as the first MIX route is enabled.
             bus.swap_routing(&mut routes).unwrap();
-            let query = transfer(&mut bus, Direction::Read, |b| {
-                assert_eq!((b[8], b[12], b[16]), (0, 0, 2));
-                pcm_reply(b, devices, 2)
+            let query = transfer(&mut bus, Direction::Read, |buffer| {
+                assert_eq!((buffer[8], buffer[12], buffer[16]), (0, 0, 2));
+                pcm_reply(buffer, devices, 2)
             });
             let mut driver = [0.; 128];
             driver[16] = 1.;
-            bus.write(&[0.; 128], &driver, 0, |b| {
+            bus.write(&[0.; 128], &driver, 0, |buffer| {
                 // DRIVER OUT 5 -> MIX lane 3, interleaved PCM16.
-                let offset = HEADER + (2 / per) * per * 4 * 4 + (2 % per) * 2;
+                let offset = HEADER
+                    + (2 / channels_per_device) * channels_per_device * 4 * 4
+                    + (2 % channels_per_device) * 2;
                 assert_eq!(
-                    &b[offset..offset + 2],
+                    &buffer[offset..offset + 2],
                     &32767i16.to_le_bytes(),
                     "{layout:?}, activation {cycle}, query {query:?}"
                 );
-                pcm_reply(b, devices, 2)
+                pcm_reply(buffer, devices, 2)
             })
             .unwrap();
             assert_eq!(query, Outcome::Complete);
@@ -767,7 +821,9 @@ fn mix_only_delivers_the_first_pulse_when_routes_resume_after_idle() {
                 transfer(&mut bus, Direction::Read, |_| unreachable!()),
                 Outcome::Deferred
             );
-            transfer(&mut bus, Direction::Write, |b| pcm_reply(b, devices, 2));
+            transfer(&mut bus, Direction::Write, |buffer| {
+                pcm_reply(buffer, devices, 2)
+            });
             assert_eq!(bus.capture_peaks()[2], 0.);
         }
     }
@@ -781,18 +837,20 @@ fn mix_rate_warning_never_masks_a_failed_paused_or_disabled_write() {
     ] {
         let devices = layout.settings().0 as usize;
         let slot = 2 / (32 / devices);
-        let reply = |b: &mut [u8], code: u32| {
-            pcm_reply(b, devices, 2);
-            let status = 0x188 + 4 * slot;
-            b[status..status + 4].copy_from_slice(&code.to_le_bytes());
-            let fmt = &mut b[0x36c + 18 * slot..];
-            fmt[4..8].copy_from_slice(&44100u32.to_le_bytes());
-            let bytes_per_second = 44100 * u32::from(fmt[12]);
-            fmt[8..12].copy_from_slice(&bytes_per_second.to_le_bytes());
+        let reply = |buffer: &mut [u8], code: u32| {
+            pcm_reply(buffer, devices, 2);
+            let status = STATUS + 4 * slot;
+            buffer[status..status + 4].copy_from_slice(&code.to_le_bytes());
+            let wave_format = &mut buffer[MIX_FORMATS + FORMAT_BYTES * slot..];
+            wave_format[4..8].copy_from_slice(&44100u32.to_le_bytes());
+            let bytes_per_second = 44100 * u32::from(wave_format[12]);
+            wave_format[8..12].copy_from_slice(&bytes_per_second.to_le_bytes());
             Some(RESPONSE)
         };
         let mut bus = mic_bus_for(false, layout);
-        transfer(&mut bus, Direction::Read, |b| pcm_reply(b, devices, 2));
+        transfer(&mut bus, Direction::Read, |buffer| {
+            pcm_reply(buffer, devices, 2)
+        });
         for (outcome, code) in [
             (Outcome::Failed, 0x80000064),
             (Outcome::Short, 0x80000065),
@@ -803,7 +861,9 @@ fn mix_rate_warning_never_masks_a_failed_paused_or_disabled_write() {
             (Outcome::Deferred, 0),
         ] {
             // MIX-only writes negotiate the next format without reading SPEAKERS.
-            transfer(&mut bus, Direction::Write, |b| reply(b, 0x80000000));
+            transfer(&mut bus, Direction::Write, |buffer| {
+                reply(buffer, 0x80000000)
+            });
             assert_eq!(bus.monitor().mix_mismatched_hz[slot], Some(44100));
             assert_eq!(
                 transfer(&mut bus, Direction::Read, |_| unreachable!()),
@@ -813,17 +873,20 @@ fn mix_rate_warning_never_masks_a_failed_paused_or_disabled_write() {
                 let mut idle = Routing::prepare(&empty_profile(), 48000).unwrap();
                 bus.swap_routing(&mut idle).unwrap();
             }
-            let result = transfer(&mut bus, Direction::Write, |b| match outcome {
+            let result = transfer(&mut bus, Direction::Write, |buffer| match outcome {
                 Outcome::Failed => None,
                 Outcome::Short => Some(RESPONSE - 1),
-                Outcome::Reported(_) => reported(b),
-                Outcome::Complete => reply(b, code),
+                Outcome::Reported(_) => reported(buffer),
+                Outcome::Complete => reply(buffer, code),
                 _ => unreachable!(),
             });
             assert_eq!(result, outcome);
-            let m = bus.monitor();
-            assert_eq!(m.streams[1][slot].code, code);
-            assert_eq!(m.mix_mismatched_hz[slot], None, "{layout:?} {code:#x}");
+            let monitor = bus.monitor();
+            assert_eq!(monitor.streams[1][slot].code, code);
+            assert_eq!(
+                monitor.mix_mismatched_hz[slot], None,
+                "{layout:?} {code:#x}"
+            );
         }
         assert_eq!(bus.monitor().failed_writes, 3);
     }
@@ -844,10 +907,10 @@ fn interrupted_speakers_clear_live_status_and_restart_onset_without_losing_mix()
         ] {
             let mut bus = mic_bus_for(false, layout);
             bus.shared_speakers(true);
-            transfer(&mut bus, Direction::Read, |b| {
-                pcm_reply(b, devices, 2);
-                let hz = 0x24c + 18 + 4;
-                b[hz..hz + 4].copy_from_slice(&44100u32.to_le_bytes());
+            transfer(&mut bus, Direction::Read, |buffer| {
+                pcm_reply(buffer, devices, 2);
+                let rate_offset = SPEAKER_FORMATS + FORMAT_BYTES + 4;
+                buffer[rate_offset..rate_offset + 4].copy_from_slice(&44100u32.to_le_bytes());
                 Some(RESPONSE)
             });
             let before = bus.monitor();
@@ -858,30 +921,32 @@ fn interrupted_speakers_clear_live_status_and_restart_onset_without_losing_mix()
             let deferred = outcome == Outcome::Deferred;
             bus.shared_speakers(!deferred);
             for block in 1..=2 {
-                let result = transfer(&mut bus, Direction::Read, |b| match outcome {
+                let result = transfer(&mut bus, Direction::Read, |buffer| match outcome {
                     Outcome::Failed => None,
                     Outcome::Short => Some(RESPONSE - 1),
-                    Outcome::Reported(_) => reported(b),
+                    Outcome::Reported(_) => reported(buffer),
                     _ => unreachable!(),
                 });
                 assert_eq!(result, outcome);
-                let m = bus.monitor();
-                assert_eq!(m.streams[0][1].code, code);
-                assert_eq!(m.mismatched_hz[1], None, "{layout:?} {outcome:?}");
-                assert!(!m.runs[0].running);
-                assert_eq!(m.runs[0].silent_runs, 1);
-                assert_eq!(m.failed_reads, if deferred { 0 } else { block });
+                let monitor = bus.monitor();
+                assert_eq!(monitor.streams[0][1].code, code);
+                assert_eq!(monitor.mismatched_hz[1], None, "{layout:?} {outcome:?}");
+                assert!(!monitor.runs[0].running);
+                assert_eq!(monitor.runs[0].silent_runs, 1);
+                assert_eq!(monitor.failed_reads, if deferred { 0 } else { block });
 
                 let mut driver = [0.; 128];
                 driver[16] = 0.5;
-                bus.write(&[0.; 128], &driver, block, |b| pcm_reply(b, devices, 2))
-                    .unwrap();
+                bus.write(&[0.; 128], &driver, block, |buffer| {
+                    pcm_reply(buffer, devices, 2)
+                })
+                .unwrap();
                 assert_eq!(bus.capture_samples()[8], 0.5);
             }
             bus.shared_speakers(true);
-            transfer(&mut bus, Direction::Read, |b| {
-                b[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
-                pcm_reply(b, devices, 2)
+            transfer(&mut bus, Direction::Read, |buffer| {
+                buffer[HEADER..HEADER + 2].copy_from_slice(&32767i16.to_le_bytes());
+                pcm_reply(buffer, devices, 2)
             });
             let resumed = bus.monitor().runs[0];
             assert_eq!(resumed.starts, 2);
@@ -895,8 +960,8 @@ fn clock_reset_is_latched_and_transient_errors_are_not_disconnects() {
     let mut bus = mic_bus(true);
     let mut input = vec![0.; 32 * 4];
     let mut output = input.clone();
-    bus.read(&mut input, &mut output, 0, |b| {
-        b[0x50c] = 1;
+    bus.read(&mut input, &mut output, 0, |buffer| {
+        buffer[FORMAT_CHANGED] = 1;
         Some(RESPONSE)
     })
     .unwrap();
@@ -922,17 +987,17 @@ fn mix_silences_nan_in_pcm_without_muting_adjacent_samples() {
         LegacyDeviceLayout::FourEightChannel,
     ] {
         let devices = layout.settings().0 as usize;
-        let per = 32 / devices;
+        let channels_per_device = 32 / devices;
         // mic_bus_for routes DRIVER OUT 5/6 to zero-based MIX lanes 2/3.
-        let device = 2 / per;
+        let device = 2 / channels_per_device;
         for width in [3, 4, 2] {
-            let stride = per * width;
-            let reply = |b: &mut [u8]| {
-                pcm_reply(b, devices, devices);
-                let fmt = &mut b[0x36c + 18 * device..];
-                fmt[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
-                fmt[12] = stride as u8;
-                fmt[14] = (8 * width) as u8;
+            let stride = channels_per_device * width;
+            let reply = |buffer: &mut [u8]| {
+                pcm_reply(buffer, devices, devices);
+                let wave_format = &mut buffer[MIX_FORMATS + FORMAT_BYTES * device..];
+                wave_format[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
+                wave_format[12] = stride as u8;
+                wave_format[14] = (8 * width) as u8;
                 Some(RESPONSE)
             };
             let mut bus = mic_bus_for(false, layout);
@@ -941,9 +1006,11 @@ fn mix_silences_nan_in_pcm_without_muting_adjacent_samples() {
             driver[16] = f64::NAN;
             driver[17] = 0.5;
             driver[20] = 0.5;
-            bus.write(&[0.; 128], &driver, 0, |b| {
-                let start = HEADER + device * per * 4 * 4 + (2 % per) * width;
-                let pcm = &b[start..];
+            bus.write(&[0.; 128], &driver, 0, |buffer| {
+                let start = HEADER
+                    + device * channels_per_device * 4 * 4
+                    + (2 % channels_per_device) * width;
+                let pcm = &buffer[start..];
                 let half = &0x3fff_ffff_i32.to_le_bytes()[4 - width..];
                 assert_eq!(
                     &pcm[..width],
@@ -953,7 +1020,7 @@ fn mix_silences_nan_in_pcm_without_muting_adjacent_samples() {
                 );
                 assert_eq!(&pcm[width..2 * width], half);
                 assert_eq!(&pcm[stride..stride + width], half);
-                reply(b)
+                reply(buffer)
             })
             .unwrap();
             assert_eq!(&bus.capture_samples()[8..10], &[0., 0.5]);
@@ -965,12 +1032,14 @@ fn mix_silences_nan_in_pcm_without_muting_adjacent_samples() {
 #[test]
 fn mix_reports_overload_before_clamping_only_on_delivered_channels() {
     let mut bus = mic_bus(false);
-    bus.read(&mut [0.; 128], &mut [0.; 128], 0, |b| mix_reply(b, 48000))
-        .unwrap();
+    bus.read(&mut [0.; 128], &mut [0.; 128], 0, |buffer| {
+        mix_reply(buffer, 48000)
+    })
+    .unwrap();
     let mut driver = [0.; 128];
     driver[16] = -1.5;
     driver[20] = 1.;
-    bus.write(&[0.; 128], &driver, 0, |b| mix_reply(b, 48000))
+    bus.write(&[0.; 128], &driver, 0, |buffer| mix_reply(buffer, 48000))
         .unwrap();
     assert_eq!(bus.capture_samples()[8], -1.);
     assert_eq!(&bus.capture_peaks()[2..4], &[1.5, 1.]);
@@ -990,8 +1059,8 @@ fn transfer(
     .unwrap()
 }
 
-fn reported(b: &mut [u8]) -> Option<usize> {
-    b[0x1c8..0x1cc].copy_from_slice(&1u32.to_le_bytes());
+fn reported(buffer: &mut [u8]) -> Option<usize> {
+    buffer[PACKET_ERROR..PACKET_ERROR + 4].copy_from_slice(&1u32.to_le_bytes());
     Some(RESPONSE)
 }
 
@@ -1011,11 +1080,11 @@ fn sustained_packet_errors_accumulate_per_direction() {
                 let mut bus = mic_bus_for(true, layout);
                 for i in 1..=36_000 {
                     let missing = alternate && i % 2 == 0;
-                    let outcome = transfer(&mut bus, direction, |b| {
+                    let outcome = transfer(&mut bus, direction, |buffer| {
                         if missing {
                             None
                         } else {
-                            reported(b)
+                            reported(buffer)
                         }
                     });
                     assert_eq!(
@@ -1079,13 +1148,14 @@ fn device_status_and_isolated_packet_errors_do_not_restart_audio() {
             0u32, 2, 3, 4, 5, 0x80000000, 0x80000003, 0x80000067, 0x80000068,
         ] {
             for _ in 0..24_001 {
-                let outcome = transfer(&mut bus, direction, |b| {
+                let outcome = transfer(&mut bus, direction, |buffer| {
                     if code == 0x80000000 {
-                        mix_reply(b, 44100);
-                        b[0x48c] = 1;
-                        b[0x250..0x254].copy_from_slice(&44100u32.to_le_bytes());
+                        mix_reply(buffer, 44100);
+                        buffer[SPEAKER_ACTIVE] = 1;
+                        buffer[SPEAKER_FORMATS + 4..SPEAKER_FORMATS + 8]
+                            .copy_from_slice(&44100u32.to_le_bytes());
                     }
-                    b[0x188..0x18c].copy_from_slice(&code.to_le_bytes());
+                    buffer[STATUS..STATUS + 4].copy_from_slice(&code.to_le_bytes());
                     Some(RESPONSE)
                 });
                 assert_eq!(outcome, Outcome::Complete);
@@ -1103,53 +1173,58 @@ fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
         LegacyDeviceLayout::SixteenStereo,
         LegacyDeviceLayout::FourEightChannel,
     ] {
-        let n = layout.settings().0 as usize;
-        let per = 32 / n;
+        let device_count = layout.settings().0 as usize;
+        let channels_per_device = 32 / device_count;
         for bits in [16u8, 24, 32] {
-            let word = usize::from(bits / 8);
-            for f in [1, 3, 7, 32, 63, 256] {
-                let mut p = empty_profile();
-                let mut host = vec![-0.; 32 * f];
-                let mut driver = vec![-0.; 32 * f];
-                for c in 0..32 {
-                    p.set(Route {
-                        group: 2,
-                        bank: 0,
-                        row: c,
-                        column: c,
-                        level: 256,
-                    })
-                    .unwrap();
+            let sample_bytes = usize::from(bits / 8);
+            for frames in [1, 3, 7, 32, 63, 256] {
+                let mut profile = empty_profile();
+                let mut host = vec![-0.; 32 * frames];
+                let mut driver = vec![-0.; 32 * frames];
+                for channel in 0..32 {
+                    profile
+                        .set(Route {
+                            group: 2,
+                            bank: 0,
+                            row: channel,
+                            column: channel,
+                            level: 256,
+                        })
+                        .unwrap();
                 }
-                let mut bus = Bus::new(layout, &p, f, 48000, 32).unwrap();
+                let mut bus = Bus::new(layout, &profile, frames, 48000, 32).unwrap();
                 bus.use_native_packets();
                 bus.shared_speakers(true);
-                for channels in (1..=per).rev() {
-                    let stride = channels * word;
-                    let reply = |b: &mut [u8]| {
-                        let outcome = pcm_reply_bits(b, n, n, bits);
-                        for j in 0..n {
-                            let fmt = &mut b[0x24c + 18 * j..][..18];
-                            fmt[2] = channels as u8;
-                            fmt[12] = stride as u8;
-                            fmt[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
+                for channels in (1..=channels_per_device).rev() {
+                    let stride = channels * sample_bytes;
+                    let reply = |buffer: &mut [u8]| {
+                        let outcome = pcm_reply_bits(buffer, device_count, device_count, bits);
+                        for j in 0..device_count {
+                            let wave_format =
+                                &mut buffer[SPEAKER_FORMATS + FORMAT_BYTES * j..][..FORMAT_BYTES];
+                            wave_format[2] = channels as u8;
+                            wave_format[12] = stride as u8;
+                            wave_format[8..12]
+                                .copy_from_slice(&(48000 * stride as u32).to_le_bytes());
                         }
                         outcome
                     };
                     host.fill(-0.);
-                    bus.read(&mut host, &mut driver, 0, |b| {
-                        b[HEADER..].fill(0x10);
-                        pcm_reply_bits(b, n, n, bits)
+                    bus.read(&mut host, &mut driver, 0, |buffer| {
+                        buffer[HEADER..].fill(0x10);
+                        pcm_reply_bits(buffer, device_count, device_count, bits)
                     })
                     .unwrap();
                     assert!(bus.speaker_samples().iter().all(|&x| x > 0.));
                     // A narrower group leaves stale lanes and nonzero packet padding.
                     host.fill(-0.);
-                    bus.read(&mut host, &mut driver, 1, |b| {
-                        for bank in b[HEADER..].chunks_exact_mut(per * f * 4) {
-                            bank[stride * f..].fill(0xff);
+                    bus.read(&mut host, &mut driver, 1, |buffer| {
+                        for bank in
+                            buffer[HEADER..].chunks_exact_mut(channels_per_device * frames * 4)
+                        {
+                            bank[stride * frames..].fill(0xff);
                         }
-                        reply(b)
+                        reply(buffer)
                     })
                     .unwrap();
                     assert!(bus
@@ -1158,27 +1233,35 @@ fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
                         .chain(&host)
                         .chain(&driver)
                         .all(|x| x.to_bits() == 0));
-                    bus.read(&mut host, &mut driver, 2, |b| pcm_reply_bits(b, n, 0, bits))
-                        .unwrap();
+                    bus.read(&mut host, &mut driver, 2, |buffer| {
+                        pcm_reply_bits(buffer, device_count, 0, bits)
+                    })
+                    .unwrap();
                     bus.read(&mut host, &mut driver, 3, reply).unwrap();
-                    assert!(bus.monitor().runs[..n]
+                    assert!(bus.monitor().runs[..device_count]
                         .iter()
                         .all(|r| r.first.is_none() && r.running));
-                    let g = n - 1;
-                    for pos in [stride * f - 1, stride * (f / 2), 0] {
+                    let last_device = device_count - 1;
+                    for byte_offset in [stride * frames - 1, stride * (frames / 2), 0] {
                         host.fill(-0.);
-                        bus.read(&mut host, &mut driver, 4, |b| {
-                            b[HEADER + g * per * f * 4 + pos] = 1;
-                            reply(b)
+                        bus.read(&mut host, &mut driver, 4, |buffer| {
+                            buffer[HEADER
+                                + last_device * channels_per_device * frames * 4
+                                + byte_offset] = 1;
+                            reply(buffer)
                         })
                         .unwrap();
-                        let lane = g * per + (pos % stride) / word;
-                        let frame = pos / stride;
+                        let lane = last_device * channels_per_device
+                            + (byte_offset % stride) / sample_bytes;
+                        let frame = byte_offset / stride;
                         for (i, &sample) in bus.speaker_samples().iter().enumerate() {
-                            assert_eq!(sample != 0., i == lane * f + frame);
+                            assert_eq!(sample != 0., i == lane * frames + frame);
                             assert_eq!(sample.to_bits(), host[i].to_bits());
                         }
-                        assert_eq!(bus.monitor().runs[g].first, Some((2 * f - 1) as u64));
+                        assert_eq!(
+                            bus.monitor().runs[last_device].first,
+                            Some((2 * frames - 1) as u64)
+                        );
                     }
                     assert_ne!(
                         bus.read(&mut host, &mut driver, 5, |_| None).unwrap(),

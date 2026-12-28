@@ -1,8 +1,13 @@
 //! WDM routing and stream monitoring. The packet module owns the ASIOVADPRO wire layout.
 mod packet;
+
 use crate::{matrix::Matrix, oas::Profile, LegacyDeviceLayout};
 use packet::{mismatch, DeviceFormat, FORMAT_BYTES};
 pub use packet::{Direction, Outcome, Packet, Request, HEADER, RESPONSE};
+
+/// The driver reserves 32 channels of 32 bits even for packed 16-bit streams.
+pub const TRANSFER_FRAME_BYTES: usize = 32 * size_of::<i32>();
+
 /// Relative to the first complete running read, not to the start of a Windows sound.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Onset {
@@ -12,6 +17,7 @@ pub struct Onset {
     pub first: Option<u64>,
     pub silent_runs: u64,
 }
+
 impl Onset {
     fn observe(&mut self, active: bool, channels: &[f64], frames: usize) {
         if !active {
@@ -37,6 +43,7 @@ impl Onset {
         self.frames += frames as u64;
     }
 }
+
 /// Original 2.4.4.2 reports a signed frame correction per completed transfer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamStatus {
@@ -44,6 +51,7 @@ pub struct StreamStatus {
     mean_frames: f64,
     count: u64,
 }
+
 impl StreamStatus {
     fn observe(&mut self, code: u32, correction: i32) {
         self.code = code;
@@ -55,11 +63,13 @@ impl StreamStatus {
             self.mean_frames = 0.;
         }
     }
+
     pub fn latency_ms(&self, rate: f64, offset_ms: f64) -> Option<f64> {
         (self.count > 0 && rate > 0. && offset_ms.is_finite())
             .then(|| offset_ms + self.mean_frames * 1000. / rate)
     }
 }
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Monitor {
     pub streams: [[StreamStatus; 16]; 2],
@@ -72,6 +82,7 @@ pub struct Monitor {
     /// Rate mismatch on the current SPEAKERS block, indexed by speaker group.
     pub mismatched_hz: [Option<u32>; 16],
 }
+
 pub struct Bus {
     monitor: Monitor,
     clock_reset: bool,
@@ -94,7 +105,7 @@ pub struct Bus {
 }
 
 /// Check all negotiated PCM bytes, excluding the packet's alignment padding.
-fn silent_pcm(data: &[u8]) -> bool {
+fn is_silent_pcm(data: &[u8]) -> bool {
     let (words, tail) = data.as_chunks::<8>();
     if let (Some(first), Some(last)) = (words.first(), words.last()) {
         if *first != [0; 8] || *last != [0; 8] {
@@ -108,18 +119,21 @@ fn silent_pcm(data: &[u8]) -> bool {
         && tail.iter().all(|&b| b == 0)
 }
 
-fn samples(n: usize) -> Result<Vec<f64>, &'static str> {
+fn samples(sample_count: usize) -> Result<Vec<f64>, &'static str> {
     let mut data = Vec::new();
-    data.try_reserve_exact(n).map_err(|_| "Allocation failed")?;
-    data.resize(n, 0.);
+    data.try_reserve_exact(sample_count)
+        .map_err(|_| "Allocation failed")?;
+    data.resize(sample_count, 0.);
     Ok(data)
 }
+
 /// Validate both directions before locking the live graph.
 pub struct Delays {
     rate: u32,
     read_offsets: [i32; 16],
     write_offsets: [i32; 16],
 }
+
 impl Delays {
     pub fn prepare(profile: &Profile, rate: u32) -> Result<Self, &'static str> {
         Ok(Self {
@@ -133,6 +147,7 @@ impl Delays {
         })
     }
 }
+
 /// Compiled without touching the live packet or its negotiated formats.
 pub struct Routing {
     delays: Delays,
@@ -142,6 +157,7 @@ pub struct Routing {
     from_driver: Matrix,
     mix_mask: u32,
 }
+
 impl Routing {
     pub fn prepare(profile: &Profile, rate: u32) -> Result<Self, &'static str> {
         let from_host = Matrix::from_profile(profile, 3, 0, true)?;
@@ -156,6 +172,7 @@ impl Routing {
         })
     }
 }
+
 impl Bus {
     pub fn set_delays(&mut self, delays: Delays) -> Result<(), &'static str> {
         if self.rate != delays.rate {
@@ -183,7 +200,9 @@ impl Bus {
         if frames == 0 || rate == 0 || channels == 0 {
             return Err("Invalid format");
         }
-        let size = frames.checked_mul(128).ok_or("Packet overflow")?;
+        let size = frames
+            .checked_mul(TRANSFER_FRAME_BYTES)
+            .ok_or("Packet overflow")?;
         let scratch = frames
             .checked_mul(channels.max(32))
             .ok_or("Channel overflow")?;
@@ -209,14 +228,17 @@ impl Bus {
             routing: Routing::prepare(profile, rate)?,
         })
     }
+
     /// ASIOVADPRO.SYS distinguishes format queries (2) from PCM reads (0).
     /// The external test callback retains its existing packet contract.
     pub fn use_native_packets(&mut self) {
         self.native = true;
     }
+
     pub fn shared_speakers(&mut self, enabled: bool) {
         self.shared = enabled;
     }
+
     fn request(
         &mut self,
         write: bool,
@@ -295,6 +317,7 @@ impl Bus {
         }
         Ok(outcome)
     }
+
     pub fn read(
         &mut self,
         host: &mut [f64],
@@ -319,66 +342,74 @@ impl Bus {
             }
             return Ok(outcome);
         }
-        let count = self.packet.devices;
-        let per = 32 / count;
-        let f = self.frames;
-        self.monitor.devices = count;
+        let devices = self.packet.devices;
+        let channels_per_device = 32 / devices;
+        let frames = self.frames;
+        self.monitor.devices = devices;
         let mut decoded_end = 0;
-        for i in 0..count {
+        for i in 0..devices {
             let format = self.packet.format_bytes(i, false);
             self.monitor.mismatched_hz[i] = self.packet.speaker_mismatch(i, self.rate);
-            let begin = i * per * f;
+            let begin = i * channels_per_device * frames;
             if self.packet.status(i) != Some(1) {
-                self.monitor.runs[i].observe(false, &[], f);
+                self.monitor.runs[i].observe(false, &[], frames);
                 continue;
             }
-            let Some(d) = format.and_then(|b| DeviceFormat::parse(b, self.rate, count)) else {
+            let Some(stream_format) =
+                format.and_then(|b| DeviceFormat::parse(b, self.rate, devices))
+            else {
                 self.monitor.invalid_formats += 1;
-                self.monitor.runs[i].observe(false, &[], f);
+                self.monitor.runs[i].observe(false, &[], frames);
                 continue;
             };
-            let audio = &self.packet.audio()[begin * 4..(i + 1) * per * f * 4];
+            // Every driver slot reserves four bytes per sample, even for packed PCM.
+            let audio = &self.packet.audio()[begin * 4..(i + 1) * channels_per_device * frames * 4];
             // A silent running stream still advances the onset counter.
-            if silent_pcm(&audio[..d.codec.stride * f]) {
-                self.monitor.runs[i].observe(true, &[], f);
+            if is_silent_pcm(&audio[..stream_format.codec.stride * frames]) {
+                self.monitor.runs[i].observe(true, &[], frames);
                 continue;
             }
             // The decoder overwrites every sample in an active channel.
             // Clear gaps together, including unused lanes of partial groups.
             self.speakers[decoded_end..begin].fill(0.);
-            decoded_end = begin + d.channels * f;
+            decoded_end = begin + stream_format.channels * frames;
             let samples = &mut self.speakers[begin..decoded_end];
-            if d.channels == 2 {
-                let (left, right) = samples.split_at_mut(f);
-                d.codec.decode_stereo(audio, left, right)?;
+            if stream_format.channels == 2 {
+                let (left, right) = samples.split_at_mut(frames);
+                stream_format.codec.decode_stereo(audio, left, right)?;
             } else {
-                for (c, dst) in samples.chunks_exact_mut(f).enumerate() {
-                    d.codec
-                        .decode(&audio[c * d.codec.format.width()..], dst, 256, false, None)?;
+                for (channel, destination) in samples.chunks_exact_mut(frames).enumerate() {
+                    stream_format.codec.decode(
+                        &audio[channel * stream_format.codec.format.width()..],
+                        destination,
+                        256,
+                        false,
+                        None,
+                    )?;
                 }
             }
-            self.monitor.runs[i].observe(true, samples, f);
+            self.monitor.runs[i].observe(true, samples, frames);
         }
         self.speakers[decoded_end..].fill(0.);
-        for (plan, dst) in [
+        for (plan, destination) in [
             (&self.routing.to_host, host),
             (&self.routing.to_driver, driver),
         ] {
-            let tmp = self
+            let scratch_mix = self
                 .scratch
-                .get_mut(..dst.len())
+                .get_mut(..destination.len())
                 .ok_or("Invalid channel count")?;
-            if !dst.len().is_multiple_of(f) {
+            if !destination.len().is_multiple_of(frames) {
                 return Err("Partial channel");
             }
             // Only the prefix containing routes needs a temporary mix.
             // Preserve the addition of positive zero, including for -0.0.
-            let prefix = plan.destination_count().min(dst.len() / f) * f;
-            let (routed, rest) = dst.split_at_mut(prefix);
+            let prefix = plan.destination_count().min(destination.len() / frames) * frames;
+            let (routed, rest) = destination.split_at_mut(prefix);
             if !routed.is_empty() {
-                let tmp = &mut tmp[..prefix];
-                plan.render(f, &self.speakers, tmp)?;
-                for (x, y) in routed.iter_mut().zip(tmp) {
+                let scratch_mix = &mut scratch_mix[..prefix];
+                plan.render(frames, &self.speakers, scratch_mix)?;
+                for (x, y) in routed.iter_mut().zip(scratch_mix) {
                     *x += *y;
                 }
             }
@@ -388,30 +419,38 @@ impl Bus {
         }
         Ok(outcome)
     }
+
     /// A stopped endpoint or a sample-rate mismatch is not a broken transport.
     pub fn disconnected(&self) -> bool {
+        // Count failed frames per direction. Two seconds of continuous failure triggers recovery.
         self.failed_frames
             .iter()
             .any(|&n| n >= 2 * u64::from(self.rate))
     }
+
     pub fn take_clock_reset(&mut self) -> bool {
         std::mem::take(&mut self.clock_reset)
     }
+
     pub fn monitor(&self) -> Monitor {
         self.monitor
     }
+
     /// Planar speaker samples from the most recent read, before routing.
     pub fn speaker_samples(&self) -> &[f64] {
         &self.speakers
     }
+
     /// Pre-clamp peaks of channels actually delivered by the last successful write.
     pub fn capture_peaks(&self) -> &[f32; 32] {
         &self.capture_peaks
     }
+
     /// Planar capture mix, valid after a completed write.
     pub fn capture_samples(&self) -> &[f64] {
         &self.capture
     }
+
     pub fn write(
         &mut self,
         host: &[f64],
@@ -421,6 +460,7 @@ impl Bus {
     ) -> Result<Outcome, &'static str> {
         self.write_shared(host, driver, None, timestamp, send)
     }
+
     pub fn write_shared(
         &mut self,
         host: &[f64],
@@ -429,11 +469,11 @@ impl Bus {
         timestamp: u64,
         send: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<Outcome, &'static str> {
-        let f = self.frames;
-        let count = self.packet.devices;
-        let per = 32 / count;
+        let frames = self.frames;
+        let devices = self.packet.devices;
+        let channels_per_device = 32 / devices;
         self.capture_peaks.fill(0.);
-        if shared.is_some_and(|s| s.len() != 32 * f) {
+        if shared.is_some_and(|s| s.len() != 32 * frames) {
             return Err("Invalid shared capture size");
         }
         // A shared session must keep negotiating MIX formats even if every
@@ -452,10 +492,12 @@ impl Bus {
             self.monitor.mix_mismatched_hz.fill(None);
             return Ok(Outcome::Deferred);
         }
-        self.routing.from_host.render(f, host, &mut self.capture)?;
+        self.routing
+            .from_host
+            .render(frames, host, &mut self.capture)?;
         self.routing
             .from_driver
-            .render(f, driver, &mut self.scratch[..32 * f])?;
+            .render(frames, driver, &mut self.scratch[..32 * frames])?;
         // Both matrices clear holes. A peer can still supply any of the 32
         // lanes, independently of this profile's local routes.
         let routed = if shared.is_some() {
@@ -467,17 +509,19 @@ impl Bus {
         // Keep sending packets even when every endpoint is idle.
         let mut prepared = [0; 16];
         self.packet.audio().fill(0);
-        for (i, channels) in prepared[..count].iter_mut().enumerate() {
+        for (i, channels) in prepared[..devices].iter_mut().enumerate() {
             let format = self.mix_formats[i];
-            let device = DeviceFormat::parse(&format, self.rate, count);
+            let device = DeviceFormat::parse(&format, self.rate, devices);
             *channels = if self.native {
-                device.as_ref().map_or(0, |d| d.channels)
+                device
+                    .as_ref()
+                    .map_or(0, |stream_format| stream_format.channels)
             } else {
-                per
+                channels_per_device
             };
-            let first = i * per;
-            self.mix_capture(first..first + *channels, shared, routed);
-            let Some(d) = device else {
+            let first_channel = i * channels_per_device;
+            self.mix_capture(first_channel..first_channel + *channels, shared, routed);
+            let Some(stream_format) = device else {
                 self.packet.set_mix_format(i, &[0; FORMAT_BYTES]);
                 if DeviceFormat::rate(&format) != 0 {
                     self.monitor.invalid_formats += 1;
@@ -485,21 +529,28 @@ impl Bus {
                 continue;
             };
             self.packet.set_mix_format(i, &format);
-            if d.channels == 2 && (routed >> first) & 3 == 3 {
-                let (left, right) = self.capture[first * f..(first + 2) * f].split_at(f);
-                let bytes = &mut self.packet.audio()[first * f * 4..(i + 1) * per * f * 4];
-                d.codec.encode_stereo(left, right, bytes)?;
+            // The low two bits after shifting represent this device’s left and right lanes.
+            const STEREO_MASK: u32 = 0b11;
+            if stream_format.channels == 2 && (routed >> first_channel) & STEREO_MASK == STEREO_MASK
+            {
+                let (left, right) = self.capture
+                    [first_channel * frames..(first_channel + 2) * frames]
+                    .split_at(frames);
+                let bytes = &mut self.packet.audio()
+                    [first_channel * frames * 4..(i + 1) * channels_per_device * frames * 4];
+                stream_format.codec.encode_stereo(left, right, bytes)?;
                 continue;
             }
-            for c in 0..d.channels {
-                if routed & (1 << (first + c)) == 0 {
+            for channel in 0..stream_format.channels {
+                if routed & (1 << (first_channel + channel)) == 0 {
                     continue;
                 }
-                let src = (first + c) * f;
-                let start = first * f * 4 + c * d.codec.format.width();
-                d.codec.encode(
-                    &self.capture[src..src + f],
-                    &mut self.packet.audio()[start..(i + 1) * per * f * 4],
+                let sample_offset = (first_channel + channel) * frames;
+                let start =
+                    first_channel * frames * 4 + channel * stream_format.codec.format.width();
+                stream_format.codec.encode(
+                    &self.capture[sample_offset..sample_offset + frames],
+                    &mut self.packet.audio()[start..(i + 1) * channels_per_device * frames * 4],
                     256,
                     None,
                 )?;
@@ -508,21 +559,33 @@ impl Bus {
         let outcome = self.request(true, timestamp, send)?;
         if outcome != Outcome::Complete {
             // On errors the API still exposes this block's full mix, with no peaks.
-            for (i, &channels) in prepared[..count].iter().enumerate() {
-                self.mix_capture(i * per + channels..(i + 1) * per, shared, routed);
+            for (i, &channels) in prepared[..devices].iter().enumerate() {
+                self.mix_capture(
+                    i * channels_per_device + channels..(i + 1) * channels_per_device,
+                    shared,
+                    routed,
+                );
             }
             self.capture_peaks.fill(0.);
             self.monitor.failed_writes += 1;
         } else if self.native {
-            for (i, &channels) in prepared[..count].iter().enumerate() {
+            for (i, &channels) in prepared[..devices].iter().enumerate() {
                 let delivered = self
                     .packet
                     .delivered_channels(i, &self.mix_formats[i], self.rate);
                 if delivered > channels {
-                    self.mix_capture(i * per + channels..i * per + delivered, shared, routed);
+                    self.mix_capture(
+                        i * channels_per_device + channels..i * channels_per_device + delivered,
+                        shared,
+                        routed,
+                    );
                 }
-                self.capture_peaks[i * per + delivered..(i + 1) * per].fill(0.);
-                self.capture[(i * per + delivered) * f..(i + 1) * per * f].fill(0.);
+                self.capture_peaks
+                    [i * channels_per_device + delivered..(i + 1) * channels_per_device]
+                    .fill(0.);
+                self.capture[(i * channels_per_device + delivered) * frames
+                    ..(i + 1) * channels_per_device * frames]
+                    .fill(0.);
             }
         }
         Ok(outcome)
@@ -534,13 +597,13 @@ impl Bus {
         shared: Option<&[f64]>,
         routed: u32,
     ) {
-        let f = self.frames;
-        for ch in channels {
-            if routed & (1 << ch) == 0 {
+        let frames = self.frames;
+        for channel in channels {
+            if routed & (1 << channel) == 0 {
                 continue;
             }
-            let start = ch * f;
-            let lane = &mut self.capture[start..start + f];
+            let start = channel * frames;
+            let lane = &mut self.capture[start..start + frames];
             let mut peak = 0.0_f64;
             for (i, (x, y)) in lane.iter_mut().zip(&self.scratch[start..]).enumerate() {
                 let mixed = *x + *y;
@@ -552,7 +615,7 @@ impl Bus {
                 peak = peak.max(sample.abs());
                 *x = crate::pcm::limit(sample);
             }
-            self.capture_peaks[ch] = peak as f32;
+            self.capture_peaks[channel] = peak as f32;
         }
     }
 }
@@ -562,35 +625,36 @@ mod onset_tests {
     use super::*;
     #[test]
     fn signed_latency_and_pause() {
-        let mut s = StreamStatus::default();
-        assert_eq!(s.latency_ms(48000., 25.), None);
-        s.observe(1, 480);
-        s.observe(1, -96);
-        assert_eq!(s.latency_ms(48000., 25.), Some(29.));
-        s.observe(4, 0);
-        assert_eq!(s.latency_ms(48000., 25.), None);
-        s.observe(1, -48);
-        assert_eq!(s.latency_ms(48000., 25.), Some(24.));
+        let mut status = StreamStatus::default();
+        assert_eq!(status.latency_ms(48000., 25.), None);
+        status.observe(1, 480);
+        status.observe(1, -96);
+        assert_eq!(status.latency_ms(48000., 25.), Some(29.));
+        status.observe(4, 0);
+        assert_eq!(status.latency_ms(48000., 25.), None);
+        status.observe(1, -48);
+        assert_eq!(status.latency_ms(48000., 25.), Some(24.));
     }
+
     #[test]
     fn first_after_pause() {
-        let mut x = Onset::default();
+        let mut onset = Onset::default();
         for _ in 0..10 {
-            x.observe(true, &[0.; 512], 256)
+            onset.observe(true, &[0.; 512], 256)
         }
-        x.observe(false, &[], 256);
-        assert_eq!(x.silent_runs, 1);
+        onset.observe(false, &[], 256);
+        assert_eq!(onset.silent_runs, 1);
         for _ in 0..24 {
-            x.observe(true, &[0.; 512], 256)
+            onset.observe(true, &[0.; 512], 256)
         }
-        let mut b = [0.; 512];
-        b[256] = -0.5;
-        b[72] = 0.5;
-        x.observe(true, &b, 256);
-        assert_eq!(x.first, Some(6144));
-        x.observe(false, &[], 256);
-        x.observe(true, &b, 256);
-        assert_eq!(x.first, Some(0));
-        assert_eq!(x.starts, 3);
+        let mut samples = [0.; 512];
+        samples[256] = -0.5;
+        samples[72] = 0.5;
+        onset.observe(true, &samples, 256);
+        assert_eq!(onset.first, Some(6144));
+        onset.observe(false, &[], 256);
+        onset.observe(true, &samples, 256);
+        assert_eq!(onset.first, Some(0));
+        assert_eq!(onset.starts, 3);
     }
 }

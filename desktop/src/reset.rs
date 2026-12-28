@@ -4,7 +4,7 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-use windows::core::GUID;
+use windows::{core::GUID, Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT};
 
 pub fn run() -> io::Result<()> {
     let path = super::tool::file()?;
@@ -13,28 +13,30 @@ pub fn run() -> io::Result<()> {
     })
 }
 
-fn host_key(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit())
+// profile_key stores the host or profile hash as 16 hex digits.
+fn is_profile_key(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn driver_key(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
+// Match the unbraced GUID layout 8-4-4-4-12 used in per-driver filenames.
+fn is_driver_guid(name: &str) -> bool {
+    name.len() == 36
+        && name.bytes().enumerate().all(|(position, byte)| {
+            if matches!(position, 8 | 13 | 18 | 23) {
+                byte == b'-'
             } else {
-                c.is_ascii_hexdigit()
+                byte.is_ascii_hexdigit()
             }
         })
 }
 
-fn setting(name: &str, host: bool) -> bool {
-    if host {
+fn is_settings_file(name: &str, per_host: bool) -> bool {
+    if per_host {
         return name == "driver"
             || name
                 .strip_suffix(".bin")
                 .or_else(|| name.strip_suffix(".path"))
-                .is_some_and(driver_key);
+                .is_some_and(is_driver_guid);
     }
     matches!(
         name,
@@ -46,38 +48,44 @@ fn setting(name: &str, host: bool) -> bool {
             | "RecordingFolder.bin"
     ) || name
         .strip_prefix("WindowsAudio-")
-        .and_then(|s| s.strip_suffix(".bin"))
-        .is_some_and(host_key)
+        .and_then(|stem| stem.strip_suffix(".bin"))
+        .is_some_and(is_profile_key)
         || name
             .strip_prefix("Client-")
-            .and_then(|s| s.strip_suffix(".bin"))
-            .and_then(|s| s.split_once('-'))
-            .is_some_and(|(key, id)| host_key(key) && driver_key(id))
+            .and_then(|stem| stem.strip_suffix(".bin"))
+            .and_then(|stem| stem.split_once('-'))
+            .is_some_and(|(key, id)| is_profile_key(key) && is_driver_guid(id))
 }
 
-fn collect(root: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    let dir = root.join(rel);
-    let meta = match fs::symlink_metadata(&dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+fn collect_settings(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    let directory = root.join(relative);
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
-    if meta.file_attributes() & 0x400 != 0 {
+    // Never follow a junction out of the application settings directory.
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(io::Error::other("Unexpected settings junction"));
     }
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        let child = rel.join(&name);
-        let ty = entry.file_type()?;
-        if ty.is_file() && rel != Path::new("Hosts") && setting(s, !rel.as_os_str().is_empty()) {
-            files.push(child);
-        } else if ty.is_dir()
-            && ((rel.as_os_str().is_empty() && s == "Hosts")
-                || (rel == Path::new("Hosts") && host_key(s)))
+        let Some(filename) = name.to_str() else {
+            continue;
+        };
+        let child = relative.join(&name);
+        let kind = entry.file_type()?;
+        if kind.is_file()
+            && relative != Path::new("Hosts")
+            && is_settings_file(filename, !relative.as_os_str().is_empty())
         {
-            collect(root, &child, files)?;
+            files.push(child);
+        } else if kind.is_dir()
+            && ((relative.as_os_str().is_empty() && filename == "Hosts")
+                || (relative == Path::new("Hosts") && is_profile_key(filename)))
+        {
+            collect_settings(root, &child, files)?;
         }
     }
     Ok(())
@@ -85,7 +93,7 @@ fn collect(root: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> 
 
 fn reset(root: &Path, disable_startup: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut files = Vec::new();
-    collect(root, Path::new(""), &mut files)?;
+    collect_settings(root, Path::new(""), &mut files)?;
     if files.is_empty() {
         return disable_startup();
     }
@@ -97,18 +105,19 @@ fn reset(root: &Path, disable_startup: impl FnOnce() -> io::Result<()>) -> io::R
     let mut moved = 0;
     let result = (|| {
         for file in &files {
-            let dst = backup.join(file);
-            fs::create_dir_all(dst.parent().unwrap())?;
-            fs::rename(root.join(file), dst)?;
+            let destination = backup.join(file);
+            fs::create_dir_all(destination.parent().unwrap())?;
+            fs::rename(root.join(file), destination)?;
             moved += 1;
         }
         disable_startup()
     })();
+    // Restore just the files moved by this attempt. Preserve concurrent writes.
     if result.is_err() {
         for file in files[..moved].iter().rev() {
-            let dst = root.join(file);
-            if !dst.try_exists().unwrap_or(true) {
-                let _ = fs::rename(backup.join(file), dst);
+            let destination = root.join(file);
+            if !destination.try_exists().unwrap_or(true) {
+                let _ = fs::rename(backup.join(file), destination);
             }
         }
     }
@@ -149,8 +158,8 @@ fn reset_preserves_profiles_and_rolls_back_on_error() {
     let backup = fs::read_dir(&root)
         .unwrap()
         .flatten()
-        .map(|e| e.path())
-        .find(|p| p.is_dir() && p.join("Tool.bin").is_file())
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join("Tool.bin").is_file())
         .unwrap();
     for file in settings {
         assert!(!root.join(file).exists());

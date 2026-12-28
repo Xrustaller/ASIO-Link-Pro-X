@@ -4,72 +4,84 @@ use setup::{rearm_picker, refresh_catalog, request_driver};
 
 // Leave headroom in the driver's three-second initialisation window for
 // process startup, the final device call and publishing the DAW invitation.
-const BUDGET: Duration = Duration::from_secs(2);
-const RETRY_MS: [u64; 4] = [150, 400, 900, 1600];
+const STARTUP_BUDGET: Duration = Duration::from_secs(2);
+// Deadlines relative to initial launch, not delays between attempts.
+const RETRY_AT_MS: [u64; 4] = [150, 400, 900, 1600];
 
-pub(super) struct Pending {
+pub(super) struct PendingStartup {
     id: GUID,
-    schedule: Schedule,
-    stage: Stage,
+    schedule: RetrySchedule,
+    stage: StartupStage,
 }
 
-enum Stage {
+enum StartupStage {
     Registration,
     Open { name: String, error: String },
 }
 
-struct Schedule {
-    since: Instant,
+struct RetrySchedule {
+    started_at: Instant,
     retries: usize,
 }
 
-impl Schedule {
+impl RetrySchedule {
     fn can_retry(&self) -> bool {
-        self.retries < RETRY_MS.len() && self.since.elapsed() < BUDGET
+        self.retries < RETRY_AT_MS.len() && self.started_at.elapsed() < STARTUP_BUDGET
     }
 }
 
-pub(super) fn missing_driver(a: &App) -> Option<GUID> {
-    let id = saved_driver(a)?;
-    if a.drivers.iter().any(|entry| entry.id == id) {
+pub(super) fn missing_driver(mixer: &App) -> Option<GUID> {
+    let id = saved_driver(mixer)?;
+    if mixer.drivers.iter().any(|entry| entry.id == id) {
         return None;
     }
-    let data = fs::read(a.daw.as_ref()?.snapshot(id)).ok()?;
-    saved_snapshot(&data, id)?;
+    let snapshot = fs::read(mixer.daw.as_ref()?.snapshot(id)).ok()?;
+    saved_snapshot(&snapshot, id)?;
     Some(id)
 }
 
-pub(super) unsafe fn start(win: HWND, auto: bool, since: Instant) -> windows::core::Result<()> {
-    let schedule = Schedule { since, retries: 0 };
-    if !auto && app(|a| a.driver.is_none()) {
+pub(super) unsafe fn start(
+    window: HWND,
+    auto_start: bool,
+    started_at: Instant,
+) -> windows::core::Result<()> {
+    let schedule = RetrySchedule {
+        started_at,
+        retries: 0,
+    };
+    if !auto_start && app(|mixer| mixer.driver.is_none()) {
         // Only a valid, previously saved session warrants waiting. Keep the
         // mixer hidden until discovery finishes or IASIO::init opens a picker.
-        if let Some(id) = app(|a| missing_driver(a)).filter(|_| schedule.can_retry()) {
-            defer(id, schedule, Stage::Registration);
+        if let Some(id) = app(|mixer| missing_driver(mixer)).filter(|_| schedule.can_retry()) {
+            defer(id, schedule, StartupStage::Registration);
             return Ok(());
         }
     }
-    launch_restored(win, auto, schedule)
+    launch_restored(window, auto_start, schedule)
 }
 
-unsafe fn launch_restored(win: HWND, auto: bool, schedule: Schedule) -> windows::core::Result<()> {
-    if app(|a| a.driver.is_none()) {
-        return request_driver(win);
-    } else if !auto {
-        show_mixer(win, false);
+unsafe fn launch_restored(
+    window: HWND,
+    auto_start: bool,
+    schedule: RetrySchedule,
+) -> windows::core::Result<()> {
+    if app(|mixer| mixer.driver.is_none()) {
+        return request_driver(window);
+    } else if !auto_start {
+        show_mixer(window, false);
     } else if let Some((id, name)) = app(live::selected_driver) {
-        show_mixer(win, true);
-        attempt(win, id, name, schedule);
+        show_mixer(window, true);
+        attempt(window, id, name, schedule);
     } else {
-        return request_driver(win);
+        return request_driver(window);
     }
     Ok(())
 }
 
-fn defer(id: GUID, schedule: Schedule, stage: Stage) {
-    app(|a| {
-        a.switching = true;
-        a.daw.as_mut().unwrap().pending = Some(Pending {
+fn defer(id: GUID, schedule: RetrySchedule, stage: StartupStage) {
+    app(|mixer| {
+        mixer.switching = true;
+        mixer.daw.as_mut().unwrap().pending = Some(PendingStartup {
             id,
             schedule,
             stage,
@@ -77,68 +89,71 @@ fn defer(id: GUID, schedule: Schedule, stage: Stage) {
     });
 }
 
-unsafe fn discover(win: HWND, id: GUID, schedule: Schedule) {
+unsafe fn discover(window: HWND, id: GUID, schedule: RetrySchedule) {
     if refresh_catalog(id) {
         // Re-read the profile before launching. The file may have changed
         // while Windows was registering the saved driver.
-        let auto = app(|a| {
-            a.finish_switch();
-            restore_selected(a, Some(id))
+        let auto_start = app(|mixer| {
+            mixer.finish_switch();
+            restore_selected(mixer, Some(id))
         });
-        let _ = launch_restored(win, auto, schedule);
+        let _ = launch_restored(window, auto_start, schedule);
     } else if schedule.can_retry() {
-        defer(id, schedule, Stage::Registration);
+        defer(id, schedule, StartupStage::Registration);
     } else {
-        select_driver(win);
+        select_driver(window);
     }
 }
 
-unsafe fn select_driver(win: HWND) {
+unsafe fn select_driver(window: HWND) {
     app(App::finish_switch);
-    let _ = request_driver(win);
+    let _ = request_driver(window);
 }
 
-unsafe fn attempt(win: HWND, id: GUID, name: String, schedule: Schedule) {
-    let prefs = app(|a| a.prefs.clone());
-    let result = live::try_launch(win, id, &name, prefs.wdm, true, prefs);
+unsafe fn attempt(window: HWND, id: GUID, name: String, schedule: RetrySchedule) {
+    let prefs = app(|mixer| mixer.prefs.clone());
+    let result = live::try_launch(window, id, &name, prefs.wdm, true, prefs);
     match result {
         Ok(live) => {
-            live::finish_launch(win, true, Ok(live));
-            let _ = InvalidateRect(Some(win), None, false);
+            live::finish_launch(window, true, Ok(live));
+            let _ = InvalidateRect(Some(window), None, false);
         }
-        Err(e) if e.retryable && schedule.can_retry() => {
+        Err(error) if error.retryable && schedule.can_retry() => {
             // Keep switching set and NeedsSetup unset. REAPER is still waiting
             // for the original invitation. No sleep or additional timer.
             defer(
                 id,
                 schedule,
-                Stage::Open {
+                StartupStage::Open {
                     name,
-                    error: e.message,
+                    error: error.message,
                 },
             );
-            let _ = InvalidateRect(Some(win), None, false);
+            let _ = InvalidateRect(Some(window), None, false);
         }
-        Err(e) => failed(win, e.message),
+        Err(error) => failed(window, error.message),
     }
 }
 
-unsafe fn failed(win: HWND, message: String) {
-    live::finish_launch(win, true, Err(message));
-    let _ = InvalidateRect(Some(win), None, false);
-    rearm_picker(win);
+unsafe fn failed(window: HWND, message: String) {
+    live::finish_launch(window, true, Err(message));
+    let _ = InvalidateRect(Some(window), None, false);
+    rearm_picker(window);
 }
 
-pub(crate) fn waiting(a: &App) -> bool {
-    a.daw.as_ref().is_some_and(|d| d.pending.is_some())
+pub(crate) fn waiting(mixer: &App) -> bool {
+    mixer
+        .daw
+        .as_ref()
+        .is_some_and(|session| session.pending.is_some())
 }
 
-pub(crate) unsafe fn poll_startup(win: HWND) -> bool {
+pub(crate) unsafe fn poll_startup(window: HWND) -> bool {
     enum Action {
         Normal,
         Wait,
-        Retry(Pending),
-        Expired(Stage),
+        Retry(PendingStartup),
+        Expired(StartupStage),
     }
     // A COM driver can pump nested window messages during open or release.
     // Take the pending work out of STATE before calling into it.
@@ -146,21 +161,21 @@ pub(crate) unsafe fn poll_startup(win: HWND) -> bool {
         let Ok(mut state) = state.try_borrow_mut() else {
             return Action::Wait;
         };
-        let Some(a) = state.as_mut().filter(|a| waiting(a)) else {
+        let Some(mixer) = state.as_mut().filter(|mixer| waiting(mixer)) else {
             return Action::Normal;
         };
-        let d = a.daw.as_mut().unwrap();
-        let mut pending = d.pending.take().unwrap();
-        if WaitForSingleObject(HANDLE(d.owner.as_raw_handle()), 0) != WAIT_TIMEOUT {
-            a.finish_switch();
+        let session = mixer.daw.as_mut().unwrap();
+        let mut pending = session.pending.take().unwrap();
+        if WaitForSingleObject(HANDLE(session.owner.as_raw_handle()), 0) != WAIT_TIMEOUT {
+            mixer.finish_switch();
             return Action::Normal;
         }
-        let elapsed = pending.schedule.since.elapsed();
-        if elapsed >= BUDGET {
+        let elapsed = pending.schedule.started_at.elapsed();
+        if elapsed >= STARTUP_BUDGET {
             return Action::Expired(pending.stage);
         }
-        if elapsed < Duration::from_millis(RETRY_MS[pending.schedule.retries]) {
-            d.pending = Some(pending);
+        if elapsed < Duration::from_millis(RETRY_AT_MS[pending.schedule.retries]) {
+            session.pending = Some(pending);
             return Action::Wait;
         }
         pending.schedule.retries += 1;
@@ -170,11 +185,11 @@ pub(crate) unsafe fn poll_startup(win: HWND) -> bool {
         Action::Normal => return false,
         Action::Wait => (),
         Action::Retry(pending) => match pending.stage {
-            Stage::Registration => discover(win, pending.id, pending.schedule),
-            Stage::Open { name, .. } => attempt(win, pending.id, name, pending.schedule),
+            StartupStage::Registration => discover(window, pending.id, pending.schedule),
+            StartupStage::Open { name, .. } => attempt(window, pending.id, name, pending.schedule),
         },
-        Action::Expired(Stage::Registration) => select_driver(win),
-        Action::Expired(Stage::Open { error, .. }) => failed(win, error),
+        Action::Expired(StartupStage::Registration) => select_driver(window),
+        Action::Expired(StartupStage::Open { error, .. }) => failed(window, error),
     }
     true
 }

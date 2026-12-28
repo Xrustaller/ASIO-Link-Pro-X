@@ -10,15 +10,17 @@ pub(super) struct Surface {
     original: HGDIOBJ,
     size: (i32, i32),
 }
+
 impl Surface {
     // Keep frequent meter redraws in CPU-accessible memory. Menu rows still
     // use device-compatible bitmaps for their short-lived drawing contexts.
-    pub(super) unsafe fn main_bitmap(screen: HDC, w: i32, h: i32) -> HBITMAP {
+    pub(super) unsafe fn main_bitmap(screen: HDC, width: i32, height: i32) -> HBITMAP {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
+                biWidth: width,
+                // A negative DIB height puts row zero at the top, like client coordinates.
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 ..Default::default()
@@ -27,12 +29,19 @@ impl Surface {
         };
         let mut bits = std::ptr::null_mut();
         CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-            .unwrap_or_else(|_| CreateCompatibleBitmap(screen, w, h))
+            .unwrap_or_else(|_| CreateCompatibleBitmap(screen, width, height))
     }
-    pub(super) unsafe fn new(screen: HDC, w: i32, h: i32) -> Option<Self> {
-        Self::with_bitmap(screen, w, h, CreateCompatibleBitmap(screen, w, h))
+
+    pub(super) unsafe fn new(screen: HDC, width: i32, height: i32) -> Option<Self> {
+        Self::with_bitmap(
+            screen,
+            width,
+            height,
+            CreateCompatibleBitmap(screen, width, height),
+        )
     }
-    unsafe fn with_bitmap(screen: HDC, w: i32, h: i32, bitmap: HBITMAP) -> Option<Self> {
+
+    unsafe fn with_bitmap(screen: HDC, width: i32, height: i32, bitmap: HBITMAP) -> Option<Self> {
         if bitmap.0.is_null() {
             return None;
         }
@@ -51,13 +60,15 @@ impl Surface {
             dc,
             bitmap,
             original,
-            size: (w, h),
+            size: (width, height),
         })
     }
 }
+
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
+            // A selected bitmap cannot be deleted while the DC owns it.
             let _ = SelectObject(self.dc, self.original);
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
@@ -65,15 +76,23 @@ impl Drop for Surface {
     }
 }
 
-pub(super) unsafe fn draw_scaled(dc: HDC, l: Layout, w: i32, h: i32) {
-    draw_region(dc, l, w, h, None, false)
+pub(super) unsafe fn draw_scaled(dc: HDC, grid: Layout, width: i32, height: i32) {
+    draw_region(dc, grid, width, height, None, false)
 }
-unsafe fn draw_region(dc: HDC, l: Layout, w: i32, h: i32, region: Option<HRGN>, meters_only: bool) {
+
+unsafe fn draw_region(
+    dc: HDC,
+    grid: Layout,
+    width: i32,
+    height: i32,
+    region: Option<HRGN>,
+    meters_only: bool,
+) {
     let clipped = region.is_some() && SelectClipRgn(dc, region) != RGN_ERROR;
     let _ = SetMapMode(dc, MM_ANISOTROPIC);
-    let _ = SetWindowExtEx(dc, l.w, l.h, None);
-    let _ = SetViewportExtEx(dc, w, h, None);
-    app(|a| draw_frame(dc, l, a, clipped && meters_only, h));
+    let _ = SetWindowExtEx(dc, grid.w, grid.h, None);
+    let _ = SetViewportExtEx(dc, width, height, None);
+    app(|model| draw_frame(dc, grid, model, clipped && meters_only, height));
     let _ = SetMapMode(dc, MM_TEXT);
     if clipped {
         let _ = SelectClipRgn(dc, None);
@@ -87,12 +106,12 @@ pub(super) unsafe fn refresh_meters(win: HWND, changes: [u64; 12]) {
 pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]) {
     // Both the fast timer and service poll arrive here. WASAPI meters and
     // device state are independent of the twelve ASIO/WDM meter rows.
-    let windows_dirty = app(|a| {
-        let changed = a
+    let windows_dirty = app(|model| {
+        let changed = model
             .live
             .as_mut()
             .is_some_and(|live| std::mem::take(&mut live.windows_dirty));
-        changed && a.tab() == WINDOWS_TAB
+        changed && model.tab() == WINDOWS_TAB
     });
     if changes == [0; 12] && areas.is_empty() && !windows_dirty {
         return;
@@ -102,37 +121,38 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
         let _ = InvalidateRect(Some(win), None, false);
         return;
     }
-    let (l, w, h) = layout(win);
+    let (grid, width, height) = layout(win);
     let region = CreateRectRgn(0, 0, 0, 0);
     let cell = CreateRectRgn(0, 0, 0, 0);
     let mut valid = !region.0.is_null() && !cell.0.is_null();
     let mut dirty = false;
     let mut meters_only = areas.is_empty();
-    app(|a| {
+    app(|model| {
         let mut mark = |(left, top, right, bottom): Area| {
             dirty = true;
+            // Round outward to include a partial pixel at the right and bottom edges.
             valid = valid
                 && SetRectRgn(
                     cell,
-                    left * w / l.w,
-                    top * h / l.h,
-                    (right * w + l.w - 1) / l.w,
-                    (bottom * h + l.h - 1) / l.h,
+                    left * width / grid.w,
+                    top * height / grid.h,
+                    (right * width + grid.w - 1) / grid.w,
+                    (bottom * height + grid.h - 1) / grid.h,
                 )
                 .as_bool()
                 && CombineRgn(Some(region), Some(region), Some(cell), RGN_OR) != RGN_ERROR;
         };
-        meter_cells(a, l, changes, &mut mark);
+        meter_cells(model, grid, changes, &mut mark);
         if windows_dirty {
             for group in [WINDOWS_IN, WINDOWS_OUT] {
-                if a.count(group) == 0 {
+                if model.count(group) == 0 {
                     continue;
                 }
-                let (top, bottom) = l.row(group, a);
-                mark((10, top, l.w - 10, bottom));
-                if let Some(pin) = a.hover_pin.filter(|p| p.0 == group) {
+                let (top, bottom) = grid.row(group, model);
+                mark((10, top, grid.w - 10, bottom));
+                if let Some(pin) = model.hover_pin.filter(|pin| pin.0 == group) {
                     // Hints extend above the meters and can cover controls.
-                    mark((0, l.cell(pin, a).1 - 34, l.w, top + 6));
+                    mark((0, grid.cell(pin, model).1 - 34, grid.w, top + 6));
                     meters_only = false;
                 }
             }
@@ -142,7 +162,7 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
         }
     });
     let _ = DeleteObject(cell.into());
-    if dirty && !(valid && blit_region(win, l, w, h, region, meters_only)) {
+    if dirty && !(valid && blit_region(win, grid, width, height, region, meters_only)) {
         let _ = InvalidateRect(Some(win), None, false);
     }
     let _ = DeleteObject(region.into());
@@ -150,9 +170,9 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
 
 unsafe fn blit_region(
     win: HWND,
-    l: Layout,
-    w: i32,
-    h: i32,
+    grid: Layout,
+    width: i32,
+    height: i32,
     region: HRGN,
     meters_only: bool,
 ) -> bool {
@@ -161,33 +181,45 @@ unsafe fn blit_region(
         return false;
     }
     let copied = SURFACE.with_borrow(|slot| {
-        let Some(s) = slot.as_ref().filter(|s| s.size == (w, h)) else {
+        let Some(surface) = slot
+            .as_ref()
+            .filter(|surface| surface.size == (width, height))
+        else {
             return false;
         };
-        draw_region(s.dc, l, w, h, Some(region), meters_only);
+        draw_region(surface.dc, grid, width, height, Some(region), meters_only);
         SelectClipRgn(screen, Some(region)) != RGN_ERROR
-            && BitBlt(screen, 0, 0, w, h, Some(s.dc), 0, 0, SRCCOPY).is_ok()
+            && BitBlt(screen, 0, 0, width, height, Some(surface.dc), 0, 0, SRCCOPY).is_ok()
     });
     ReleaseDC(Some(win), screen);
     copied
 }
+
 pub(super) unsafe fn paint(win: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let screen = BeginPaint(win, &mut ps);
-    let (l, w, h) = layout(win);
+    let (grid, width, height) = layout(win);
     SURFACE.with_borrow_mut(|slot| {
-        if slot.as_ref().is_none_or(|s| s.size != (w, h)) {
-            *slot = Surface::with_bitmap(screen, w, h, Surface::main_bitmap(screen, w, h));
+        if slot
+            .as_ref()
+            .is_none_or(|cached| cached.size != (width, height))
+        {
+            *slot = Surface::with_bitmap(
+                screen,
+                width,
+                height,
+                Surface::main_bitmap(screen, width, height),
+            );
         }
         if let Some(surface) = slot {
-            draw_scaled(surface.dc, l, w, h);
-            if BitBlt(screen, 0, 0, w, h, Some(surface.dc), 0, 0, SRCCOPY).is_ok() {
+            draw_scaled(surface.dc, grid, width, height);
+            if BitBlt(screen, 0, 0, width, height, Some(surface.dc), 0, 0, SRCCOPY).is_ok() {
                 return;
             }
             *slot = None;
         }
         // Allocation or copy failed. Paint directly and retry buffering next frame.
-        draw_scaled(screen, l, w, h);
+        draw_scaled(screen, grid, width, height);
     });
     let _ = EndPaint(win, &ps);
 }
@@ -198,5 +230,8 @@ pub(super) fn invalidate() {
 
 #[cfg(test)]
 pub(super) fn cached() -> Option<(HDC, HBITMAP, (i32, i32))> {
-    SURFACE.with_borrow(|slot| slot.as_ref().map(|s| (s.dc, s.bitmap, s.size)))
+    SURFACE.with_borrow(|slot| {
+        slot.as_ref()
+            .map(|surface| (surface.dc, surface.bitmap, surface.size))
+    })
 }

@@ -11,12 +11,13 @@ pub(super) unsafe fn read_profile(data: *const u8, len: usize) -> Option<Profile
 }
 
 unsafe fn publish_bridge(bridge: Bridge, out: *mut Ptr) -> i32 {
-    let code = make(false, &CLASS, out);
+    let code = allocate_object(false, &CLSID_DRIVER, out);
     if code == 0 {
         (*(*out as This)).hosted = Some(bridge);
     }
     code
 }
+
 /// Developer entry point, no COM activation or registration.
 /// # Safety
 /// device must be a live x64 IASIO interface on the owner thread. Profile
@@ -31,7 +32,7 @@ pub unsafe extern "system" fn AsioLinkCreateHosted(
     out: *mut Ptr,
 ) -> i32 {
     if out.is_null() {
-        return POINTER;
+        return E_POINTER.0;
     }
     *out = null_mut();
     if device.is_null() || channels <= 0 {
@@ -45,6 +46,7 @@ pub unsafe extern "system" fn AsioLinkCreateHosted(
     };
     publish_bridge(bridge, out)
 }
+
 /// Hosted stream with an injected synchronous packet transport.
 /// # Safety
 /// Same conditions as AsioLinkCreateHosted. send must remain callable until
@@ -60,7 +62,7 @@ pub unsafe extern "system" fn AsioLinkCreateWithTransport(
     out: *mut Ptr,
 ) -> i32 {
     if out.is_null() {
-        return POINTER;
+        return E_POINTER.0;
     }
     *out = null_mut();
     let Some(send) = send else { return INVALID };
@@ -69,12 +71,13 @@ pub unsafe extern "system" fn AsioLinkCreateWithTransport(
     };
     let code = AsioLinkCreateHosted(device, profile, len, channels, out);
     if code == 0 {
-        if let Some(h) = (*(*out as This)).hosted.as_mut() {
-            h.transport(layout, send);
+        if let Some(bridge) = (*(*out as This)).hosted.as_mut() {
+            bridge.transport(layout, send);
         }
     }
     code
 }
+
 fn packet_layout(devices: u32) -> Option<asio_link_core::LegacyDeviceLayout> {
     match devices {
         4 => Some(asio_link_core::LegacyDeviceLayout::FourEightChannel),
@@ -82,6 +85,7 @@ fn packet_layout(devices: u32) -> Option<asio_link_core::LegacyDeviceLayout> {
         _ => None,
     }
 }
+
 /// Open an ALP session. A non-null device supplies an explicit test backend
 /// in place of COM activation. This does not start the stream.
 /// # Safety
@@ -99,7 +103,7 @@ pub unsafe extern "system" fn AsioLinkCreateSession(
     out: *mut Ptr,
 ) -> i32 {
     if out.is_null() {
-        return POINTER;
+        return E_POINTER.0;
     }
     *out = null_mut();
     if data.is_null() || !asio_link_host::catalog::Preset::supports_length(len) {
@@ -148,7 +152,7 @@ pub unsafe extern "system" fn AsioLinkUpdateProfile(
     if device.is_null() || data.is_null() || !Profile::supports_length(len) {
         return INVALID;
     }
-    let Some(bridge) = (*device.cast::<Object>()).hosted.as_ref() else {
+    let Some(bridge) = (*device.cast::<ComObject>()).hosted.as_ref() else {
         return INVALID;
     };
     let Some(profile) = read_profile(data, len) else {
@@ -171,21 +175,21 @@ pub unsafe extern "system" fn AsioLinkCreateNativeSession(
 ) -> i32 {
     use asio_link_host::vad::Fault;
     if out.is_null() {
-        return POINTER;
+        return E_POINTER.0;
     }
     *out = null_mut();
     if devices.is_null() {
-        return POINTER;
+        return E_POINTER.0;
     }
     *devices = 0;
     let code = AsioLinkCreateSession(data, len, device, 0, None, out);
     if code != 0 {
         return code;
     }
-    let obj = (*out).cast::<Object>();
-    let Some(bridge) = (*obj).hosted.as_mut() else {
+    let object = (*out).cast::<ComObject>();
+    let Some(bridge) = (*object).hosted.as_mut() else {
         *out = null_mut();
-        release(obj);
+        release(object);
         return INVALID;
     };
     let result = bridge.attach_vad();
@@ -197,10 +201,14 @@ pub unsafe extern "system" fn AsioLinkCreateNativeSession(
         Err(Fault::Busy) => 0,
         Err(e) => {
             *out = null_mut();
-            release(obj);
+            release(object);
             match e {
                 Fault::System(hr) => hr,
-                Fault::Version => 0x8007051au32 as i32,
+                Fault::Version => {
+                    windows::Win32::Foundation::ERROR_REVISION_MISMATCH
+                        .to_hresult()
+                        .0
+                }
                 _ => INVALID,
             }
         }

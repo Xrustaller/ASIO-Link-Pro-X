@@ -20,7 +20,7 @@ const KS_PATH: PCWSTR = w!("{233164c8-1b2c-4c7d-bc68-b671687a2567},1");
 
 use asio_link_host::warm::wave_index;
 
-unsafe fn string(key: HKEY, path: &HSTRING, id: PCWSTR) -> Option<String> {
+unsafe fn registry_string(key: HKEY, path: &HSTRING, id: PCWSTR) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut size = size_of_val(&buf) as u32;
     RegGetValueW(
@@ -92,6 +92,7 @@ impl Watch {
         .ok()?;
         Some(event)
     }
+
     fn unchanged(&self) -> bool {
         unsafe { WaitForSingleObject(HANDLE(self.event.as_raw_handle()), 0) == WAIT_TIMEOUT }
     }
@@ -99,8 +100,12 @@ impl Watch {
 
 type Scan = (Names, Option<Watch>);
 type WindowsScan = (Vec<Endpoint>, Option<Watch>);
+// Poll a running worker promptly, then check registry watches less often while idle.
+const WDM_POLL_MS: u32 = 50;
+const WDM_IDLE_MS: u32 = 1_200;
 const WINDOWS_POLL_MS: u32 = 50;
-const WINDOWS_IDLE_MS: u32 = 1500;
+const WINDOWS_IDLE_MS: u32 = 1_500;
+const WINDOWS_INITIAL_SCAN_MS: u32 = 150;
 
 // Keep names transient. A rename or temporarily unavailable endpoint must
 // neither mark the profile dirty nor change a slot's routing identity.
@@ -117,7 +122,7 @@ impl WindowsNames {
     pub fn lookup<'a>(&'a self, saved: &'a Endpoint) -> &'a Endpoint {
         self.ports
             .iter()
-            .find(|p| p.id == saved.id)
+            .find(|endpoint| endpoint.id == saved.id)
             .unwrap_or(saved)
     }
 
@@ -177,7 +182,7 @@ impl WindowsNames {
             if watch.as_ref().is_none_or(Watch::unchanged) {
                 let mut ports = Vec::new();
                 for saved in cfg.inputs.iter().chain(&cfg.outputs).flatten() {
-                    if let Some(current) = list.iter().find(|p| p.id == saved.id) {
+                    if let Some(current) = list.iter().find(|endpoint| endpoint.id == saved.id) {
                         let mut port = current.clone();
                         port.channels = saved.channels;
                         ports.push(port);
@@ -214,12 +219,13 @@ impl WindowsNames {
 }
 
 pub(crate) unsafe fn sync_windows_timer(win: HWND) {
-    app(|a| {
-        let enabled = a.has_windows();
-        let names = &mut a.windows_names;
+    app(|model| {
+        let enabled = model.has_windows();
+        let names = &mut model.windows_names;
         if enabled != names.active {
             if enabled {
-                names.active = SetTimer(Some(win), WINDOWS_TIMER, 150, None) != 0;
+                names.active =
+                    SetTimer(Some(win), WINDOWS_TIMER, WINDOWS_INITIAL_SCAN_MS, None) != 0;
             } else {
                 let _ = KillTimer(Some(win), WINDOWS_TIMER);
                 names.active = false;
@@ -231,13 +237,13 @@ pub(crate) unsafe fn sync_windows_timer(win: HWND) {
 
 pub(crate) unsafe fn refresh_windows(win: HWND) -> bool {
     let visible = IsWindowVisible(win).as_bool() && !IsIconic(win).as_bool();
-    app(|a| {
-        let names = &mut a.windows_names;
+    app(|model| {
+        let names = &mut model.windows_names;
         if !names.active {
             return false;
         }
         let (changed, delay) = if visible {
-            names.tick(&a.windows, WindowsNames::scan)
+            names.tick(&model.windows, WindowsNames::scan)
         } else {
             (false, WINDOWS_IDLE_MS)
         };
@@ -269,20 +275,20 @@ fn windows_aliases_reset_on_offline_alp_switch_and_document_clear() {
 
     // Both documents have a WASAPI tab, so the timer can stay armed
     // without an intervening paint or an MMDevice registry change.
-    let mut a = App::new();
-    a.windows.inputs[0] = Some(port("mic"));
-    let old = cache(&mut a.windows_names, port("mic"));
-    let result = a.load(&path);
+    let mut model = App::new();
+    model.windows.inputs[0] = Some(port("mic"));
+    let old = cache(&mut model.windows_names, port("mic"));
+    let result = model.load(&path);
     crate::windows_store::save(&path, &[], &Config::default()).unwrap();
     std::fs::remove_file(path).unwrap();
     result.unwrap();
-    assert_eq!(a.windows, saved.windows);
-    assert!(a.windows_names.ports.is_empty());
+    assert_eq!(model.windows, saved.windows);
+    assert!(model.windows_names.ports.is_empty());
     assert!(old.send((vec![port("mic")], None)).is_err());
 
-    let previous = cache(&mut a.windows_names, port("speakers"));
-    a.clear_document();
-    assert!(a.windows_names.ports.is_empty());
+    let previous = cache(&mut model.windows_names, port("speakers"));
+    model.clear_document();
+    assert!(model.windows_names.ports.is_empty());
     assert!(previous.send((vec![port("speakers")], None)).is_err());
 }
 
@@ -350,7 +356,11 @@ fn windows_alias_scan_is_bounded_and_discards_invalidated_results() {
 
 fn scan(group: u32) -> Scan {
     let mut names = Names::default();
-    let direction = if group == 2 { "Render" } else { "Capture" };
+    let direction = if group == SPEAKERS_IN {
+        "Render"
+    } else {
+        "Capture"
+    };
     let path = HSTRING::from(format!(
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{direction}"
     ));
@@ -383,7 +393,7 @@ fn scan(group: u32) -> Scan {
                 break;
             }
             let mut state = 0u32;
-            let mut bytes = 4;
+            let mut bytes = size_of_val(&state) as u32;
             if RegGetValueW(
                 key,
                 PCWSTR(id.as_ptr()),
@@ -394,24 +404,27 @@ fn scan(group: u32) -> Scan {
                 Some(&mut bytes),
             )
             .is_err()
-                || state & 3 == 0
+                // Only active and disabled devices can provide a useful alias.
+                || state & (1 | 2) == 0
             {
                 continue;
             }
-            let props = HSTRING::from(format!(
+            let properties = HSTRING::from(format!(
                 r"{}\Properties",
                 String::from_utf16_lossy(&id[..len as usize])
             ));
-            if !string(key, &props, ADAPTER)
-                .is_some_and(|s| s.eq_ignore_ascii_case("ASIOVADPRO Driver"))
+            if !registry_string(key, &properties, ADAPTER)
+                .is_some_and(|value| value.eq_ignore_ascii_case("ASIOVADPRO Driver"))
             {
                 continue;
             }
-            let Some(slot) = string(key, &props, KS_PATH).and_then(|s| wave_index(&s)) else {
+            let Some(slot) =
+                registry_string(key, &properties, KS_PATH).and_then(|value| wave_index(&value))
+            else {
                 continue;
             };
             if names[slot].as_ref().is_none_or(|alias| alias.disabled) {
-                if let Some(name) = string(key, &props, DESCRIPTION) {
+                if let Some(name) = registry_string(key, &properties, DESCRIPTION) {
                     names[slot] = Some(Alias::new(name, state));
                 }
             }
@@ -427,11 +440,13 @@ pub struct Hover {
     watches: [Option<Watch>; 2],
     pending: Option<(u32, Receiver<Scan>)>,
 }
+
 impl Hover {
     pub fn label(&self, width: u8) -> Option<String> {
-        let Pin(g, i) = self.pin?;
+        let Pin(group, i) = self.pin?;
         let channel = WdmChannel::new(i, width);
-        let alias = self.names[(g - 2) as usize][usize::from(channel.slot)].as_ref()?;
+        let alias =
+            self.names[(group - SPEAKERS_IN) as usize][usize::from(channel.slot)].as_ref()?;
         let (separator, status) = if alias.disabled {
             ("   ·   ", asio_link_host::tr!(WDM_DISABLED))
         } else {
@@ -444,6 +459,7 @@ impl Hover {
             i + 1
         ))
     }
+
     pub unsafe fn select(&mut self, win: HWND, pin: Option<Pin>) {
         if self.pin == pin {
             return;
@@ -456,11 +472,12 @@ impl Hover {
             let _ = SetTimer(Some(win), TIMER, 180, None);
         }
     }
+
     fn update_names(&mut self, group: u32, names: Names, width: u8) -> bool {
-        let current = &mut self.names[(group - 2) as usize];
-        let changed = self.pin.is_some_and(|Pin(g, i)| {
+        let current = &mut self.names[(group - SPEAKERS_IN) as usize];
+        let changed = self.pin.is_some_and(|Pin(hovered_group, i)| {
             let slot = usize::from(WdmChannel::new(i, width).slot);
-            group == g && current[slot] != names[slot]
+            group == hovered_group && current[slot] != names[slot]
         });
         *current = names;
         changed
@@ -470,27 +487,27 @@ impl Hover {
         let Some(Pin(group, _)) = self.pin else {
             return false;
         };
-        if let Some((g, rx)) = self.pending.take() {
+        if let Some((scanned_group, rx)) = self.pending.take() {
             let changed = match rx.try_recv() {
                 Err(TryRecvError::Empty) => {
-                    self.pending = Some((g, rx));
-                    let _ = SetTimer(Some(win), TIMER, 50, None);
+                    self.pending = Some((scanned_group, rx));
+                    let _ = SetTimer(Some(win), TIMER, WDM_POLL_MS, None);
                     return false;
                 }
                 Err(TryRecvError::Disconnected) => false,
                 Ok((names, watch)) => {
-                    self.watches[(g - 2) as usize] = watch;
-                    self.update_names(g, names, width)
+                    self.watches[(scanned_group - SPEAKERS_IN) as usize] = watch;
+                    self.update_names(scanned_group, names, width)
                 }
             };
-            if g == group {
-                let _ = SetTimer(Some(win), TIMER, 1200, None);
+            if scanned_group == group {
+                let _ = SetTimer(Some(win), TIMER, WDM_IDLE_MS, None);
                 return changed;
             }
         }
-        let watch = &mut self.watches[(group - 2) as usize];
+        let watch = &mut self.watches[(group - SPEAKERS_IN) as usize];
         if watch.as_ref().is_some_and(Watch::unchanged) {
-            let _ = SetTimer(Some(win), TIMER, 1200, None);
+            let _ = SetTimer(Some(win), TIMER, WDM_IDLE_MS, None);
             return false;
         }
         *watch = None;
@@ -503,13 +520,14 @@ impl Hover {
             .is_ok()
         {
             self.pending = Some((group, rx));
-            let _ = SetTimer(Some(win), TIMER, 50, None);
+            let _ = SetTimer(Some(win), TIMER, WDM_POLL_MS, None);
         } else {
-            let _ = SetTimer(Some(win), TIMER, 1200, None);
+            let _ = SetTimer(Some(win), TIMER, WDM_IDLE_MS, None);
         }
         false
     }
 }
+
 #[test]
 #[ignore = "Run alone on Windows with a stable MMDevices registry (read-only)"]
 fn windows_alias_watch() {
@@ -524,19 +542,19 @@ fn windows_alias_watch() {
         count
     }
 
-    unsafe fn wait_for_scan(h: &mut Hover, win: HWND) {
-        assert!(h.pending.is_some());
+    unsafe fn wait_for_scan(hover: &mut Hover, win: HWND) {
+        assert!(hover.pending.is_some());
         let start = Instant::now();
-        while h.pending.is_some() {
+        while hover.pending.is_some() {
             assert!(start.elapsed() < Duration::from_secs(3));
             std::thread::sleep(Duration::from_millis(5));
-            h.tick(win, 2);
+            hover.tick(win, 2);
         }
     }
 
     // Both keys are opened for reading only. Count kernel handles before any
     // worker starts to avoid counting its transient thread resources.
-    for group in [2, 3] {
+    for group in [SPEAKERS_IN, MIX_OUT] {
         assert!(scan(group).1.is_some());
     }
     let before = handles();
@@ -550,36 +568,39 @@ fn windows_alias_watch() {
         STATE.with(|s| *s.borrow_mut() = Some(App::new()));
         let win = create_window().unwrap();
         assert!(!IsWindowVisible(win).as_bool());
-        let mut h = Hover::default();
-        h.select(win, Some(Pin(2, 0)));
-        h.tick(win, 2);
-        wait_for_scan(&mut h, win);
+        let mut hover = Hover::default();
+        hover.select(win, Some(Pin(SPEAKERS_IN, 0)));
+        hover.tick(win, 2);
+        wait_for_scan(&mut hover, win);
         std::thread::sleep(Duration::from_millis(30));
         let start = Instant::now();
         for _ in 0..20 {
-            assert!(!h.tick(win, 2));
-            assert!(h.pending.is_none());
+            assert!(!hover.tick(win, 2));
+            assert!(hover.pending.is_none());
         }
         eprintln!(
             "20 alias scans {scans:?}, cached ticks {:?}, handles {before}",
             start.elapsed()
         );
         // Simulate Windows signalling the subscription without writing any keys.
-        SetEvent(HANDLE(h.watches[0].as_ref().unwrap().event.as_raw_handle())).unwrap();
-        h.tick(win, 2);
-        wait_for_scan(&mut h, win);
-        assert!(h.watches[0].as_ref().unwrap().unchanged());
+        SetEvent(HANDLE(
+            hover.watches[0].as_ref().unwrap().event.as_raw_handle(),
+        ))
+        .unwrap();
+        hover.tick(win, 2);
+        wait_for_scan(&mut hover, win);
+        assert!(hover.watches[0].as_ref().unwrap().unchanged());
 
         // A missing subscription causes a fresh scan on the next timer.
-        h.watches[0] = None;
-        h.tick(win, 2);
-        wait_for_scan(&mut h, win);
-        h.select(win, Some(Pin(3, 0)));
-        h.tick(win, 2);
-        wait_for_scan(&mut h, win);
-        assert!(h.watches.iter().all(Option::is_some));
-        h.select(win, None);
-        drop(h);
+        hover.watches[0] = None;
+        hover.tick(win, 2);
+        wait_for_scan(&mut hover, win);
+        hover.select(win, Some(Pin(MIX_OUT, 0)));
+        hover.tick(win, 2);
+        wait_for_scan(&mut hover, win);
+        assert!(hover.watches.iter().all(Option::is_some));
+        hover.select(win, None);
+        drop(hover);
         DestroyWindow(win).unwrap();
         drop(STATE.with(|s| s.borrow_mut().take()));
     }
@@ -587,30 +608,31 @@ fn windows_alias_watch() {
 
 #[test]
 fn redraw_only_when_hovered_alias_changes() {
-    let mut h = Hover {
-        pin: Some(Pin(2, 29)),
+    let mut hover = Hover {
+        pin: Some(Pin(SPEAKERS_IN, 29)),
         ..Default::default()
     };
     for (width, slot) in [(2, 14), (8, 3)] {
         let mut names = Names::default();
         names[slot] = Some(Alias::new("First".into(), 1));
-        assert!(h.update_names(2, names.clone(), width));
-        assert!(!h.update_names(2, names.clone(), width));
+        assert!(hover.update_names(2, names.clone(), width));
+        assert!(!hover.update_names(2, names.clone(), width));
         names[0] = Some(Alias::new("Other".into(), 1));
-        assert!(!h.update_names(2, names.clone(), width));
+        assert!(!hover.update_names(2, names.clone(), width));
         names[slot] = Some(Alias::new("Renamed".into(), 1));
-        assert!(!h.update_names(3, names.clone(), width));
-        assert!(h.update_names(2, names, width));
-        assert!(h.label(width).unwrap().starts_with("Renamed"));
-        assert!(h.update_names(2, Names::default(), width));
-        assert!(h.label(width).is_none());
+        assert!(!hover.update_names(3, names.clone(), width));
+        assert!(hover.update_names(2, names, width));
+        assert!(hover.label(width).unwrap().starts_with("Renamed"));
+        assert!(hover.update_names(2, Names::default(), width));
+        assert!(hover.label(width).is_none());
     }
 }
+
 #[test]
 fn disabled_state_changes_only_invalidate_the_hovered_endpoint() {
-    for group in [2, 3] {
+    for group in [SPEAKERS_IN, MIX_OUT] {
         for width in [2, 8] {
-            let mut h = Hover {
+            let mut hover = Hover {
                 pin: Some(Pin(group, 29)),
                 ..Default::default()
             };
@@ -624,11 +646,11 @@ fn disabled_state_changes_only_invalidate_the_hovered_endpoint() {
             ] {
                 let alias = Alias::new("USB".into(), state);
                 names[0] = Some(alias.clone());
-                assert!(!h.update_names(group, names.clone(), width));
+                assert!(!hover.update_names(group, names.clone(), width));
                 names[slot] = Some(alias);
-                assert!(!h.update_names(5 - group, names.clone(), width));
-                assert_eq!(h.update_names(group, names.clone(), width), redraw);
-                let label = h.label(width).unwrap();
+                assert!(!hover.update_names(SPEAKERS_IN + MIX_OUT - group, names.clone(), width));
+                assert_eq!(hover.update_names(group, names.clone(), width), redraw);
+                let label = hover.label(width).unwrap();
                 assert!(label.starts_with("USB") && label.ends_with("(30)"));
                 assert_eq!(label.contains(asio_link_host::tr!(WDM_DISABLED)), disabled);
             }
@@ -642,25 +664,25 @@ fn labels_by_interface_not_name() {
     for path in ["wave0", "wave17", "SOUND++ 15", "wave1x"] {
         assert_eq!(wave_index(path), None);
     }
-    let mut h = Hover::default();
-    h.names[0][14] = Some(Alias::new("SOUND++".into(), 1));
-    h.names[1][14] = Some(Alias::new("Микрофон".into(), 1));
+    let mut hover = Hover::default();
+    hover.names[0][14] = Some(Alias::new("SOUND++".into(), 1));
+    hover.names[1][14] = Some(Alias::new("Микрофон".into(), 1));
     for i in [28, 29] {
-        h.pin = Some(Pin(2, i));
+        hover.pin = Some(Pin(SPEAKERS_IN, i));
         let suffix = format!(
             "15 · {} {}   ({})",
             asio_link_host::tr!(WDM_CHANNEL),
             i - 27,
             i + 1
         );
-        assert_eq!(h.label(2).unwrap(), format!("SOUND++   ·   {suffix}"));
-        h.pin = Some(Pin(3, i));
-        assert_eq!(h.label(2).unwrap(), format!("Микрофон   ·   {suffix}"));
+        assert_eq!(hover.label(2).unwrap(), format!("SOUND++   ·   {suffix}"));
+        hover.pin = Some(Pin(MIX_OUT, i));
+        assert_eq!(hover.label(2).unwrap(), format!("Микрофон   ·   {suffix}"));
     }
-    h.names[0][3] = Some(Alias::new("USB".into(), 1));
-    h.pin = Some(Pin(2, 31));
+    hover.names[0][3] = Some(Alias::new("USB".into(), 1));
+    hover.pin = Some(Pin(SPEAKERS_IN, 31));
     assert_eq!(
-        h.label(8).unwrap(),
+        hover.label(8).unwrap(),
         format!(
             "USB   ·   04 · {} 8   (32)",
             asio_link_host::tr!(WDM_CHANNEL)

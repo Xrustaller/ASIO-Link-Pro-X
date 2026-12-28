@@ -8,6 +8,7 @@ use std::sync::atomic::{
 // Peaks are independent. A callback concurrent with a drain can straddle two
 // display frames. The block count is a progress hint, not a snapshot barrier.
 pub(super) struct Feed {
+    // Eight main rows followed by the four LOOPER and NETWORK 2 rows.
     peaks: [[AtomicU32; 64]; 12],
     blocks: AtomicU64,
 }
@@ -28,6 +29,7 @@ impl Feed {
                 if *peak > 0. {
                     // Only the producer raises the maximum. A concurrent reader
                     // can only reset it to zero. No CAS loop on the audio thread.
+                    // Positive IEEE 754 values sort in the same order as their u32 bits.
                     let bits = peak.to_bits();
                     if bits > slot.load(Relaxed) {
                         slot.store(bits, Relaxed);
@@ -96,14 +98,14 @@ mod tests {
     #[test]
     fn concurrent_drains_preserve_every_channel_maximum() {
         let feed = Feed::default();
-        std::thread::scope(|s| {
-            let writer = s.spawn(|| {
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
                 let mut main = [Meter::default(); 8];
                 let mut aux = [Meter::default(); 4];
                 for block in 1..=4096 {
-                    let i = block % 64;
-                    main[0].0[i] = if block / 64 == 12 { 1.25 } else { 0.25 };
-                    aux[2].0[i] = if block / 64 == 41 { 1.5 } else { 0.5 };
+                    let channel = block % 64;
+                    main[0].0[channel] = if block / 64 == 12 { 1.25 } else { 0.25 };
+                    aux[2].0[channel] = if block / 64 == 41 { 1.5 } else { 0.5 };
                     feed.publish(block as u64, &mut main, &mut aux);
                 }
             });
@@ -111,9 +113,9 @@ mod tests {
             let mut extra = [0f32; 64];
             loop {
                 let (blocks, main, aux) = feed.take();
-                for i in 0..64 {
-                    peaks[i] = peaks[i].max(main[0].0[i]);
-                    extra[i] = extra[i].max(aux[2].0[i]);
+                for channel in 0..64 {
+                    peaks[channel] = peaks[channel].max(main[0].0[channel]);
+                    extra[channel] = extra[channel].max(aux[2].0[channel]);
                 }
                 if blocks == 4096 || writer.is_finished() {
                     break;
@@ -121,9 +123,9 @@ mod tests {
             }
             writer.join().unwrap();
             let (_, main, aux) = feed.take();
-            for i in 0..64 {
-                assert_eq!(peaks[i].max(main[0].0[i]), 1.25);
-                assert_eq!(extra[i].max(aux[2].0[i]), 1.5);
+            for channel in 0..64 {
+                assert_eq!(peaks[channel].max(main[0].0[channel]), 1.25);
+                assert_eq!(extra[channel].max(aux[2].0[channel]), 1.5);
             }
         });
     }

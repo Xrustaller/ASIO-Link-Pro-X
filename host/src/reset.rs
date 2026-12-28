@@ -1,5 +1,5 @@
 //! ASIO callbacks share a single session. Only the desktop opts into wakeups.
-use super::{Standalone, RATE_CHANGED, RESET};
+use super::{asio_message, Standalone, RATE_CHANGED, RESET};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -12,7 +12,10 @@ static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 fn driver_request(reason: i32) -> bool {
-    matches!(reason, RATE_CHANGED | 3 | 4)
+    matches!(
+        reason,
+        RATE_CHANGED | asio_message::RESET_REQUEST | asio_message::BUFFER_SIZE_CHANGE
+    )
 }
 
 pub(super) fn request(reason: i32) {
@@ -42,6 +45,7 @@ pub(super) fn disarm() {
 }
 
 impl Standalone {
+    /// Private window message. WPARAM carries the subscription generation.
     pub const RESET_MESSAGE: u32 = WM_APP + 0x15;
 
     /// Subscribe the owner window before starting the driver. A replacement

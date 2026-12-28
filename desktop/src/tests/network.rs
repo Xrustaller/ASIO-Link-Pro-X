@@ -1,6 +1,6 @@
 use super::*;
 #[inline(never)]
-pub(super) unsafe fn network_stall(win: HWND) {
+pub(super) unsafe fn network_stall(window: HWND) {
     use live::{
         Live,
         Network::{Input, Output},
@@ -11,48 +11,49 @@ pub(super) unsafe fn network_stall(win: HWND) {
     };
     fn address() -> std::net::SocketAddrV4 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        let SocketAddr::V4(socket_address) = listener.local_addr().unwrap() else {
             unreachable!()
         };
-        addr
+        socket_address
     }
     fn profile(source: u8, destination: u8) -> asio_link_core::oas::Profile {
-        let mut p = empty_profile();
-        for (group, bank, column) in [(5, 1, source), (4, 0, destination)] {
-            p.set(asio_link_core::oas::Route {
-                group,
-                bank,
-                row: 0,
-                column,
-                level: 256,
-            })
-            .unwrap();
+        let mut profile = empty_profile();
+        for (group, bank, column) in [(AUX_OUT, 1, source), (AUX_IN, 0, destination)] {
+            profile
+                .set(asio_link_core::oas::Route {
+                    group,
+                    bank,
+                    row: 0,
+                    column,
+                    level: 256,
+                })
+                .unwrap();
         }
-        p
+        profile
     }
-    fn verify_route(l: &mut Live, source: usize, destination: usize) {
-        l.pulse(source);
+    fn verify_route(live: &mut Live, source: usize, destination: usize) {
+        live.pulse(source);
         assert!(
             (0..100).any(|_| {
                 std::thread::sleep(Duration::from_millis(5));
-                let data = l.mock().silence().unwrap();
-                assert_eq!(data[17 - destination], 0.);
-                data[destination] > 0.99
+                let levels = live.mock().silence().unwrap();
+                assert_eq!(levels[(8 + 9) - destination], 0.);
+                levels[destination] > 0.99
             }),
             "no TCP return on channel {destination}"
         );
     }
-    fn verify(l: &mut Live, cross: bool) {
+    fn verify(live: &mut Live, cross: bool) {
         for (source, destination) in if cross {
             vec![(64, 9)]
         } else {
             vec![(64, 8), (65, 9)]
         } {
-            verify_route(l, source, destination);
+            verify_route(live, source, destination);
         }
     }
-    fn wait_status(l: &Live, slot: usize, expected: u8) {
-        let job = l.jobs[slot].as_ref().unwrap();
+    fn wait_status(live: &Live, slot: usize, expected: u8) {
+        let job = live.jobs[slot].as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while job.status() != expected {
             assert!(
@@ -70,14 +71,19 @@ pub(super) unsafe fn network_stall(win: HWND) {
             io::{Read, Write},
             net::TcpStream,
         };
-        let mut l = Live::simulated(profile(0, 8));
+        let mut live = Live::simulated(profile(0, 8));
         let capture = TcpListener::bind("127.0.0.1:0").unwrap();
         let SocketAddr::V4(dest) = capture.local_addr().unwrap() else {
             unreachable!()
         };
-        l.start_network(false, Output(dest, 48000, 16)).unwrap();
+        live.start_network(false, Output(dest, 48000, 16)).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
-        while l.jobs[2].as_ref().unwrap().status() != 1 {
+        while live.jobs[crate::live::NETWORK_OUT_JOB]
+            .as_ref()
+            .unwrap()
+            .status()
+            != 1
+        {
             assert!(Instant::now() < until, "TCP test sender did not start");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -87,20 +93,21 @@ pub(super) unsafe fn network_stall(win: HWND) {
             .unwrap();
         let mut prefix = [0; 100];
         socket.read_exact(&mut prefix[..60]).unwrap();
-        l.pulse(64);
+        live.pulse(64);
         socket.read_exact(&mut prefix[60..]).unwrap();
-        devices::finish(&mut l, 2).unwrap();
-        app(|a| a.live = Some(l));
+        devices::finish(&mut live, 2).unwrap();
+        app(|mixer| mixer.live = Some(live));
         for (second, bytes) in [(false, 4), (true, 100)] {
-            let addr = address();
-            app(|a| {
-                let l = a.live.as_mut().unwrap();
+            let socket_address = address();
+            app(|mixer| {
+                let live = mixer.live.as_mut().unwrap();
                 if second {
-                    l.stream().secondary(Some(&profile(1, 9))).unwrap();
+                    live.stream().secondary(Some(&profile(1, 9))).unwrap();
                 }
-                l.start_network(second, Input(addr, 0., false)).unwrap();
+                live.start_network(second, Input(socket_address, 0., false))
+                    .unwrap();
             });
-            let mut socket = TcpStream::connect(addr).unwrap();
+            let mut socket = TcpStream::connect(socket_address).unwrap();
             socket.set_nodelay(true).unwrap();
             socket.write_all(&prefix[..bytes]).unwrap();
             let slow = std::thread::spawn(move || {
@@ -112,148 +119,171 @@ pub(super) unsafe fn network_stall(win: HWND) {
                 }
             });
             std::thread::sleep(Duration::from_millis(120));
-            let slot = if second { 3 } else { 1 };
+            let slot = if second {
+                live::NETWORK2_IN_JOB
+            } else {
+                live::NETWORK_IN_JOB
+            };
             assert_eq!(
-                app(|a| a.live.as_ref().unwrap().jobs[slot]
+                app(|mixer| mixer.live.as_ref().unwrap().jobs[slot]
                     .as_ref()
                     .unwrap()
                     .status()),
                 u8::from(second)
             );
             let started = Instant::now();
-            PostMessageW(Some(win), WM_APP + 2, WPARAM(0), LPARAM(0)).unwrap();
+            PostMessageW(Some(window), WM_APP + 2, WPARAM(0), LPARAM(0)).unwrap();
             if second {
-                devices::control(|l| devices::finish(l, slot)).unwrap();
+                devices::control(|live| devices::finish(live, slot)).unwrap();
             } else {
-                action(win, Action::Net(4));
+                action(window, Action::Net(4));
             }
-            let mut msg = MSG::default();
-            assert!(PeekMessageW(&mut msg, Some(win), WM_APP + 2, WM_APP + 2, PM_REMOVE).as_bool());
-            DispatchMessageW(&msg);
+            let mut message = MSG::default();
+            assert!(PeekMessageW(
+                &mut message,
+                Some(window),
+                WM_APP + 2,
+                WM_APP + 2,
+                PM_REMOVE
+            )
+            .as_bool());
+            DispatchMessageW(&message);
             let elapsed = started.elapsed();
             eprintln!("Partial TCP packet, slot {slot}: {elapsed:?}");
             slow.join().unwrap();
             assert!(elapsed < Duration::from_millis(250));
             assert!(app(
-                |a| !a.switching && a.live.as_ref().unwrap().jobs[slot].is_none()
+                |mixer| !mixer.switching && mixer.live.as_ref().unwrap().jobs[slot].is_none()
             ));
         }
-        app(|a| a.live = None);
+        app(|mixer| mixer.live = None);
     }
     // A driver format change can arrive after TCP has timed out, either
     // before the ASIO watchdog fires or together with the stall report.
     for (second, prior_loss) in [(false, true), (false, false), (true, false)] {
-        let addr = address();
-        let slot = if second { 3 } else { 1 };
+        let socket_address = address();
+        let slot = if second {
+            live::NETWORK2_IN_JOB
+        } else {
+            live::NETWORK_IN_JOB
+        };
         let (hz, frames) = if second { (44100, 256) } else { (48000, 128) };
-        let (original, settings) = app(|a| {
-            let old = std::mem::replace(&mut a.profile, profile(0, 8));
-            let mut l = Live::simulated(a.profile.clone());
+        let (original, settings) = app(|mixer| {
+            let previous_profile = std::mem::replace(&mut mixer.profile, profile(0, 8));
+            let mut live = Live::simulated(mixer.profile.clone());
             if second {
-                let aux = profile(1, 9);
-                l.stream().secondary(Some(&aux)).unwrap();
-                l.secondary_profile = Some(aux);
+                let network_profile = profile(1, 9);
+                live.stream().secondary(Some(&network_profile)).unwrap();
+                live.secondary_profile = Some(network_profile);
             }
-            l.start_network(second, Input(addr, 12.5, false)).unwrap();
-            l.start_network(false, Output(addr, hz, 24)).unwrap();
-            wait_status(&l, slot, 1);
-            l.mock().silence().unwrap();
-            let settings = l.network_settings();
-            a.live = Some(l);
-            a.note.clear();
-            (old, settings)
+            live.start_network(second, Input(socket_address, 12.5, false))
+                .unwrap();
+            live.start_network(false, Output(socket_address, hz, 24))
+                .unwrap();
+            wait_status(&live, slot, 1);
+            live.mock().silence().unwrap();
+            let settings = live.network_settings();
+            mixer.live = Some(live);
+            mixer.note.clear();
+            (previous_profile, settings)
         });
-        live::tick(win, 71);
-        app(|a| {
-            let l = a.live.as_mut().unwrap();
+        live::tick(window, 71);
+        app(|mixer| {
+            let live = mixer.live.as_mut().unwrap();
             if prior_loss {
-                devices::finish(l, 2).unwrap();
+                devices::finish(live, 2).unwrap();
             }
-            wait_status(l, slot, 3);
+            wait_status(live, slot, 3);
             if prior_loss {
                 // ASIO progressed after the peer closed. Do not reconnect it.
-                l.mock().silence().unwrap();
+                live.mock().silence().unwrap();
             }
         });
         if prior_loss {
-            live::tick(win, 71);
+            live::tick(window, 71);
         }
-        app(|a| {
-            let l = a.live.as_mut().unwrap();
+        app(|mixer| {
+            let live = mixer.live.as_mut().unwrap();
             if second {
-                l.simulate_missing_blocks();
-                l.mock().request_rate(hz);
+                live.simulate_missing_blocks();
+                live.mock().request_rate(hz);
             } else {
-                assert!(l.mock().request_buffer_size(frames));
+                assert!(live.mock().request_buffer_size(frames));
             }
         });
-        live::tick(win, 71);
-        app(|a| {
-            let l = a.live.as_mut().unwrap();
-            assert_eq!(l.stream().rate() as u32, hz);
-            assert_eq!(l.stream().frames() as usize, frames);
+        live::tick(window, 71);
+        app(|mixer| {
+            let live = mixer.live.as_mut().unwrap();
+            assert_eq!(live.stream().rate() as u32, hz);
+            assert_eq!(live.stream().frames() as usize, frames);
             if prior_loss {
-                assert_eq!(l.network_settings(), [None; 4]);
-                assert!(l.jobs[1..].iter().all(Option::is_none));
+                assert_eq!(live.network_settings(), [None; 4]);
+                assert!(live.jobs[crate::live::NETWORK_IN_JOB..]
+                    .iter()
+                    .all(Option::is_none));
             } else {
-                assert_eq!(l.network_settings(), settings, "{}", a.note);
-                verify_route(l, 64, if second { 9 } else { 8 });
-                assert!(a.note.is_empty(), "{}", a.note);
+                assert_eq!(live.network_settings(), settings, "{}", mixer.note);
+                verify_route(live, 64, if second { 9 } else { 8 });
+                assert!(mixer.note.is_empty(), "{}", mixer.note);
             }
-            a.live = None;
-            a.profile = original;
+            mixer.live = None;
+            mixer.profile = original;
         });
     }
     for cross in [false, true] {
-        let (original, settings) = app(|a| {
-            let old = std::mem::replace(&mut a.profile, profile(0, 8));
-            let mut l = Live::simulated(profile(0, 8));
-            let aux = profile(1, 9);
-            l.stream().secondary(Some(&aux)).unwrap();
-            l.secondary_profile = Some(aux);
+        let (original, settings) = app(|mixer| {
+            let previous_profile = std::mem::replace(&mut mixer.profile, profile(0, 8));
+            let mut live = Live::simulated(profile(0, 8));
+            let network_profile = profile(1, 9);
+            live.stream().secondary(Some(&network_profile)).unwrap();
+            live.secondary_profile = Some(network_profile);
             let first = address();
-            l.start_network(false, Input(first, 10., false)).unwrap();
+            live.start_network(false, Input(first, 10., false)).unwrap();
             let second = address();
-            l.start_network(true, Input(second, 0., false)).unwrap();
+            live.start_network(true, Input(second, 0., false)).unwrap();
             if cross {
-                devices::finish(&mut l, 1).unwrap();
-                l.start_network(false, Output(second, 48000, 24)).unwrap();
+                devices::finish(&mut live, 1).unwrap();
+                live.start_network(false, Output(second, 48000, 24))
+                    .unwrap();
             } else {
-                l.start_network(false, Output(first, 48000, 16)).unwrap();
-                l.start_network(true, Output(second, 48000, 24)).unwrap();
+                live.start_network(false, Output(first, 48000, 16)).unwrap();
+                live.start_network(true, Output(second, 48000, 24)).unwrap();
             }
-            verify(&mut l, cross);
-            let mut expected = l.network_settings();
+            verify(&mut live, cross);
+            let mut expected = live.network_settings();
             if cross {
                 expected[0] = None;
             } else {
                 expected[0] = Some(Input(first, 0., false));
             }
-            a.live = Some(l);
-            a.note.clear();
-            (old, expected)
+            mixer.live = Some(live);
+            mixer.note.clear();
+            (previous_profile, expected)
         });
-        click_reset(win, Action::ResetNetwork, !cross);
+        click_reset(window, Action::ResetNetwork, !cross);
         if !cross {
             assert_eq!(
-                app(|a| a.live.as_ref().unwrap().network_settings()),
+                app(|mixer| mixer.live.as_ref().unwrap().network_settings()),
                 settings
             );
         }
-        live::tick(win, 71);
+        live::tick(window, 71);
         std::thread::sleep(Duration::from_secs(3));
-        live::tick(win, 71);
-        app(|a| {
-            let l = a.live.as_mut().unwrap();
-            assert_eq!(l.activity.blocks, 0, "stream not restarted");
-            assert_eq!(l.network_settings(), settings, "{}", a.note);
-            for (job, spec) in l.jobs[1..].iter().zip(settings) {
-                assert_eq!(job.is_some(), spec.is_some());
+        live::tick(window, 71);
+        app(|mixer| {
+            let live = mixer.live.as_mut().unwrap();
+            assert_eq!(live.activity.blocks, 0, "stream not restarted");
+            assert_eq!(live.network_settings(), settings, "{}", mixer.note);
+            for (job, configuration) in live.jobs[crate::live::NETWORK_IN_JOB..]
+                .iter()
+                .zip(settings)
+            {
+                assert_eq!(job.is_some(), configuration.is_some());
             }
-            verify(l, cross);
-            assert!(a.note.is_empty(), "{}", a.note);
-            a.live = None;
-            a.profile = original;
+            verify(live, cross);
+            assert!(mixer.note.is_empty(), "{}", mixer.note);
+            mixer.live = None;
+            mixer.profile = original;
         });
     }
 }

@@ -5,8 +5,13 @@ fn checkbox_contrast() {
     use windows::Win32::UI::Controls::SetWindowTheme;
 
     // Use the real menu without initializing a driver or loading user preferences.
-    unsafe extern "system" fn themed(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
-        menu_theme(w, msg, wp, lp).unwrap_or(0)
+    unsafe extern "system" fn themed(
+        dialog_window: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> isize {
+        menu_theme(dialog_window, msg, wp, lp).unwrap_or(0)
     }
 
     unsafe {
@@ -21,23 +26,23 @@ fn checkbox_contrast() {
             theme::assert_static_colors(menu, id, 0x35485d, TEXT);
         }
         let warning = WARNING.replace(true);
-        theme::assert_static_colors(menu, 70, theme::PANEL, 0xffce56);
+        theme::assert_static_colors(menu, control::STATUS, theme::PANEL, 0xffce56);
         WARNING.set(false);
-        theme::assert_static_colors(menu, 70, theme::PANEL, TEXT);
+        theme::assert_static_colors(menu, control::STATUS, theme::PANEL, TEXT);
         WARNING.set(warning);
-        let child = GetDlgItem(Some(menu), 33).unwrap();
-        let mut r = RECT::default();
-        GetClientRect(child, &mut r).unwrap();
+        let child = GetDlgItem(Some(menu), control::EMBEDDED).unwrap();
+        let mut bounds = RECT::default();
+        GetClientRect(child, &mut bounds).unwrap();
         let screen = GetDC(Some(child));
-        let surface = Surface::new(screen, r.right, r.bottom).unwrap();
+        let surface = Surface::new(screen, bounds.right, bounds.bottom).unwrap();
         ReleaseDC(Some(child), screen);
         let dc = surface.dc;
         // A light Windows button theme can override WM_CTLCOLORSTATIC.
         let _ = SetWindowTheme(child, w!("Explorer"), PCWSTR::null());
         for (enabled, on) in [(true, false), (true, true), (false, true), (false, false)] {
             let _ = EnableWindow(child, enabled);
-            check(menu, 33, on);
-            let _ = PatBlt(dc, 0, 0, r.right, r.bottom, BLACKNESS);
+            set_checked(menu, control::EMBEDDED, on);
+            let _ = PatBlt(dc, 0, 0, bounds.right, bounds.bottom, BLACKNESS);
             SendMessageW(
                 child,
                 WM_PRINTCLIENT,
@@ -45,11 +50,11 @@ fn checkbox_contrast() {
                 Some(LPARAM(PRF_CLIENT as isize)),
             );
             let green = |x, y| (GetPixel(dc, x, y).0 >> 8) & 255;
-            let background = green(r.right - 1, 0);
+            let background = green(bounds.right - 1, 0);
             let mut peak = 0;
             // Sample only the label, excluding the box and any focus outline.
-            for y in 2..r.bottom - 2 {
-                for x in r.bottom + 2..r.right.min(r.bottom * 6) {
+            for y in 2..bounds.bottom - 2 {
+                for x in bounds.bottom + 2..bounds.right.min(bounds.bottom * 6) {
                     peak = peak.max(green(x, y));
                 }
             }
@@ -59,97 +64,139 @@ fn checkbox_contrast() {
             );
         }
         let _ = EnableWindow(child, true);
-        send(menu, 33, BM_CLICK, 0, 0);
-        assert!(checked(menu, 33));
-        send(menu, 33, BM_CLICK, 0, 0);
-        assert!(!checked(menu, 33));
+        send_control_message(menu, control::EMBEDDED, BM_CLICK, 0, 0);
+        assert!(is_checked(menu, control::EMBEDDED));
+        send_control_message(menu, control::EMBEDDED, BM_CLICK, 0, 0);
+        assert!(!is_checked(menu, control::EMBEDDED));
         DestroyWindow(menu).unwrap();
     }
 }
 
 pub unsafe fn choose_test_driver(main: HWND, index: usize) {
-    let w = create(main).unwrap();
-    assert!(IsWindowEnabled(GetDlgItem(Some(w), 10).unwrap()).as_bool());
-    send(w, 10, CB_SETCURSEL, index + 1, 0);
-    refresh(w);
+    let dialog_window = create(main).unwrap();
+    assert!(IsWindowEnabled(GetDlgItem(Some(dialog_window), control::DRIVER).unwrap()).as_bool());
+    send_control_message(dialog_window, control::DRIVER, CB_SETCURSEL, index + 1, 0);
+    refresh(dialog_window);
     assert!(WARNING.get());
-    command(w, main, 1).unwrap();
-    refresh(w);
-    for id in [1, 10, 50] {
-        assert!(!IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool());
+    command(dialog_window, main, 1).unwrap();
+    refresh(dialog_window);
+    for id in [control::APPLY, control::DRIVER, control::INITIALIZE] {
+        assert!(!IsWindowEnabled(GetDlgItem(Some(dialog_window), id).unwrap()).as_bool());
     }
     close();
 }
+
 pub unsafe fn managed_dialog_test(main: HWND) {
-    let w = create(main).unwrap();
-    let enabled = |id| IsWindowEnabled(GetDlgItem(Some(w), id).unwrap()).as_bool();
-    assert!(enabled(10));
-    for id in [11, 12, 13, 14, 20, 21, 40, 41, 42, 50, 55] {
+    let dialog_window = create(main).unwrap();
+    let enabled = |id| IsWindowEnabled(GetDlgItem(Some(dialog_window), id).unwrap()).as_bool();
+    assert!(enabled(control::DRIVER));
+    for id in [
+        control::SAMPLE_RATE,
+        control::BUFFER_SIZE,
+        control::INPUTS,
+        control::OUTPUTS,
+        control::WDM,
+        control::AUTO_START,
+        control::ASIO_TONE,
+        control::MONITOR_INPUT,
+        control::WDM_TONE,
+        control::INITIALIZE,
+        control::RESET,
+    ] {
         assert!(!enabled(id), "control {id}");
     }
     for id in [
-        1, 15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 53, 54, 56, 57, 59, 60,
+        control::APPLY,
+        control::LANGUAGE,
+        control::LOGIN,
+        control::MINIMIZED,
+        control::FOCUS,
+        control::LOOPER,
+        control::NETWORK2,
+        control::STRICT_CLOCK,
+        control::MATCH_FORMAT,
+        control::DEFAULT_DEVICE,
+        control::PCM32,
+        control::CHECK_UPDATES,
+        control::NETWORK,
+        control::EMBEDDED,
+        control::ASIO_PANEL,
+        control::WINDOWS_SOUND,
+        control::ABOUT,
+        control::UPDATE,
+        control::EXIT,
+        control::WINDOWS_DEVICES,
     ] {
         assert!(enabled(id), "control {id}");
     }
-    let original = app(|a| {
-        let t = &mut a.live.as_mut().unwrap().activity.timing;
-        let old = *t;
-        t.graph_wait = 201;
-        t.wdm_read = 302;
-        t.wdm_write = 403;
-        t.output = 54;
-        t.overruns = 75;
-        t.missed = 86;
-        t.overloads = 97;
-        t.processing = 1234;
-        t.max_processing = 5678;
-        t.clients = 234;
-        t.max_clients = 456;
+    let original = app(|model| {
+        let timing = &mut model.live.as_mut().unwrap().activity.timing;
+        let old = *timing;
+        timing.graph_wait = 201;
+        timing.wdm_read = 302;
+        timing.wdm_write = 403;
+        timing.output = 54;
+        timing.overruns = 75;
+        timing.missed = 86;
+        timing.overloads = 97;
+        timing.processing = 1234;
+        timing.max_processing = 5678;
+        timing.clients = 234;
+        timing.max_clients = 456;
         old
     });
     // This fixture owns the engine in the same process as its fake DAW.
-    check(w, 33, false);
-    refresh(w);
+    set_checked(dialog_window, control::EMBEDDED, false);
+    refresh(dialog_window);
     assert!(WARNING.get());
-    check(w, 33, true);
-    refresh(w);
+    set_checked(dialog_window, control::EMBEDDED, true);
+    refresh(dialog_window);
     assert!(!WARNING.get());
-    check(w, 27, true);
-    refresh(w);
-    check_idle_refresh(w);
+    set_checked(dialog_window, control::STRICT_CLOCK, true);
+    refresh(dialog_window);
+    check_idle_refresh(dialog_window);
     let mut buffer = [0u16; 128];
-    let len = GetDlgItemTextW(w, 71, &mut buffer);
+    let len = GetDlgItemTextW(dialog_window, control::TIMING, &mut buffer);
     let text = String::from_utf16_lossy(&buffer[..len as usize]);
     assert!(["1234", "5678", "234", "456"]
         .iter()
         .all(|v| text.contains(v)));
-    let len = GetDlgItemTextW(w, 74, &mut buffer);
+    let len = GetDlgItemTextW(dialog_window, control::STAGES, &mut buffer);
     let stages = String::from_utf16_lossy(&buffer[..len as usize]);
     assert!(["201", "302", "403", "54"]
         .iter()
         .all(|v| stages.contains(v)));
-    let len = GetDlgItemTextW(w, 73, &mut buffer);
+    let len = GetDlgItemTextW(dialog_window, control::COUNTERS, &mut buffer);
     let diagnostics = String::from_utf16_lossy(&buffer[..len as usize]);
     assert!(diagnostics.contains("75") && diagnostics.contains("86") && diagnostics.contains("97"));
-    app(|a| a.live.as_mut().unwrap().activity.timing = original);
+    app(|model| model.live.as_mut().unwrap().activity.timing = original);
     assert!(WARNING.get());
     if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
-        crate::tests::preview(w, PathBuf::from(path).with_file_name("managed.bmp"));
+        crate::tests::preview(
+            dialog_window,
+            PathBuf::from(path).with_file_name("managed.bmp"),
+        );
     }
-    check(w, 27, false);
-    refresh(w);
+    set_checked(dialog_window, control::STRICT_CLOCK, false);
+    refresh(dialog_window);
     assert!(!WARNING.get());
-    for id in [40, 41, 42, 50, 55] {
-        command(w, main, id).unwrap();
+    for id in [
+        control::ASIO_TONE,
+        control::MONITOR_INPUT,
+        control::WDM_TONE,
+        control::INITIALIZE,
+        control::RESET,
+    ] {
+        command(dialog_window, main, id).unwrap();
     }
-    assert!(app(|a| live::daw_running(a)));
+    assert!(app(|model| live::daw_running(model)));
     close();
 }
-unsafe fn check_idle_refresh(w: HWND) {
+
+unsafe fn check_idle_refresh(dialog_window: HWND) {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     unsafe extern "system" fn observe(
-        w: HWND,
+        dialog_window: HWND,
         msg: u32,
         wp: WPARAM,
         lp: LPARAM,
@@ -162,33 +209,50 @@ unsafe fn check_idle_refresh(w: HWND) {
         ) {
             *(data as *mut usize) += 1;
         }
-        DefSubclassProc(w, msg, wp, lp)
+        DefSubclassProc(dialog_window, msg, wp, lp)
     }
     let mut writes = 0usize;
-    let controls = [10, 11, 12, 13, 14, 15, 40, 41, 42, 50, 70, 71, 73, 74]
-        .map(|id| GetDlgItem(Some(w), id).unwrap());
-    for c in controls {
-        assert!(SetWindowSubclass(c, Some(observe), 99, (&raw mut writes) as usize).as_bool());
+    let controls = [
+        control::DRIVER,
+        control::SAMPLE_RATE,
+        control::BUFFER_SIZE,
+        control::INPUTS,
+        control::OUTPUTS,
+        control::LANGUAGE,
+        control::ASIO_TONE,
+        control::MONITOR_INPUT,
+        control::WDM_TONE,
+        control::INITIALIZE,
+        control::STATUS,
+        control::TIMING,
+        control::COUNTERS,
+        control::STAGES,
+    ]
+    .map(|id| GetDlgItem(Some(dialog_window), id).unwrap());
+    for control in controls {
+        assert!(
+            SetWindowSubclass(control, Some(observe), 99, (&raw mut writes) as usize).as_bool()
+        );
     }
-    SendMessageW(w, WM_TIMER, Some(WPARAM(72)), None);
-    for c in controls {
-        assert!(RemoveWindowSubclass(c, Some(observe), 99).as_bool());
+    SendMessageW(dialog_window, WM_TIMER, Some(WPARAM(STATUS_TIMER)), None);
+    for control in controls {
+        assert!(RemoveWindowSubclass(control, Some(observe), 99).as_bool());
     }
     assert_eq!(writes, 0, "timer rewrote unchanged settings");
 }
 
 pub fn dialog_roundtrip() {
     unsafe {
-        let w = create(HWND::default()).unwrap();
-        assert!(!IsWindowVisible(w).as_bool());
+        let dialog_window = create(HWND::default()).unwrap();
+        assert!(!IsWindowVisible(dialog_window).as_bool());
         for id in [51, 52] {
-            assert!(GetDlgItem(Some(w), id).is_err());
+            assert!(GetDlgItem(Some(dialog_window), id).is_err());
         }
-        assert_eq!(read(w).unwrap(), Prefs::default());
-        check_idle_refresh(w);
-        let tabs = [32, 25, 26].map(|id| {
+        assert_eq!(read_settings(dialog_window).unwrap(), Prefs::default());
+        check_idle_refresh(dialog_window);
+        let tabs = [control::NETWORK, control::LOOPER, control::NETWORK2].map(|id| {
             let mut rect = RECT::default();
-            GetWindowRect(GetDlgItem(Some(w), id).unwrap(), &mut rect).unwrap();
+            GetWindowRect(GetDlgItem(Some(dialog_window), id).unwrap(), &mut rect).unwrap();
             rect
         });
         assert!(
@@ -196,34 +260,47 @@ pub fn dialog_roundtrip() {
             "overlapping NETWORK / LOOPER / NETWORK 2 controls"
         );
         let mut audio = RECT::default();
-        GetWindowRect(GetDlgItem(Some(w), 60).unwrap(), &mut audio).unwrap();
+        GetWindowRect(
+            GetDlgItem(Some(dialog_window), control::WINDOWS_DEVICES).unwrap(),
+            &mut audio,
+        )
+        .unwrap();
         assert!(tabs.iter().all(|tab| tab.top > audio.bottom));
         let shown = |id| {
-            let mut s = [0u16; 128];
-            let n = GetDlgItemTextW(w, id, &mut s) as usize;
-            String::from_utf16_lossy(&s[..n])
+            let mut buffer = [0u16; 128];
+            let length = GetDlgItemTextW(dialog_window, id, &mut buffer) as usize;
+            String::from_utf16_lossy(&buffer[..length])
         };
-        assert_eq!(shown(10), "Выберите ASIO x64");
-        assert_eq!(shown(60), asio_link_host::tr!(WINDOWS_AUDIO_DEVICES));
-        assert_eq!(shown(70), "Выберите ASIO-драйвер.");
-        assert_eq!(shown(57), "Проверить обновления");
-        assert_eq!(shown(59), "Выход");
-        assert_eq!(shown(72), concat!("v", env!("CARGO_PKG_VERSION")));
-        assert_eq!(shown(11), "По выбору драйвера");
-        assert_eq!(shown(12), "По выбору драйвера");
-        assert_eq!((shown(13), shown(14)), ("32".into(), "32".into()));
+        assert_eq!(shown(control::DRIVER), "Выберите ASIO x64");
+        assert_eq!(
+            shown(control::WINDOWS_DEVICES),
+            asio_link_host::tr!(WINDOWS_AUDIO_DEVICES)
+        );
+        assert_eq!(shown(control::STATUS), "Выберите ASIO-драйвер.");
+        assert_eq!(shown(control::UPDATE), "Проверить обновления");
+        assert_eq!(shown(control::EXIT), "Выход");
+        assert_eq!(
+            shown(control::VERSION),
+            concat!("v", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(shown(control::SAMPLE_RATE), "По выбору драйвера");
+        assert_eq!(shown(control::BUFFER_SIZE), "По выбору драйвера");
+        assert_eq!(
+            (shown(control::INPUTS), shown(control::OUTPUTS)),
+            ("32".into(), "32".into())
+        );
         if let Some(path) = std::env::var_os("ASIO_PREVIEW") {
             let path = PathBuf::from(path);
-            crate::tests::preview(w, path.with_file_name("tool.bmp"));
+            crate::tests::preview(dialog_window, path.with_file_name("tool.bmp"));
             asio_link_host::i18n::set_language(Language::from_code("en").unwrap());
-            translate(w);
-            refresh(w);
-            crate::tests::preview(w, path.with_file_name("tool-en.bmp"));
+            translate(dialog_window);
+            refresh(dialog_window);
+            crate::tests::preview(dialog_window, path.with_file_name("tool-en.bmp"));
             asio_link_host::i18n::set_language(Language::default());
-            translate(w);
-            refresh(w);
+            translate(dialog_window);
+            refresh(dialog_window);
         }
-        let p = Prefs {
+        let prefs = Prefs {
             inputs: 0,
             outputs: 64,
             frames: 2032,
@@ -236,22 +313,22 @@ pub fn dialog_roundtrip() {
             auto: true,
             ..Default::default()
         };
-        fill(w, p.clone());
-        assert_eq!(read(w).unwrap(), p);
-        assert_eq!(shown(11), "384000");
-        assert_eq!(shown(12), "2032");
-        assert_eq!(shown(13), "0");
-        assert_eq!(shown(14), "64");
+        fill_settings(dialog_window, prefs.clone());
+        assert_eq!(read_settings(dialog_window).unwrap(), prefs);
+        assert_eq!(shown(control::SAMPLE_RATE), "384000");
+        assert_eq!(shown(control::BUFFER_SIZE), "2032");
+        assert_eq!(shown(control::INPUTS), "0");
+        assert_eq!(shown(control::OUTPUTS), "64");
         let id = GUID::new().unwrap();
-        let expected = app(|a| a.encode(false).unwrap());
-        let b = p.bytes(Some(id), &expected);
-        let snapshot = Prefs::decode(&b).unwrap();
-        assert_eq!(snapshot.prefs, p);
+        let expected = app(|model| model.encode(false).unwrap());
+        let encoded = prefs.bytes(Some(id), &expected);
+        let snapshot = Prefs::decode(&encoded).unwrap();
+        assert_eq!(snapshot.prefs, prefs);
         assert_eq!(snapshot.driver, Some(id));
         assert_eq!(snapshot.profile, expected);
-        assert!(Prefs::decode(&b[..b.len() - 1]).is_none());
-        send(w, 14, CB_SETCURSEL, 0, 0);
-        assert!(read(w).is_err());
+        assert!(Prefs::decode(&encoded[..encoded.len() - 1]).is_none());
+        send_control_message(dialog_window, control::OUTPUTS, CB_SETCURSEL, 0, 0);
+        assert!(read_settings(dialog_window).is_err());
         close();
     }
 }
@@ -327,6 +404,7 @@ fn shared_settings_keep_host_and_standalone_audio_separate() {
     } = Prefs::decode(&saved).unwrap();
     assert_eq!(profile, empty_profile().bytes());
     assert_eq!(id, Some(guid));
+    // The standalone driver GUID starts at byte 29, followed by its auto-start routes.
     assert_eq!(&saved[29..], &raw[29..]);
     assert!(prefs.auto && prefs.net2 && prefs.strict && prefs.wdm);
     assert_eq!(

@@ -134,14 +134,14 @@ impl Port {
 
     pub fn receive(&self, lane: &mut [f64], peaks: &mut [f32; 2]) -> u32 {
         let shared = &self.shared;
-        let f = lane.len() / 2;
+        let frames = lane.len() / 2;
         let mut peak = *peaks;
         let session = self.session();
         if session != 0
-            && shared.queue.pop(f, |i, [l, r]| {
-                lane[i] = f64::from(l);
-                lane[f + i] = f64::from(r);
-                include(&mut peak, l, r);
+            && shared.queue.pop(frames, |i, [left, right]| {
+                lane[i] = f64::from(left);
+                lane[frames + i] = f64::from(right);
+                include(&mut peak, left, right);
             })
         {
             *peaks = peak;
@@ -161,17 +161,17 @@ impl Port {
             return 0;
         }
         let stereo = shared.channels.load(Relaxed) == 2;
-        let f = lane.len() / 2;
+        let frames = lane.len() / 2;
         let mut peak = *peaks;
-        if shared.queue.push_at(start, f, |i| {
-            let l = finite(lane[i] as f32);
-            let r = if stereo {
-                finite(lane[f + i] as f32)
+        if shared.queue.push_at(start, frames, |i| {
+            let left = finite(lane[i] as f32);
+            let right = if stereo {
+                finite(lane[frames + i] as f32)
             } else {
                 0.
             };
-            include(&mut peak, l, r);
-            [l, r]
+            include(&mut peak, left, right);
+            [left, right]
         }) {
             *peaks = peak;
         }
@@ -208,18 +208,18 @@ impl Port {
     pub fn take_reading(&self) -> (u32, PortStatus) {
         let words = self.peaks.each_ref().map(|p| p.swap(0, Relaxed));
         let session = self.session();
-        let s = &self.shared;
+        let shared = &self.shared;
         let online = session != 0;
         let status = PortStatus {
             online,
-            rate: s.device_rate.load(Relaxed),
-            channels: s.channels.load(Relaxed),
+            rate: shared.device_rate.load(Relaxed),
+            channels: shared.channels.load(Relaxed),
             latency_ms: if online {
-                s.latency_ms.load(Relaxed)
+                shared.latency_ms.load(Relaxed)
             } else {
                 0
             },
-            drops: s.queue.drops.load(Relaxed),
+            drops: shared.queue.drops.load(Relaxed),
             peaks: words.map(|word| {
                 if online && (word >> 32) as u32 == session {
                     f32::from_bits(word as u32)
@@ -252,12 +252,12 @@ fn run_session(
 
 // Queue samples are finite and peaks start at zero. An ordered comparison
 // lets the compiler reduce both peaks in the copy loop.
-fn include(peak: &mut [f32; 2], l: f32, r: f32) {
-    if l.abs() > peak[0] {
-        peak[0] = l.abs();
+fn include(peak: &mut [f32; 2], left: f32, right: f32) {
+    if left.abs() > peak[0] {
+        peak[0] = left.abs();
     }
-    if r.abs() > peak[1] {
-        peak[1] = r.abs();
+    if right.abs() > peak[1] {
+        peak[1] = right.abs();
     }
 }
 
@@ -280,7 +280,7 @@ struct Stream<'a> {
     source: Vec<f64>,
     converted: Vec<f64>,
     offset: usize,
-    error: f64,
+    smoothed_skew_secs: f64,
     reserve: Reserve,
     cold: bool,
 }
@@ -303,7 +303,7 @@ impl<'a> Stream<'a> {
             source: Vec::new(),
             converted: Vec::new(),
             offset: 0,
-            error: 0.,
+            smoothed_skew_secs: 0.,
             reserve: Reserve::default(),
             cold: true,
         }
@@ -319,21 +319,21 @@ impl<'a> Stream<'a> {
     }
 
     fn publish_latency(&self) {
-        let s = self.shared;
-        let reserve = (s.queue.target() as u64 * 1000).div_ceil(s.rate as u64);
+        let shared = self.shared;
+        let reserve_ms = (shared.queue.target() as u64 * 1000).div_ceil(shared.rate as u64);
         let filter = self.bank.as_ref().map_or(0, |b| b.delay_ms);
         let ms = self
             .device_latency_ms
             .saturating_add(filter)
-            .saturating_add(reserve as u32);
-        s.latency_ms.store(ms, Relaxed);
+            .saturating_add(reserve_ms as u32);
+        shared.latency_ms.store(ms, Relaxed);
     }
 
     fn clear_filter(&mut self) -> Result<(), String> {
         self.source.clear();
         self.converted.clear();
         self.offset = 0;
-        self.error = 0.;
+        self.smoothed_skew_secs = 0.;
         self.cold = true;
         self.bank
             .as_mut()
@@ -343,46 +343,49 @@ impl<'a> Stream<'a> {
     }
 
     fn observe_packet(&mut self, frames: usize) -> Result<usize, String> {
-        let q = &self.shared.queue;
-        let hz = self.shared.rate as usize;
-        let n = (frames * hz).div_ceil(self.rate as usize);
-        if n > q.capacity() {
+        let queue = &self.shared.queue;
+        let asio_rate = self.shared.rate as usize;
+        let asio_frames = (frames * asio_rate).div_ceil(self.rate as usize);
+        if asio_frames > queue.capacity() {
             return Err("WASAPI packet exceeds the audio buffer".into());
         }
-        let starved = q.take_starvation();
+        let starved = queue.take_starvation();
         // A stall can trim old audio here or replace the queue on overflow.
         // In either case the old converter tail is no longer valid.
         if !self.input {
-            q.trim_render(n);
+            queue.trim_render(asio_frames);
         }
-        let replaced = !self.input && !self.cold && !q.primed();
+        let replaced = !self.input && !self.cold && !queue.primed();
         if (starved || replaced) && !self.source.is_empty() {
             self.clear_filter()?;
         }
-        if self.reserve.observe(q, hz, n, starved) {
+        if self.reserve.observe(queue, asio_rate, asio_frames, starved) {
             self.publish_latency();
         }
-        Ok(n)
+        Ok(asio_frames)
     }
 
     fn tune(&mut self, frames: usize) -> Result<(), String> {
-        let q = &self.shared.queue;
-        if !q.primed() {
-            self.error = 0.;
+        let queue = &self.shared.queue;
+        if !queue.primed() {
+            self.smoothed_skew_secs = 0.;
             return Ok(());
         }
         // Sample queue depth on the full side of each device transfer. Smooth
         // packet jitter over half a second. Reducing the destination rate puts
         // fewer frames into a capture queue or pulls more from a render queue.
-        let skew = (q.fill() as f64 - q.target() as f64) / self.shared.rate as f64;
+        let skew_secs = (queue.fill() as f64 - queue.target() as f64) / self.shared.rate as f64;
         let weight = (2. * frames as f64 / self.rate as f64).min(1.);
-        self.error += weight * (skew - self.error);
+        self.smoothed_skew_secs += weight * (skew_secs - self.smoothed_skew_secs);
         let nominal = if self.input {
             self.shared.rate
         } else {
             self.rate
         };
-        let correction = (self.error * 0.5).clamp(-0.002, 0.002);
+        // Correct half the smoothed queue error per second. Limit the
+        // rate adjustment to ±2000 ppm even after a delayed packet.
+        const MAX_CORRECTION: f64 = 0.002;
+        let correction = (self.smoothed_skew_secs * 0.5).clamp(-MAX_CORRECTION, MAX_CORRECTION);
         self.bank
             .as_mut()
             .ok_or("Windows audio not initialized")?
@@ -393,38 +396,50 @@ impl<'a> Stream<'a> {
 
 impl io::Stream for Stream<'_> {
     fn opened(&mut self, rate: u32, channels: usize, latency_ms: u32) -> Result<(), String> {
-        let s = self.shared;
-        s.set_online(false);
+        let shared = self.shared;
+        shared.set_online(false);
         if !(1..=2).contains(&channels) {
             return Err("Invalid Windows channel count".into());
         }
-        let (from, to) = if self.input {
-            (rate, s.rate)
+        let (input_hz, output_hz) = if self.input {
+            (rate, shared.rate)
         } else {
-            (s.rate, rate)
+            (shared.rate, rate)
         };
-        let bank = Bank::with_channels(from, to, 24, 1024, true, true, channels)
-            .map_err(|e| e.to_string())?;
+        const CONVERTER_BLOCK: usize = 1024;
+        let bank = Bank::with_channels(
+            input_hz,
+            output_hz,
+            24,
+            CONVERTER_BLOCK,
+            true,
+            true,
+            channels,
+        )
+        .map_err(|e| e.to_string())?;
         self.source.clear();
         self.converted.clear();
-        self.source.reserve((from as usize / 10 + 1024) * channels);
-        self.converted.reserve((to as usize / 10 + 1024) * channels);
+        // Allow 100 ms of packets plus one filter block at either rate.
+        self.source
+            .reserve((input_hz as usize / 10 + CONVERTER_BLOCK) * channels);
+        self.converted
+            .reserve((output_hz as usize / 10 + CONVERTER_BLOCK) * channels);
         self.channels = channels;
         self.rate = rate;
         self.device_latency_ms = latency_ms;
         self.offset = 0;
-        self.error = 0.;
+        self.smoothed_skew_secs = 0.;
         self.cold = true;
         self.reserve = Reserve::default();
         self.bank = Some(bank);
-        s.queue.reset();
-        s.channels.store(channels, Relaxed);
-        s.device_rate.store(rate, Relaxed);
+        shared.queue.reset();
+        shared.channels.store(channels, Relaxed);
+        shared.device_rate.store(rate, Relaxed);
         self.publish_latency();
-        if let Ok(mut failure) = s.failure.lock() {
+        if let Ok(mut failure) = shared.failure.lock() {
             *failure = None;
         }
-        s.set_online(true);
+        shared.set_online(true);
         Ok(())
     }
 
@@ -437,86 +452,93 @@ impl io::Stream for Stream<'_> {
     }
 
     fn capture(&mut self, data: &[f32]) -> Result<(), String> {
-        let c = self.channels;
-        if c == 0 || !data.len().is_multiple_of(c) {
+        let channels = self.channels;
+        if channels == 0 || !data.len().is_multiple_of(channels) {
             return Err("Invalid Windows capture buffer".into());
         }
-        let frames = data.len() / c;
+        let frames = data.len() / channels;
         if frames == 0 {
             return Ok(());
         }
         self.observe_packet(frames)?;
-        self.source.resize(frames * c, 0.);
-        for (i, frame) in data.chunks_exact(c).enumerate() {
+        self.source.resize(frames * channels, 0.);
+        for (i, frame) in data.chunks_exact(channels).enumerate() {
             self.source[i] = f64::from(finite(frame[0]));
-            if c == 2 {
+            if channels == 2 {
                 self.source[frames + i] = f64::from(finite(frame[1]));
             }
         }
         self.convert()?;
-        let n = self.converted.len() / c;
-        if n > self.shared.queue.capacity() {
+        let converted_frames = self.converted.len() / channels;
+        if converted_frames > self.shared.queue.capacity() {
             return Err("WASAPI capture packet exceeds the audio buffer".into());
         }
-        self.shared.queue.push(n, |i| {
-            let l = finite(self.converted[i] as f32);
-            let r = if c == 2 {
-                finite(self.converted[n + i] as f32)
+        self.shared.queue.push(converted_frames, |i| {
+            let left = finite(self.converted[i] as f32);
+            let right = if channels == 2 {
+                finite(self.converted[converted_frames + i] as f32)
             } else {
                 0.
             };
-            [l, r]
+            [left, right]
         });
         self.tune(frames)
     }
 
     fn render(&mut self, data: &mut [f32]) -> Result<(), String> {
-        let c = self.channels;
-        if c == 0 || !data.len().is_multiple_of(c) {
+        let channels = self.channels;
+        if channels == 0 || !data.len().is_multiple_of(channels) {
             return Err("Invalid Windows render buffer".into());
         }
-        let frames = data.len() / c;
+        let frames = data.len() / channels;
         if frames == 0 {
             return Ok(());
         }
-        let packet = self.observe_packet(frames)?;
+        let packet_frames = self.observe_packet(frames)?;
         if self.cold {
             // The very first resampling pass consumes extra input. Never
             // begin with part of a packet followed by a hole in the audio.
-            let q = &self.shared.queue;
+            let queue = &self.shared.queue;
             let rate = self.shared.rate as usize;
             let delay = self
                 .bank
                 .as_ref()
                 .ok_or("Windows audio not initialized")?
                 .delay_ms;
-            let startup = (delay as usize + 1) * rate.div_ceil(1000);
-            let block = q.base - rate / 50;
-            let minimum = packet + startup + block + 4 * rate.div_ceil(1000);
-            if q.fill() < minimum.max(q.target()).min(q.capacity() - block) {
+            let startup_frames = (delay as usize + 1) * rate.div_ceil(1000);
+            let asio_block = queue.base - Queue::reserve_frames(rate);
+            let minimum = packet_frames
+                + startup_frames
+                + asio_block
+                + Reserve::HEADROOM_MS * rate.div_ceil(1000);
+            if queue.fill()
+                < minimum
+                    .max(queue.target())
+                    .min(queue.capacity() - asio_block)
+            {
                 data.fill(0.);
                 return Ok(());
             }
             self.cold = false;
         }
         self.tune(frames)?;
-        let mut done = 0;
+        let mut written = 0;
         // A variable-rate filter can return zero or more than one device
         // packet. Keep its tail and bound input consumed by this event.
         let mut budget = self.shared.queue.fill();
-        while done < frames {
-            let n = self.converted.len() / c;
-            if self.offset == n {
+        while written < frames {
+            let converted_frames = self.converted.len() / channels;
+            if self.offset == converted_frames {
                 let needed =
-                    ((frames - done) * self.shared.rate as usize).div_ceil(self.rate as usize);
+                    ((frames - written) * self.shared.rate as usize).div_ceil(self.rate as usize);
                 if needed > self.shared.queue.capacity() {
                     return Err("WASAPI render packet exceeds the audio buffer".into());
                 }
-                self.source.resize(needed * c, 0.);
-                if !self.shared.queue.pop_render(needed, |i, [l, r]| {
-                    self.source[i] = f64::from(l);
-                    if c == 2 {
-                        self.source[needed + i] = f64::from(r);
+                self.source.resize(needed * channels, 0.);
+                if !self.shared.queue.pop_render(needed, |i, [left, right]| {
+                    self.source[i] = f64::from(left);
+                    if channels == 2 {
+                        self.source[needed + i] = f64::from(right);
                     }
                 }) {
                     break;
@@ -528,18 +550,19 @@ impl io::Stream for Stream<'_> {
                 }
                 continue;
             }
-            let count = (n - self.offset).min(frames - done);
+            let count = (converted_frames - self.offset).min(frames - written);
             for i in 0..count {
-                let pos = self.offset + i;
-                data[(done + i) * c] = finite(self.converted[pos] as f32);
-                if c == 2 {
-                    data[(done + i) * c + 1] = finite(self.converted[n + pos] as f32);
+                let offset = self.offset + i;
+                data[(written + i) * channels] = finite(self.converted[offset] as f32);
+                if channels == 2 {
+                    data[(written + i) * channels + 1] =
+                        finite(self.converted[converted_frames + offset] as f32);
                 }
             }
             self.offset += count;
-            done += count;
+            written += count;
         }
-        data[done * c..].fill(0.);
+        data[written * channels..].fill(0.);
         Ok(())
     }
 }

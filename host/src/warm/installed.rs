@@ -46,7 +46,7 @@ unsafe fn format(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<[u8; 40]> 
 }
 
 unsafe fn ready(
-    en: &IMMDeviceEnumerator,
+    enumerator: &IMMDeviceEnumerator,
     instance: &str,
     layout: LegacyDeviceLayout,
 ) -> Option<bool> {
@@ -54,7 +54,7 @@ unsafe fn ready(
     let mut policy = None;
     let mut changed = false;
     for flow in [eRender, eCapture] {
-        let devices = en
+        let devices = enumerator
             .EnumAudioEndpoints(
                 flow,
                 DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0),
@@ -112,17 +112,19 @@ pub fn verify_installed_layout(id: &str, layout: LegacyDeviceLayout) -> bool {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
             return false;
         }
-        let ok = (0..40).any(|_| {
+        // Endpoint properties can lag behind a reinstall. Give Windows
+        // 200 ms before each of the 40 checks, including the first.
+        let verified = (0..40).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let Ok(en) =
+            let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
                 return false;
             };
-            ready(&en, &instance, layout) == Some(true)
+            ready(&enumerator, &instance, layout) == Some(true)
         });
         CoUninitialize();
-        ok
+        verified
     }
 }
 

@@ -92,7 +92,7 @@ fn busy_or_forbidden_output_never_changes_mode_or_claims_a_new_client() {
 #[test]
 fn aligned_retry_releases_first_client_and_rounds_once_to_nearest_tick() {
     let original = Rc::new(1);
-    let old = Rc::downgrade(&original);
+    let first_client = Rc::downgrade(&original);
     let mut calls = Vec::new();
     let result = initialize(
         original,
@@ -104,7 +104,7 @@ fn aligned_retry_releases_first_client_and_rounds_once_to_nearest_tick() {
         },
         |_| Ok(448),
         || {
-            assert!(old.upgrade().is_none());
+            assert!(first_client.upgrade().is_none());
             Ok(Rc::new(2))
         },
     );
@@ -112,6 +112,7 @@ fn aligned_retry_releases_first_client_and_rounds_once_to_nearest_tick() {
         result.unwrap_err().code(),
         AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
     );
+    // The aligned 448-frame period at 44.1 kHz rounds to 101,587 ticks of 100 ns.
     assert_eq!(calls, [(1, 100_000), (2, 101_587)]);
 }
 

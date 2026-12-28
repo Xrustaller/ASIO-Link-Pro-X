@@ -7,6 +7,8 @@ use asio_link_host::{
 };
 
 pub const FINISH_TIMER: usize = 78;
+// Poll pending worker shutdowns without blocking the window message pump.
+const FINALIZER_POLL_MS: u32 = 40;
 #[derive(Default)]
 pub(crate) struct WdmWarnings {
     pub policy: Vec<String>,
@@ -47,43 +49,45 @@ pub struct Finalizing {
 
 impl App {
     pub fn saving_flac(&self) -> bool {
-        self.finalizing.as_ref().is_some_and(|f| f.job.is_some())
+        self.finalizing
+            .as_ref()
+            .is_some_and(|pending| pending.job.is_some())
     }
 
     pub fn restoring_audio(&self) -> bool {
         self.finalizing
             .as_ref()
-            .is_some_and(|f| f.rollback.is_some())
+            .is_some_and(|pending| pending.rollback.is_some())
     }
 
-    pub(super) fn output_busy(&self, d: &Endpoint) -> bool {
-        self.live
+    pub(super) fn output_busy(&self, device: &Endpoint) -> bool {
+        self.live.as_ref().is_none_or(|session| {
+            !session.wdm || session.warm.iter().any(|output| output.matches(device))
+        }) || self
+            .finalizing
             .as_ref()
-            .is_none_or(|l| !l.wdm || l.warm.iter().any(|w| w.matches(d)))
-            || self
-                .finalizing
-                .as_ref()
-                .is_some_and(|f| f.warm.iter().any(|w| w.matches(d)))
+            .is_some_and(|pending| pending.warm.iter().any(|output| output.matches(device)))
     }
 }
 
 unsafe fn finish_timer(win: HWND) -> bool {
-    app(|a| a.finalizing.is_some()) || SetTimer(Some(win), FINISH_TIMER, 40, None) != 0
+    app(|model| model.finalizing.is_some())
+        || SetTimer(Some(win), FINISH_TIMER, FINALIZER_POLL_MS, None) != 0
 }
 
 // The worker owns the file and queued blocks. Keep it outside Live so a
 // device restart can proceed while the old file is still being flushed.
-pub unsafe fn stop_record(win: HWND, l: &mut Live) -> Result<(), String> {
-    let Some(mut job) = l.jobs[0].take() else {
+pub unsafe fn stop_record(win: HWND, session: &mut Live) -> Result<(), String> {
+    let Some(mut job) = session.jobs[live::RECORDING_JOB].take() else {
         return Ok(());
     };
-    l.stream().stop_record();
+    session.stream().stop_record();
     job.request_stop();
     if !finish_timer(win) {
         // Never abandon a recording if Windows cannot allocate a timer.
         return complete(&mut job);
     }
-    app(|a| a.finalizing.get_or_insert_with(Default::default).job = Some(job));
+    app(|model| model.finalizing.get_or_insert_with(Default::default).job = Some(job));
     let _ = InvalidateRect(Some(win), None, false);
     Ok(())
 }
@@ -94,12 +98,12 @@ pub unsafe fn stop_outputs(win: HWND, mut outputs: Vec<KeepOpen>, rollback: Opti
     if outputs.is_empty() {
         return;
     }
-    for w in &outputs {
-        w.request_stop();
+    for output in &outputs {
+        output.request_stop();
     }
     if finish_timer(win) {
-        app(|a| {
-            let tasks = a.finalizing.get_or_insert_with(Default::default);
+        app(|model| {
+            let tasks = model.finalizing.get_or_insert_with(Default::default);
             tasks.warm.append(&mut outputs);
             if rollback.is_some() {
                 debug_assert!(tasks.rollback.is_none());
@@ -108,35 +112,37 @@ pub unsafe fn stop_outputs(win: HWND, mut outputs: Vec<KeepOpen>, rollback: Opti
         });
     } else {
         // A failed timer must not detach a worker or lose its COM cleanup.
-        for mut w in outputs {
-            if let Err(e) = w.close() {
-                alert(win, &format!("WASAPI · {} · {e}", w.name));
+        for mut output in outputs {
+            if let Err(e) = output.close() {
+                alert(win, &format!("WASAPI · {} · {e}", output.name));
             }
         }
     }
 }
 
 fn poll_outputs(outputs: &mut Vec<KeepOpen>, mut report: impl FnMut(&str, Result<(), String>)) {
-    outputs.retain_mut(|w| match w.poll() {
+    outputs.retain_mut(|output| match output.poll() {
         None => {
             // A retry is only successful once WASAPI has actually started.
-            if !w.starting() && !w.stopping() {
-                report(w.id(), Ok(()));
+            if !output.starting() && !output.stopping() {
+                report(output.id(), Ok(()));
             }
             true
         }
         Some(result) => {
             if let Err(e) = result {
-                report(w.id(), Err(format!("WASAPI · {} · {e}", w.name)));
+                report(output.id(), Err(format!("WASAPI · {} · {e}", output.name)));
             }
             false
         }
     });
 }
 
-pub fn poll_warm(a: &mut App) {
-    if let Some(l) = &mut a.live {
-        poll_outputs(&mut l.warm, |id, result| l.warnings.observe(id, result));
+pub fn poll_warm(model: &mut App) {
+    if let Some(session) = &mut model.live {
+        poll_outputs(&mut session.warm, |id, result| {
+            session.warnings.observe(id, result)
+        });
     }
 }
 
@@ -160,7 +166,7 @@ impl Finalizing {
         // dispatch a second tick and destroy the owner window underneath us.
         if self.closing
             && (self.job.as_ref().is_some_and(|job| !job.is_finished())
-                || self.warm.iter().any(|w| !w.is_finished()))
+                || self.warm.iter().any(|output| !output.is_finished()))
         {
             return None;
         }
@@ -187,10 +193,10 @@ impl Finalizing {
 fn collect_finished() -> Option<Completed> {
     STATE.with(|slot| {
         let mut state = slot.try_borrow_mut().ok()?;
-        let a = state.as_mut()?;
-        let completed = a.finalizing.as_mut()?.poll(a.switching)?;
+        let model = state.as_mut()?;
+        let completed = model.finalizing.as_mut()?.poll(model.switching)?;
         if completed.done {
-            a.finalizing = None;
+            model.finalizing = None;
         }
         Some(completed)
     })
@@ -213,10 +219,10 @@ pub unsafe fn poll_finalizers(win: HWND) {
     let redraw = job.is_some() || rollback.is_some() || !errors.is_empty();
     if rollback.is_some() {
         // A COM call may pump window messages. Never borrow STATE across it.
-        let busy = app(|a| std::mem::replace(&mut a.switching, true));
+        let busy = app(|model| std::mem::replace(&mut model.switching, true));
         drop(rollback);
         if busy {
-            app(|a| a.switching = true);
+            app(|model| model.switching = true);
         } else {
             app(App::finish_switch);
         }
@@ -228,7 +234,7 @@ pub unsafe fn poll_finalizers(win: HWND) {
     }
     if !errors.is_empty() {
         let message = errors.join("\n");
-        app(|a| a.note = message.clone());
+        app(|model| model.note = message.clone());
         if closing {
             alert(win, &message);
         }
@@ -240,22 +246,27 @@ pub unsafe fn poll_finalizers(win: HWND) {
     }
 }
 
-pub fn finish(l: &mut Live, i: usize) -> Result<(), String> {
-    debug_assert_ne!(i, 0);
-    let Some(mut job) = l.jobs[i].take() else {
+pub fn finish(session: &mut Live, job_index: usize) -> Result<(), String> {
+    debug_assert_ne!(job_index, live::RECORDING_JOB);
+    let Some(mut job) = session.jobs[job_index].take() else {
         return Ok(());
     };
     job.request_stop();
-    if i >= 3 {
-        for other in l.jobs[3..].iter().flatten() {
+    // NETWORK 2 shares one secondary graph across both directions.
+    if job_index >= live::NETWORK2_IN_JOB {
+        for other in session.jobs[live::NETWORK2_IN_JOB..].iter().flatten() {
             other.request_stop()
         }
-        l.stream().secondary(None).map_err(|e| format!("{e:?}"))?
+        session
+            .stream()
+            .secondary(None)
+            .map_err(|e| format!("{e:?}"))?
     } else {
-        l.stream().stop_net(i == 1)
+        session.stream().stop_net(job_index == live::NETWORK_IN_JOB)
     }
     complete(&mut job)
 }
+
 fn complete(job: &mut Job) -> Result<(), String> {
     let result = job.finish().map_err(|e| e.to_string());
     let lost = job.lost();
@@ -299,9 +310,9 @@ fn nested_ticks_wait_for_switching_unless_closing() {
 
 #[test]
 fn non_recording_cleanup_does_not_claim_the_recorder() {
-    let mut a = App::new();
-    a.finalizing = Some(Finalizing::default());
-    assert_eq!(recording(&a), Recording::Idle);
-    assert!(!a.saving_flac());
-    assert!(!a.restoring_audio());
+    let mut model = App::new();
+    model.finalizing = Some(Finalizing::default());
+    assert_eq!(recording(&model), Recording::Idle);
+    assert!(!model.saving_flac());
+    assert!(!model.restoring_audio());
 }

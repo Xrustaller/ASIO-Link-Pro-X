@@ -44,13 +44,13 @@ pub(crate) fn install_test_rack(
     frames: usize,
     input: [f32; 2],
 ) -> TestRack {
-    let mut cfg = Config {
+    let mut config = Config {
         routes,
         ..Config::default()
     };
-    cfg.inputs[0] = Some(endpoint("source", 2));
-    cfg.outputs[0] = Some(endpoint("sink", 2));
-    let rack = Rack::prepare(&cfg, Devices::default(), frames, |e, access| {
+    config.inputs[0] = Some(endpoint("source", 2));
+    config.outputs[0] = Some(endpoint("sink", 2));
+    let rack = Rack::prepare(&config, Devices::default(), frames, |e, access| {
         let mut port = Port::new(e, access, RATE, frames);
         let shared = Arc::get_mut(&mut port.shared).unwrap();
         shared.queue.base = frames;
@@ -95,8 +95,8 @@ fn route(group: u32, bank: u8, row: u8, column: u8, level: i32) -> Route {
     }
 }
 
-fn rack(cfg: &Config) -> Box<Rack> {
-    Rack::prepare(cfg, Devices::default(), FRAMES, |e, access| {
+fn rack(config: &Config) -> Box<Rack> {
+    Rack::prepare(config, Devices::default(), FRAMES, |e, access| {
         Ok(Arc::new(Port::new(e, access, RATE, FRAMES)))
     })
     .unwrap()
@@ -129,10 +129,14 @@ fn callback_peaks_match_pcm_across_mono_stereo_and_unaligned_blocks() {
                 port.send(&samples, &mut outgoing);
                 port.receive(&mut actual, &mut incoming);
                 for (i, (&x, &y)) in samples.iter().zip(&actual).enumerate() {
-                    let ch = i / frames;
-                    let expected = if ch < channels { finite(x as f32) } else { 0. };
+                    let channel = i / frames;
+                    let expected = if channel < channels {
+                        finite(x as f32)
+                    } else {
+                        0.
+                    };
                     assert_eq!(y.to_bits(), f64::from(expected).to_bits());
-                    held[ch] = f32::max(held[ch], expected.abs());
+                    held[channel] = f32::max(held[channel], expected.abs());
                 }
                 assert_eq!(incoming, held);
                 assert_eq!(outgoing, held);
@@ -143,17 +147,17 @@ fn callback_peaks_match_pcm_across_mono_stereo_and_unaligned_blocks() {
 
 #[test]
 fn direct_monitor_and_daw_return_mix_across_different_device_rates() {
-    let mut cfg = Config::default();
-    cfg.inputs[2] = Some(endpoint("microphone", 2));
-    cfg.outputs[3] = Some(endpoint("headphones", 2));
-    cfg.routes = vec![
+    let mut config = Config::default();
+    config.inputs[2] = Some(endpoint("microphone", 2));
+    config.outputs[3] = Some(endpoint("headphones", 2));
+    config.routes = vec![
         route(WINDOWS_IN, 0, 4, 63, 128),
         route(WINDOWS_IN, 1, 5, 0, 256),
         route(WINDOWS_OUT, 0, 6, 63, 256),
         route(WINDOWS_OUT, 1, 6, 0, 256),
         route(WINDOWS_OUT, 1, 7, 0, 256),
     ];
-    let mut rack = rack(&cfg);
+    let mut rack = rack(&config);
     let devices = rack.devices.clone();
     let mut mic = Stream::new(&devices.inputs[2].as_ref().unwrap().shared, true);
     let mut sink = Stream::new(&devices.outputs[3].as_ref().unwrap().shared, false);
@@ -204,17 +208,20 @@ fn delayed_stereo_impulses_cross_44100_and_48000_once_at_each_asio_block_size() 
     const PERIOD: usize = 441; // 10 ms at the two Windows endpoints.
     const FIRST: usize = 100 * PERIOD - 1;
     const GAP: usize = 43;
-    let mut cfg = Config::default();
-    cfg.inputs[0] = Some(endpoint("mic", 2));
-    cfg.outputs[0] = Some(endpoint("headphones", 2));
+    let mut config = Config::default();
+    config.inputs[0] = Some(endpoint("mic", 2));
+    config.outputs[0] = Some(endpoint("headphones", 2));
     for channel in [0, 1] {
-        cfg.routes.push(route(WINDOWS_IN, 0, channel, channel, 256));
-        cfg.routes
+        config
+            .routes
+            .push(route(WINDOWS_IN, 0, channel, channel, 256));
+        config
+            .routes
             .push(route(WINDOWS_OUT, 0, channel, channel, 256));
     }
 
     for frames in [64, 128, 256, 512] {
-        let mut rack = Rack::prepare(&cfg, Devices::default(), frames, |e, access| {
+        let mut rack = Rack::prepare(&config, Devices::default(), frames, |e, access| {
             Ok(Arc::new(Port::new(e, access, RATE, frames)))
         })
         .unwrap()
@@ -287,21 +294,21 @@ fn delayed_stereo_impulses_cross_44100_and_48000_once_at_each_asio_block_size() 
 #[test]
 fn sparse_ports_never_send_leftover_scratch_or_replay_a_missing_input() {
     for mask in 1..1 << SLOTS {
-        let mut cfg = Config::default();
+        let mut config = Config::default();
         for i in 0..SLOTS {
             if mask & (1 << i) == 0 {
                 continue;
             }
-            cfg.inputs[i] = Some(endpoint(&format!("in{i}"), 2));
-            cfg.outputs[i] = Some(endpoint(&format!("out{i}"), 2));
+            config.inputs[i] = Some(endpoint(&format!("in{i}"), 2));
+            config.outputs[i] = Some(endpoint(&format!("out{i}"), 2));
             let left = (2 * i) as u8;
-            cfg.routes.extend([
+            config.routes.extend([
                 route(WINDOWS_IN, 0, left, left, 256),
                 route(WINDOWS_OUT, 0, left, left, 256),
                 route(WINDOWS_OUT, 1, left, left, 128),
             ]);
         }
-        let mut rack = rack(&cfg);
+        let mut rack = rack(&config);
         let devices = rack.devices.clone();
         for p in devices.inputs.iter().flatten() {
             p.shared.set_online(true);
@@ -353,18 +360,20 @@ fn sparse_ports_never_send_leftover_scratch_or_replay_a_missing_input() {
 
 #[test]
 fn every_slot_is_independent_and_missing_banks_are_skipped() {
-    let mut cfg = Config::default();
+    let mut config = Config::default();
     for i in 0..SLOTS {
-        cfg.inputs[i] = Some(endpoint(&format!("mic{i}"), 1));
-        cfg.outputs[i] = Some(endpoint(&format!("sink{i}"), 1));
+        config.inputs[i] = Some(endpoint(&format!("mic{i}"), 1));
+        config.outputs[i] = Some(endpoint(&format!("sink{i}"), 1));
         for bank in [0, 1] {
-            cfg.routes
+            config
+                .routes
                 .push(route(WINDOWS_IN, bank, 2 * i as u8, 63 - i as u8, 256));
-            cfg.routes
+            config
+                .routes
                 .push(route(WINDOWS_OUT, bank, 2 * i as u8, 63 - i as u8, 256));
         }
     }
-    let mut rack = rack(&cfg);
+    let mut rack = rack(&config);
     for i in 0..SLOTS {
         let mic = &rack.devices.inputs[i].as_ref().unwrap().shared;
         mic.set_online(true);
@@ -498,21 +507,21 @@ fn reopen_discards_queued_sound_and_filter_tail_before_a_mono_stream() {
 
 #[test]
 fn route_edits_and_renames_keep_workers_and_queued_frames() {
-    let mut cfg = Config::default();
-    cfg.inputs[0] = Some(endpoint("A", 2));
-    let mut first = rack(&cfg);
+    let mut config = Config::default();
+    config.inputs[0] = Some(endpoint("A", 2));
+    let mut first = rack(&config);
     let device = first.devices.inputs[0].as_ref().unwrap().clone();
     device.shared.set_online(true);
-    let q = &device.shared.queue;
-    q.push(q.base, |_| [0.25, 0.5]);
+    let queue = &device.shared.queue;
+    queue.push(queue.base, |_| [0.25, 0.5]);
     let mut host = [0.; FRAMES];
     first.receive(&mut host, &mut []);
     assert_eq!(host, [0.; FRAMES]); // No automatic routes.
     let sessions = first.devices.sessions();
     assert_ne!(sessions[0][0], 0);
-    cfg.inputs[0].as_mut().unwrap().name = "renamed".into();
-    cfg.routes.push(route(WINDOWS_IN, 0, 1, 0, 256));
-    let mut second = Rack::prepare(&cfg, first.devices.clone(), FRAMES, |_, _| panic!())
+    config.inputs[0].as_mut().unwrap().name = "renamed".into();
+    config.routes.push(route(WINDOWS_IN, 0, 1, 0, 256));
+    let mut second = Rack::prepare(&config, first.devices.clone(), FRAMES, |_, _| panic!())
         .unwrap()
         .unwrap();
     assert_eq!(second.devices.sessions(), sessions);
@@ -534,19 +543,19 @@ fn route_edits_and_renames_keep_workers_and_queued_frames() {
 
 #[test]
 fn change_access_only_reopens_the_selected_output_and_never_reuses_its_queue() {
-    let mut cfg = Config::default();
-    cfg.inputs[0] = Some(endpoint("mic", 1));
-    cfg.outputs[0] = Some(endpoint("headphones", 2));
-    cfg.outputs[1] = Some(endpoint("vr", 2));
-    cfg.routes.push(route(WINDOWS_OUT, 1, 2, 30, 256));
-    cfg.routes.push(route(WINDOWS_OUT, 1, 3, 31, 256));
-    let mut before = rack(&cfg);
+    let mut config = Config::default();
+    config.inputs[0] = Some(endpoint("mic", 1));
+    config.outputs[0] = Some(endpoint("headphones", 2));
+    config.outputs[1] = Some(endpoint("vr", 2));
+    config.routes.push(route(WINDOWS_OUT, 1, 2, 30, 256));
+    config.routes.push(route(WINDOWS_OUT, 1, 3, 31, 256));
+    let mut before = rack(&config);
     for mode in [Access::Exclusive, Access::Shared] {
         let vr = before.devices.outputs[1].as_ref().unwrap();
-        let q = &vr.shared.queue;
-        assert!(q.push(q.base, |_| [0.75; 2]));
-        cfg.exclusive_outputs[1] = mode == Access::Exclusive;
-        let mut after = Rack::prepare(&cfg, before.devices.clone(), FRAMES, |e, access| {
+        let queue = &vr.shared.queue;
+        assert!(queue.push(queue.base, |_| [0.75; 2]));
+        config.exclusive_outputs[1] = mode == Access::Exclusive;
+        let mut after = Rack::prepare(&config, before.devices.clone(), FRAMES, |e, access| {
             assert_eq!(e.id, "vr");
             assert_eq!(access, mode);
             Ok(Arc::new(Port::new(e, access, RATE, FRAMES)))
@@ -580,7 +589,7 @@ fn change_access_only_reopens_the_selected_output_and_never_reuses_its_queue() {
                 assert_eq!(frame, [0.125, -0.5]);
             }
         }));
-        before = Rack::prepare(&cfg, after.devices.clone(), FRAMES, |_, _| panic!())
+        before = Rack::prepare(&config, after.devices.clone(), FRAMES, |_, _| panic!())
             .unwrap()
             .unwrap();
     }
@@ -600,16 +609,16 @@ fn rejected_graph_releases_pending_worker_without_opening_a_device() {
 
 #[test]
 fn exclusive_mode_requires_an_output_before_any_worker_is_created() {
-    let mut cfg = Config::default();
-    cfg.inputs[2] = Some(endpoint("mic", 2));
-    cfg.exclusive_outputs[2] = true;
-    assert!(Rack::prepare(&cfg, Devices::default(), FRAMES, |_, _| panic!()).is_err());
+    let mut config = Config::default();
+    config.inputs[2] = Some(endpoint("mic", 2));
+    config.exclusive_outputs[2] = true;
+    assert!(Rack::prepare(&config, Devices::default(), FRAMES, |_, _| panic!()).is_err());
 }
 
 #[test]
 fn invalid_device_or_route_is_rejected_before_starting_any_worker() {
-    let mut cfg = Config::default();
-    cfg.inputs[0] = Some(endpoint("mono", 1));
+    let mut config = Config::default();
+    config.inputs[0] = Some(endpoint("mono", 1));
     for r in [
         route(WINDOWS_IN, 0, 1, 0, 256),
         route(WINDOWS_IN, 0, 8, 0, 256),
@@ -620,74 +629,74 @@ fn invalid_device_or_route_is_rejected_before_starting_any_worker() {
         route(WINDOWS_OUT, 0, 0, 0, 256),
         route(10, 0, 0, 0, 256),
     ] {
-        cfg.routes = vec![r];
-        assert!(Rack::prepare(&cfg, Devices::default(), FRAMES, |_, _| panic!()).is_err());
+        config.routes = vec![r];
+        assert!(Rack::prepare(&config, Devices::default(), FRAMES, |_, _| panic!()).is_err());
     }
-    cfg.routes.clear();
+    config.routes.clear();
     for e in [
         endpoint("mono", 1),
         endpoint("A", 0),
         endpoint("A", 3),
         endpoint("", 1),
     ] {
-        cfg.inputs[1] = Some(e);
-        assert!(cfg.validate().is_err());
+        config.inputs[1] = Some(e);
+        assert!(config.validate().is_err());
     }
 }
 
 #[test]
 fn queue_overflow_and_starvation_reprime_without_corrupting_stereo() {
-    let q = Queue::new(48000, FRAMES);
-    assert!(!q.push(usize::MAX, |_| panic!()));
-    assert!(q.push(q.base, |i| [i as f32, -(i as f32)]));
-    assert!(q.pop(q.base, |i, p| assert_eq!(p, [i as f32, -(i as f32)])));
-    assert!(!q.pop(FRAMES, |_, _| panic!()));
-    assert!(!q.primed());
-    assert_eq!(q.drops.load(Relaxed), 2);
-    assert!(q.push(FRAMES, |_| [1., 1.]));
-    assert!(!q.pop(FRAMES, |_, _| panic!()));
-    q.reset();
-    assert_eq!(q.fill(), 0);
+    let queue = Queue::new(48000, FRAMES);
+    assert!(!queue.push(usize::MAX, |_| panic!()));
+    assert!(queue.push(queue.base, |i| [i as f32, -(i as f32)]));
+    assert!(queue.pop(queue.base, |i, p| assert_eq!(p, [i as f32, -(i as f32)])));
+    assert!(!queue.pop(FRAMES, |_, _| panic!()));
+    assert!(!queue.primed());
+    assert_eq!(queue.drops.load(Relaxed), 2);
+    assert!(queue.push(FRAMES, |_| [1., 1.]));
+    assert!(!queue.pop(FRAMES, |_, _| panic!()));
+    queue.reset();
+    assert_eq!(queue.fill(), 0);
 }
 
 #[test]
 fn overflow_replaces_stale_audio_and_invalidates_an_inflight_read() {
-    let q = Queue::new(RATE, 64);
-    assert!(q.push(q.base, |_| [0.; 2]));
-    assert!(q.pop(q.base, |_, _| {}));
-    assert!(q.primed());
-    assert!(q.push(q.capacity(), |_| [-1., -1.]));
+    let queue = Queue::new(RATE, 64);
+    assert!(queue.push(queue.base, |_| [0.; 2]));
+    assert!(queue.pop(queue.base, |_, _| {}));
+    assert!(queue.primed());
+    assert!(queue.push(queue.capacity(), |_| [-1., -1.]));
     // Interleave a producer overflow exactly between the first sample
     // read and the consumer trying to publish its old cursor.
-    assert!(!q.pop(64, |i, _| {
+    assert!(!queue.pop(64, |i, _| {
         if i == 0 {
-            assert!(q.push(64, |_| [0.25, 0.5]));
+            assert!(queue.push(64, |_| [0.25, 0.5]));
         }
     }));
-    assert_eq!(q.fill(), 64);
-    assert!(!q.primed());
-    assert!(!q.pop(64, |_, _| panic!()));
-    assert!(q.push(q.base - 64, |_| [0.75, 1.]));
-    assert!(q.pop(q.base, |i, pair| {
+    assert_eq!(queue.fill(), 64);
+    assert!(!queue.primed());
+    assert!(!queue.pop(64, |_, _| panic!()));
+    assert!(queue.push(queue.base - 64, |_| [0.75, 1.]));
+    assert!(queue.pop(queue.base, |i, pair| {
         assert_eq!(pair, if i < 64 { [0.25, 0.5] } else { [0.75, 1.] });
     }));
-    assert_eq!(q.drops.load(Relaxed), 1);
+    assert_eq!(queue.drops.load(Relaxed), 1);
 }
 
 #[test]
 fn reconnect_during_overflow_cannot_publish_the_old_packet() {
-    let q = Queue::new(RATE, 64);
-    assert!(q.push(q.capacity(), |_| [-1.; 2]));
-    assert!(!q.push(q.base, |i| {
+    let queue = Queue::new(RATE, 64);
+    assert!(queue.push(queue.capacity(), |_| [-1.; 2]));
+    assert!(!queue.push(queue.base, |i| {
         if i == 0 {
-            q.reset();
+            queue.reset();
         }
         [0.875; 2]
     }));
-    assert_eq!(q.fill(), 0);
-    assert!(!q.primed());
-    assert!(q.push(q.base, |_| [0.125; 2]));
-    assert!(q.pop(q.base, |_, pair| assert_eq!(pair, [0.125; 2])));
+    assert_eq!(queue.fill(), 0);
+    assert!(!queue.primed());
+    assert!(queue.push(queue.base, |_| [0.125; 2]));
+    assert!(queue.pop(queue.base, |_, pair| assert_eq!(pair, [0.125; 2])));
 }
 
 #[test]
@@ -717,16 +726,16 @@ fn hour_with_four_capture_and_four_playback_devices() {
     // channels carry different signed DC levels so a swap or a dropout
     // anywhere in the middle of a packet is observable.
     let rates = [44100, 48000, 32000, 48000];
-    let mut cfg = Config::default();
+    let mut config = Config::default();
     for i in 0..SLOTS {
-        cfg.inputs[i] = Some(endpoint(&format!("in{i}"), 2));
-        cfg.outputs[i] = Some(endpoint(&format!("out{i}"), 2));
+        config.inputs[i] = Some(endpoint(&format!("in{i}"), 2));
+        config.outputs[i] = Some(endpoint(&format!("out{i}"), 2));
         for ch in [2 * i as u8, 2 * i as u8 + 1] {
-            cfg.routes.push(route(WINDOWS_IN, 0, ch, ch, 256));
-            cfg.routes.push(route(WINDOWS_OUT, 0, ch, ch, 256));
+            config.routes.push(route(WINDOWS_IN, 0, ch, ch, 256));
+            config.routes.push(route(WINDOWS_OUT, 0, ch, ch, 256));
         }
     }
-    let mut rack = rack(&cfg);
+    let mut rack = rack(&config);
     let devices = rack.devices.clone();
     let mut sources = devices
         .inputs
@@ -758,13 +767,13 @@ fn hour_with_four_capture_and_four_playback_devices() {
         }
     };
     let mut host = [0.; FRAMES * 2 * SLOTS];
-    let mut out = [0.; 2 * (FRAMES + 1)];
+    let mut output = [0.; 2 * (FRAMES + 1)];
     let mut max_fill = [0; 2 * SLOTS];
     let mut callback = Duration::ZERO;
     for packet in 0..360_000 {
         for i in 0..SLOTS {
-            let n = period(sources[i].rate, packet, i);
-            sources[i].capture(&input[i][..n]).unwrap();
+            let packet_samples = period(sources[i].rate, packet, i);
+            sources[i].capture(&input[i][..packet_samples]).unwrap();
         }
         host.fill(0.);
         let start = std::time::Instant::now();
@@ -772,11 +781,11 @@ fn hour_with_four_capture_and_four_playback_devices() {
         rack.send(&host, &[]);
         callback += start.elapsed();
         for i in 0..SLOTS {
-            let n = period(sinks[i].rate, packet, i + SLOTS);
-            sinks[i].render(&mut out[..n]).unwrap();
+            let packet_samples = period(sinks[i].rate, packet, i + SLOTS);
+            sinks[i].render(&mut output[..packet_samples]).unwrap();
             if packet > 50 {
                 assert!(
-                    out[..n]
+                    output[..packet_samples]
                         .iter()
                         .zip(&input[i])
                         .all(|(a, b)| (a - b).abs() < 0.001),
@@ -792,7 +801,7 @@ fn hour_with_four_capture_and_four_playback_devices() {
     for port in status.inputs.iter().chain(&status.outputs) {
         assert_eq!(port.drops, 0);
     }
-    assert!(max_fill.iter().all(|&n| n < 4 * FRAMES));
+    assert!(max_fill.iter().all(|&fill| fill < 4 * FRAMES));
     println!(
         "360000 blocks, max queued frames {max_fill:?}, mix {:.2} us/block",
         callback.as_secs_f64() * 1e6 / 360000.
@@ -813,19 +822,33 @@ fn independent_device_clocks_stabilize_capture_and_render_queues() {
     // Both endpoints run about 1042 ppm faster than ASIO for 25 seconds.
     // Without correction the sink runs dry and capture gains 1250 frames.
     for i in 0..2500 {
-        let n = FRAMES + i % 2;
-        capture.capture(&input[..n]).unwrap();
+        let packet_frames = FRAMES + i % 2;
+        capture.capture(&input[..packet_frames]).unwrap();
         source.receive(&mut lane, &mut [0.; 2]);
         sink.send(&lane, &mut [0.; 2]);
-        render.render(&mut samples[..n]).unwrap();
+        render.render(&mut samples[..packet_frames]).unwrap();
         if i >= 2000 {
-            assert!(samples[..n].iter().all(|v| (v - 0.125).abs() < 0.001));
+            assert!(samples[..packet_frames]
+                .iter()
+                .all(|v| (v - 0.125).abs() < 0.001));
         }
     }
-    assert!(capture.error > 0.0005, "{}", capture.error);
-    assert!(render.error < -0.0005, "{}", render.error);
-    for q in [&source.shared.queue, &sink.shared.queue] {
-        assert_eq!(q.drops.load(Relaxed), 0);
-        assert!(q.fill().abs_diff(q.base - FRAMES) < FRAMES, "{}", q.fill());
+    assert!(
+        capture.smoothed_skew_secs > 0.0005,
+        "{}",
+        capture.smoothed_skew_secs
+    );
+    assert!(
+        render.smoothed_skew_secs < -0.0005,
+        "{}",
+        render.smoothed_skew_secs
+    );
+    for queue in [&source.shared.queue, &sink.shared.queue] {
+        assert_eq!(queue.drops.load(Relaxed), 0);
+        assert!(
+            queue.fill().abs_diff(queue.base - FRAMES) < FRAMES,
+            "{}",
+            queue.fill()
+        );
     }
 }

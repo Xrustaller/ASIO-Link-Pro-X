@@ -1,7 +1,10 @@
 //! Optional Windows devices. Device activation, conversion and reconnects all
 //! run off the ASIO thread. Only planar mixing and bounded queue I/O happen here.
 use crate::{Standalone, GRAPH};
-use asio_link_core::{matrix::Matrix, oas::Route};
+use asio_link_core::{
+    matrix::Matrix,
+    oas::{Route, UNITY},
+};
 use std::sync::Arc;
 
 mod io;
@@ -83,16 +86,16 @@ impl Config {
                 }
             }
         }
-        if self.routes.iter().any(|r| {
-            let slots = match r.group {
+        if self.routes.iter().any(|route| {
+            let slots = match route.group {
                 WINDOWS_IN => &self.inputs,
                 WINDOWS_OUT => &self.outputs,
                 _ => return true,
             };
-            let row = usize::from(r.row);
-            r.bank > 1
-                || r.column >= 64
-                || !(0..=256).contains(&r.level)
+            let row = usize::from(route.row);
+            route.bank > 1
+                || route.column >= 64
+                || !(0..=UNITY).contains(&route.level)
                 || slots
                     .get(row / 2)
                     .and_then(Option::as_ref)
@@ -107,15 +110,19 @@ impl Config {
         let routes = self
             .routes
             .iter()
-            .filter(|r| r.group == group && r.bank == bank && r.level > 0)
-            .map(|r| {
-                let (device, host) = (r.row as usize, r.column as usize);
-                let (src, dst) = if group == WINDOWS_IN {
+            .filter(|route| route.group == group && route.bank == bank && route.level > 0)
+            .map(|route| {
+                let (device, host) = (route.row as usize, route.column as usize);
+                let (source, destination) = if group == WINDOWS_IN {
                     (device, host)
                 } else {
                     (host, device)
                 };
-                (src, dst, r.level as f64 / 256.)
+                (
+                    source,
+                    destination,
+                    f64::from(route.level) / f64::from(UNITY),
+                )
             })
             .collect();
         Matrix::new(routes)
@@ -135,25 +142,35 @@ pub(crate) struct Rack {
 
 impl Rack {
     fn prepare(
-        cfg: &Config,
+        config: &Config,
         previous: Devices,
         frames: usize,
         mut connect: impl FnMut(&Endpoint, Access) -> Result<Arc<Port>, String>,
     ) -> Result<Option<Box<Self>>, String> {
-        cfg.validate()?;
-        if cfg.inputs.iter().chain(&cfg.outputs).all(Option::is_none) {
+        config.validate()?;
+        if config
+            .inputs
+            .iter()
+            .chain(&config.outputs)
+            .all(Option::is_none)
+        {
             return Ok(None);
         }
         let mut devices = Devices::default();
         for (input, slots, current, next) in [
-            (true, &cfg.inputs, &previous.inputs, &mut devices.inputs),
-            (false, &cfg.outputs, &previous.outputs, &mut devices.outputs),
+            (true, &config.inputs, &previous.inputs, &mut devices.inputs),
+            (
+                false,
+                &config.outputs,
+                &previous.outputs,
+                &mut devices.outputs,
+            ),
         ] {
             for (i, (slot, endpoint)) in next.iter_mut().zip(slots).enumerate() {
                 let Some(endpoint) = endpoint else { continue };
                 let access = if input {
                     Access::Capture
-                } else if cfg.exclusive_outputs[i] {
+                } else if config.exclusive_outputs[i] {
                     Access::Exclusive
                 } else {
                     Access::Shared
@@ -179,10 +196,10 @@ impl Rack {
             .map_or(0, |i| i + 1);
         Ok(Some(Box::new(Self {
             devices,
-            to_input: cfg.matrix(WINDOWS_IN, 0)?,
-            to_output: cfg.matrix(WINDOWS_IN, 1)?,
-            from_input: cfg.matrix(WINDOWS_OUT, 0)?,
-            from_output: cfg.matrix(WINDOWS_OUT, 1)?,
+            to_input: config.matrix(WINDOWS_IN, 0)?,
+            to_output: config.matrix(WINDOWS_IN, 1)?,
+            from_input: config.matrix(WINDOWS_OUT, 0)?,
+            from_output: config.matrix(WINDOWS_OUT, 1)?,
             frames,
             output_samples: first * pair..end * pair,
             scratch: vec![0.; CHANNELS * frames],
@@ -190,11 +207,11 @@ impl Rack {
     }
 
     pub(crate) fn receive(&mut self, host: &mut [f64], output: &mut [f64]) {
-        let f = self.frames;
+        let frames = self.frames;
         if self.devices.inputs.iter().all(Option::is_none) {
             return;
         }
-        for (slot, lane) in self.scratch.chunks_exact_mut(2 * f).enumerate() {
+        for (slot, lane) in self.scratch.chunks_exact_mut(2 * frames).enumerate() {
             if let Some(port) = &self.devices.inputs[slot] {
                 let mut peaks = [0.; 2];
                 let session = port.receive(lane, &mut peaks);
@@ -203,20 +220,22 @@ impl Rack {
         }
         // Config validation disallows routes from missing ports. Every
         // selected input overwrites both lanes, including on an underrun.
-        let _ = self.to_input.accumulate(f, &self.scratch, host);
-        let _ = self.to_output.accumulate(f, &self.scratch, output);
+        let _ = self.to_input.accumulate(frames, &self.scratch, host);
+        let _ = self.to_output.accumulate(frames, &self.scratch, output);
     }
 
     pub(crate) fn send(&mut self, host: &[f64], output: &[f64]) {
-        let f = self.frames;
+        let frames = self.frames;
         if self.output_samples.is_empty() {
             return;
         }
         // Clear all selected outputs together, including any without a route.
         self.scratch[self.output_samples.clone()].fill(0.);
-        let _ = self.from_input.accumulate(f, host, &mut self.scratch);
-        let _ = self.from_output.accumulate(f, output, &mut self.scratch);
-        for (slot, lane) in self.scratch.chunks_exact(2 * f).enumerate() {
+        let _ = self.from_input.accumulate(frames, host, &mut self.scratch);
+        let _ = self
+            .from_output
+            .accumulate(frames, output, &mut self.scratch);
+        for (slot, lane) in self.scratch.chunks_exact(2 * frames).enumerate() {
             if let Some(port) = &self.devices.outputs[slot] {
                 let mut peaks = [0.; 2];
                 let session = port.send(lane, &mut peaks);
@@ -256,7 +275,9 @@ impl Devices {
     }
 
     fn from_rack(rack: &Option<Box<Rack>>) -> Self {
-        rack.as_ref().map(|r| r.devices.clone()).unwrap_or_default()
+        rack.as_ref()
+            .map(|rack| rack.devices.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -264,14 +285,14 @@ fn routing_error(e: crate::Error) -> String {
     local_format!(FMT_ROUTING_ERROR, e = e)
 }
 
-fn with_client<T>(f: impl FnOnce(&mut crate::bridge::Client) -> T) -> Result<T, String> {
+fn with_client<T>(action: impl FnOnce(&mut crate::bridge::Client) -> T) -> Result<T, String> {
     for attempt in 0..=20 {
         match GRAPH.try_lock() {
             Ok(mut graph) => {
                 return graph
                     .as_mut()
                     .and_then(|g| g.client.as_mut())
-                    .map(f)
+                    .map(action)
                     .ok_or_else(|| routing_error(crate::Error::Init))
             }
             Err(std::sync::TryLockError::WouldBlock) if attempt < 20 => {
@@ -286,12 +307,12 @@ fn with_client<T>(f: impl FnOnce(&mut crate::bridge::Client) -> T) -> Result<T, 
 impl Standalone {
     /// Control thread only. Keep the existing graph active while creating
     /// workers. On failure it retains its previous devices and routes.
-    fn prepare_windows(&self, cfg: &Config) -> Result<Option<Box<Rack>>, String> {
+    fn prepare_windows(&self, config: &Config) -> Result<Option<Box<Rack>>, String> {
         let previous = self.windows_monitor.borrow().clone();
         let rate = self.rate().round() as u32;
         let frames = self.frames() as usize;
-        Rack::prepare(cfg, previous, frames, |e, access| {
-            Port::connect(e, access, rate, frames)
+        Rack::prepare(config, previous, frames, |endpoint, access| {
+            Port::connect(endpoint, access, rate, frames)
         })
     }
 
@@ -303,8 +324,8 @@ impl Standalone {
         }
     }
 
-    pub fn set_windows(&self, cfg: &Config) -> Result<(), String> {
-        let next = self.prepare_windows(cfg)?;
+    pub fn set_windows(&self, config: &Config) -> Result<(), String> {
+        let next = self.prepare_windows(config)?;
         let devices = Devices::from_rack(&next);
         let old = with_client(|client| std::mem::replace(&mut client.windows, next))?;
         drop(old);

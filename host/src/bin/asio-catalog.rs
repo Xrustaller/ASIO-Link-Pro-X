@@ -1,22 +1,27 @@
 use asio_link_host::catalog::{drivers, Preset};
+
 fn main() -> Result<(), String> {
-    let list = drivers().map_err(|e| e.to_string())?;
+    let catalog = drivers().map_err(|error| error.to_string())?;
     if let Some(path) = std::env::args_os().nth(1) {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        let p = Preset::parse(&data).map_err(|_| "Invalid ALP session")?;
-        let d = list
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let preset = Preset::parse(&bytes).map_err(|_| "Invalid ALP session")?;
+        let driver = catalog
             .iter()
-            .find(|d| d.id == p.id)
+            .find(|driver| driver.id == preset.id)
             .ok_or("ASIO driver missing")?;
         println!(
             "{} | {} channels | {} routes | offline",
-            d.name,
-            p.channels,
-            p.profile.routes().count()
+            driver.name,
+            preset.channels,
+            preset.profile.routes().count()
         );
     } else {
-        for d in list {
-            println!("{:?}\t{}", d.id, d.name.replace(['\r', '\n', '\t'], " "))
+        for driver in catalog {
+            println!(
+                "{:?}\t{}",
+                driver.id,
+                driver.name.replace(['\r', '\n', '\t'], " ")
+            )
         }
     }
     Ok(())
