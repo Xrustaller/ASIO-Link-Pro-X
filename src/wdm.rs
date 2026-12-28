@@ -92,6 +92,22 @@ pub struct Bus {
     scratch: Vec<f64>,
     routing: Routing,
 }
+
+/// Check all negotiated PCM bytes, excluding the packet's alignment padding.
+fn silent_pcm(data: &[u8]) -> bool {
+    let (words, tail) = data.as_chunks::<8>();
+    if let (Some(first), Some(last)) = (words.first(), words.last()) {
+        if *first != [0; 8] || *last != [0; 8] {
+            return false;
+        }
+    }
+    words
+        .iter()
+        .fold(0u64, |bits, &w| bits | u64::from_ne_bytes(w))
+        == 0
+        && tail.iter().all(|&b| b == 0)
+}
+
 fn samples(n: usize) -> Result<Vec<f64>, &'static str> {
     let mut data = Vec::new();
     data.try_reserve_exact(n).map_err(|_| "Allocation failed")?;
@@ -286,10 +302,12 @@ impl Bus {
         timestamp: u64,
         send: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<Outcome, &'static str> {
-        self.speakers.fill(0.);
         self.packet.audio().fill(0);
-        let outcome = self.request(false, timestamp, send)?;
+        let outcome = self
+            .request(false, timestamp, send)
+            .inspect_err(|_| self.speakers.fill(0.))?;
         if outcome != Outcome::Complete {
+            self.speakers.fill(0.);
             // A skipped or failed read ends the current SPEAKERS run. MIX can
             // still write this block using its last negotiated formats.
             self.monitor.mismatched_hz.fill(None);
@@ -305,6 +323,7 @@ impl Bus {
         let per = 32 / count;
         let f = self.frames;
         self.monitor.devices = count;
+        let mut decoded_end = 0;
         for i in 0..count {
             let format = self.packet.format_bytes(i, false);
             self.monitor.mismatched_hz[i] = self.packet.speaker_mismatch(i, self.rate);
@@ -319,7 +338,16 @@ impl Bus {
                 continue;
             };
             let audio = &self.packet.audio()[begin * 4..(i + 1) * per * f * 4];
-            let samples = &mut self.speakers[begin..begin + d.channels * f];
+            // A silent running stream still advances the onset counter.
+            if silent_pcm(&audio[..d.codec.stride * f]) {
+                self.monitor.runs[i].observe(true, &[], f);
+                continue;
+            }
+            // The decoder overwrites every sample in an active channel.
+            // Clear gaps together, including unused lanes of partial groups.
+            self.speakers[decoded_end..begin].fill(0.);
+            decoded_end = begin + d.channels * f;
+            let samples = &mut self.speakers[begin..decoded_end];
             if d.channels == 2 {
                 let (left, right) = samples.split_at_mut(f);
                 d.codec.decode_stereo(audio, left, right)?;
@@ -329,8 +357,9 @@ impl Bus {
                         .decode(&audio[c * d.codec.format.width()..], dst, 256, false, None)?;
                 }
             }
-            self.monitor.runs[i].observe(true, &self.speakers[begin..begin + d.channels * f], f);
+            self.monitor.runs[i].observe(true, samples, f);
         }
+        self.speakers[decoded_end..].fill(0.);
         for (plan, dst) in [
             (&self.routing.to_host, host),
             (&self.routing.to_driver, driver),
@@ -339,16 +368,22 @@ impl Bus {
                 .scratch
                 .get_mut(..dst.len())
                 .ok_or("Invalid channel count")?;
-            if plan.is_empty() && dst.len().is_multiple_of(f) {
-                // Preserve the addition of positive zero, including for -0.0.
-                for x in dst {
-                    *x += 0.;
-                }
-                continue;
+            if !dst.len().is_multiple_of(f) {
+                return Err("Partial channel");
             }
-            plan.render(f, &self.speakers, tmp)?;
-            for (x, y) in dst.iter_mut().zip(tmp) {
-                *x += *y;
+            // Only the prefix containing routes needs a temporary mix.
+            // Preserve the addition of positive zero, including for -0.0.
+            let prefix = plan.destination_count().min(dst.len() / f) * f;
+            let (routed, rest) = dst.split_at_mut(prefix);
+            if !routed.is_empty() {
+                let tmp = &mut tmp[..prefix];
+                plan.render(f, &self.speakers, tmp)?;
+                for (x, y) in routed.iter_mut().zip(tmp) {
+                    *x += *y;
+                }
+            }
+            for x in rest {
+                *x += 0.;
             }
         }
         Ok(outcome)
@@ -450,6 +485,12 @@ impl Bus {
                 continue;
             };
             self.packet.set_mix_format(i, &format);
+            if d.channels == 2 && (routed >> first) & 3 == 3 {
+                let (left, right) = self.capture[first * f..(first + 2) * f].split_at(f);
+                let bytes = &mut self.packet.audio()[first * f * 4..(i + 1) * per * f * 4];
+                d.codec.encode_stereo(left, right, bytes)?;
+                continue;
+            }
             for c in 0..d.channels {
                 if routed & (1 << (first + c)) == 0 {
                     continue;

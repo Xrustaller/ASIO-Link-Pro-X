@@ -1094,3 +1094,99 @@ fn device_status_and_isolated_packet_errors_do_not_restart_audio() {
         }
     }
 }
+
+// Short tails and unaligned partial groups exercise the complete PCM length.
+#[test]
+fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
+    use asio_link_core::oas::Route;
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let n = layout.settings().0 as usize;
+        let per = 32 / n;
+        for bits in [16u8, 24, 32] {
+            let word = usize::from(bits / 8);
+            for f in [1, 3, 7, 32, 63, 256] {
+                let mut p = empty_profile();
+                let mut host = vec![-0.; 32 * f];
+                let mut driver = vec![-0.; 32 * f];
+                for c in 0..32 {
+                    p.set(Route {
+                        group: 2,
+                        bank: 0,
+                        row: c,
+                        column: c,
+                        level: 256,
+                    })
+                    .unwrap();
+                }
+                let mut bus = Bus::new(layout, &p, f, 48000, 32).unwrap();
+                bus.use_native_packets();
+                bus.shared_speakers(true);
+                for channels in (1..=per).rev() {
+                    let stride = channels * word;
+                    let reply = |b: &mut [u8]| {
+                        let outcome = pcm_reply_bits(b, n, n, bits);
+                        for j in 0..n {
+                            let fmt = &mut b[0x24c + 18 * j..][..18];
+                            fmt[2] = channels as u8;
+                            fmt[12] = stride as u8;
+                            fmt[8..12].copy_from_slice(&(48000 * stride as u32).to_le_bytes());
+                        }
+                        outcome
+                    };
+                    host.fill(-0.);
+                    bus.read(&mut host, &mut driver, 0, |b| {
+                        b[HEADER..].fill(0x10);
+                        pcm_reply_bits(b, n, n, bits)
+                    })
+                    .unwrap();
+                    assert!(bus.speaker_samples().iter().all(|&x| x > 0.));
+                    // A narrower group leaves stale lanes and nonzero packet padding.
+                    host.fill(-0.);
+                    bus.read(&mut host, &mut driver, 1, |b| {
+                        for bank in b[HEADER..].chunks_exact_mut(per * f * 4) {
+                            bank[stride * f..].fill(0xff);
+                        }
+                        reply(b)
+                    })
+                    .unwrap();
+                    assert!(bus
+                        .speaker_samples()
+                        .iter()
+                        .chain(&host)
+                        .chain(&driver)
+                        .all(|x| x.to_bits() == 0));
+                    bus.read(&mut host, &mut driver, 2, |b| pcm_reply_bits(b, n, 0, bits))
+                        .unwrap();
+                    bus.read(&mut host, &mut driver, 3, reply).unwrap();
+                    assert!(bus.monitor().runs[..n]
+                        .iter()
+                        .all(|r| r.first.is_none() && r.running));
+                    let g = n - 1;
+                    for pos in [stride * f - 1, stride * (f / 2), 0] {
+                        host.fill(-0.);
+                        bus.read(&mut host, &mut driver, 4, |b| {
+                            b[HEADER + g * per * f * 4 + pos] = 1;
+                            reply(b)
+                        })
+                        .unwrap();
+                        let lane = g * per + (pos % stride) / word;
+                        let frame = pos / stride;
+                        for (i, &sample) in bus.speaker_samples().iter().enumerate() {
+                            assert_eq!(sample != 0., i == lane * f + frame);
+                            assert_eq!(sample.to_bits(), host[i].to_bits());
+                        }
+                        assert_eq!(bus.monitor().runs[g].first, Some((2 * f - 1) as u64));
+                    }
+                    assert_ne!(
+                        bus.read(&mut host, &mut driver, 5, |_| None).unwrap(),
+                        Outcome::Complete
+                    );
+                    assert!(bus.speaker_samples().iter().all(|x| x.to_bits() == 0));
+                }
+            }
+        }
+    }
+}

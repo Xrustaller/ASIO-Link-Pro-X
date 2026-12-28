@@ -116,6 +116,13 @@ impl Channel {
         Ok(())
     }
 
+    fn check_stereo(self, bytes: usize, left: usize, right: usize) -> Result<(), &'static str> {
+        if self.stride != 2 * self.format.width() || left != right || bytes / self.stride < left {
+            return Err("Invalid stereo buffer");
+        }
+        Ok(())
+    }
+
     /// Two packed PCM channels, unity gain. Read each stereo frame once.
     pub(crate) fn decode_stereo(
         self,
@@ -123,12 +130,7 @@ impl Channel {
         left: &mut [f64],
         right: &mut [f64],
     ) -> Result<(), &'static str> {
-        if self.stride != 2 * self.format.width()
-            || left.len() != right.len()
-            || bytes.len() / self.stride < left.len()
-        {
-            return Err("Invalid stereo buffer");
-        }
+        self.check_stereo(bytes.len(), left.len(), right.len())?;
         match self.format {
             Format::I16 => self.decode_pairs::<2>(bytes, left, right),
             Format::I24 => self.decode_pairs::<3>(bytes, left, right),
@@ -169,6 +171,33 @@ impl Channel {
             self.format.put(word, x);
         }
         Ok(())
+    }
+
+    /// Encode two packed integer PCM lanes together at unity gain.
+    pub(crate) fn encode_stereo(
+        self,
+        left: &[f64],
+        right: &[f64],
+        bytes: &mut [u8],
+    ) -> Result<(), &'static str> {
+        self.check_stereo(bytes.len(), left.len(), right.len())?;
+        match self.format {
+            Format::I16 => self.encode_pairs::<2>(left, right, bytes),
+            Format::I24 => self.encode_pairs::<3>(left, right, bytes),
+            Format::I32 => self.encode_pairs::<4>(left, right, bytes),
+            _ => return Err("Expected integer PCM"),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn encode_pairs<const W: usize>(self, left: &[f64], right: &[f64], bytes: &mut [u8]) {
+        let (words, _) = bytes.as_chunks_mut::<W>();
+        let (pairs, _) = words.as_chunks_mut::<2>();
+        for ([l, r], (&a, &b)) in pairs.iter_mut().zip(left.iter().zip(right)) {
+            self.format.put(l, a);
+            self.format.put(r, b);
+        }
     }
 
     /// Limit the final physical output after all sends have been summed.
@@ -312,6 +341,33 @@ fn stereo_pcm_matches_both_separate_channels_and_rejects_short_frames() {
                     .all(|(a, b)| a.to_bits() == b.to_bits()));
             }
         }
+    }
+}
+
+#[test]
+fn stereo_output_matches_two_channel_writes_and_leaves_padding_untouched() {
+    let left = [-1., -0., 0.125, 1., 0.9375, f64::NAN, f64::INFINITY];
+    let right = [1., -0.5, 0., -1., 0.002, 0.75, f64::NEG_INFINITY];
+    for format in [Format::I16, Format::I24, Format::I32] {
+        let w = format.width();
+        let codec = Channel {
+            format,
+            stride: 2 * w,
+        };
+        let size = codec.stride * left.len();
+        let mut expected = vec![0x5a; size + 11];
+        let mut actual = expected.clone();
+        assert!(codec
+            .encode_stereo(&left, &right, &mut actual[..size - 1])
+            .is_err());
+        assert!(codec
+            .encode_stereo(&left[..6], &right, &mut actual)
+            .is_err());
+        assert_eq!(actual, expected);
+        codec.encode(&left, &mut expected, 256, None).unwrap();
+        codec.encode(&right, &mut expected[w..], 256, None).unwrap();
+        codec.encode_stereo(&left, &right, &mut actual).unwrap();
+        assert_eq!(actual, expected);
     }
 }
 
