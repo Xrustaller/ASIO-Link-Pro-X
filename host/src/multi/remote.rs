@@ -36,15 +36,20 @@ impl Remote {
             Matrix::from_profile(profile, 3, 0, true).map_err(|_| Error::InvalidConfig)?,
             Matrix::from_profile(profile, 3, 1, true).map_err(|_| Error::InvalidConfig)?,
         ];
-        let passthrough = inputs[0].is_identity(channels)
+        // Output routing is independent of the client's input and LOOPER plans.
+        // A routed client can still have no connections to the MIX bank.
+        let silent_capture = capture.iter().all(Matrix::is_empty);
+        let passthrough = silent_capture
+            && inputs[0].is_identity(channels)
             && inputs[1].is_empty()
-            && speakers.iter().chain(&capture).all(Matrix::is_empty);
+            && speakers.iter().all(Matrix::is_empty);
         let mut remote = Self {
             key,
             local: false,
             owner: None,
             pipe,
             passthrough,
+            silent_capture,
             silent_capture_sent: false,
             inputs,
             speakers,
@@ -321,14 +326,16 @@ impl Remote {
             for (x, y) in self.output.iter_mut().zip(&self.direct) {
                 *x += *y
             }
-            self.capture[0]
-                .render(p.frames, &self.mix, &mut self.wdm)
-                .map_err(|_| Error::BadBuffers)?;
-            self.capture[1]
-                .render(p.frames, &self.output, &mut self.scratch[..32 * p.frames])
-                .map_err(|_| Error::BadBuffers)?;
-            for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
-                *x += *y
+            if !self.silent_capture {
+                self.capture[0]
+                    .render(p.frames, &self.mix, &mut self.wdm)
+                    .map_err(|_| Error::BadBuffers)?;
+                self.capture[1]
+                    .render(p.frames, &self.output, &mut self.scratch[..32 * p.frames])
+                    .map_err(|_| Error::BadBuffers)?;
+                for (x, y) in self.wdm.iter_mut().zip(&self.scratch) {
+                    *x += *y
+                }
             }
             p.send(p.output(), &self.output);
         }
@@ -344,15 +351,24 @@ impl Remote {
                 }
             }
         }
-        // This bank belongs to the current client. Replace any previous
-        // client's return once, then leave silence in place for direct routes.
-        if !self.silent_capture_sent || !self.passthrough {
+        if !self.silent_capture {
             p.send(p.output() + p.n(), &self.wdm);
-            self.silent_capture_sent = self.passthrough;
+        } else if !self.silent_capture_sent {
+            // Legacy hosts read this bank unconditionally. Clear it once per
+            // owner instead of sending self.wdm, which may contain SPEAKERS.
+            for sample in p.bank(p.output() + p.n(), self.wdm.len()) {
+                sample.store(0, Relaxed);
+            }
+            self.silent_capture_sent = true;
         }
         // Publish this hint only with a completed block, never on enable or
         // cancellation. Older hosts still receive the cleared MIX bank above.
-        let flags = self.capability_flags() | if self.passthrough { SILENT_CAPTURE } else { 0 };
+        let flags = self.capability_flags()
+            | if self.silent_capture {
+                SILENT_CAPTURE
+            } else {
+                0
+            };
         p.put(CLIENT_FLAGS, flags);
         p.put(FINISHED, seq);
         signal(&p.done);

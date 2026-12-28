@@ -709,6 +709,7 @@ pub struct Remote {
     owner: Option<ClientOwner>,
     pipe: Pipe,
     passthrough: bool,
+    silent_capture: bool,
     silent_capture_sent: bool,
     inputs: [Matrix; 2],
     speakers: [Matrix; 2],

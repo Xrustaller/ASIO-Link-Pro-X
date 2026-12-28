@@ -343,6 +343,63 @@ fn shared_mix_clears_once_and_skips_only_confirmed_silent_returns() {
 }
 
 #[test]
+fn routed_silent_capture_clears_previous_owner_without_losing_speakers() {
+    use asio_link_core::oas::Route;
+    const F: usize = 64;
+    let mut peer = Peer::new(32, F, 48000., Some(0)).unwrap();
+    let mut profile = direct_profile(32);
+    profile
+        .set(Route {
+            group: 2,
+            bank: 0,
+            row: 0,
+            column: 0,
+            level: 256,
+        })
+        .unwrap();
+    let mut client = Remote::reserve(peer.key, 32, F, 48000., &profile).unwrap();
+    client.set_looper(&return_profile()).unwrap();
+    client.enable().unwrap();
+    let first = peer.pipe.output() + peer.pipe.n();
+    peer.pipe.send(first, &[0.75; 32 * F]);
+    let mut mix = [0.125; 32 * F];
+    for half in 0..2 {
+        assert_eq!(peer.pipe.get(CLIENT_FLAGS) & SILENT_CAPTURE, 0);
+        peer.publish(
+            &[0.; 32 * F],
+            Some(&[0.25; 32 * F]),
+            Callback {
+                half,
+                ..Default::default()
+            },
+            Some(&[0.; LOOP_CHANNELS * F]),
+        );
+        assert!(client
+            .process(|_, src, dst| dst.copy_from_slice(src))
+            .unwrap());
+        assert_ne!(peer.pipe.get(CLIENT_FLAGS) & SILENT_CAPTURE, 0);
+        // A host without SILENT_CAPTURE support reads the bank regardless.
+        assert!((first..first + mix.len()).all(|i| peer.pipe.get(i) == 0));
+        let mut active = false;
+        let mut output = [0.; 32 * F];
+        assert!(!peer.collect(
+            Instant::now(),
+            &mut output,
+            Some(Capture {
+                samples: &mut mix,
+                active: &mut active,
+            }),
+            None,
+        ));
+        assert!(!active);
+        assert!(mix.iter().all(|&x| x == 0.125));
+        assert!(output[..F].iter().all(|&x| x == 0.25));
+        client.pause();
+        client.enable().unwrap();
+    }
+}
+
+#[test]
 fn only_short_realtime_waits_get_a_bounded_wake_margin() {
     for (remaining, delay) in [
         (0, 0),
