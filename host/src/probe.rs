@@ -111,6 +111,8 @@ thread_local! {
     static FAILED_TRANSFER: Cell<Option<u8>> = const { Cell::new(None) };
     #[cfg(test)]
     static TRANSFER_PENDING: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static WDM_FORMAT_CHANGE: Cell<bool> = const { Cell::new(false) };
     static INPUT:Cell<Option<[i16;BLOCK_FRAMES]>>=const{Cell::new(None)};
     static PAUSED:Cell<bool>=const{Cell::new(false)};
     static SPEAKER:Cell<usize>=const{Cell::new(BUS_WIDTH)};
@@ -118,6 +120,19 @@ thread_local! {
 }
 // Model the kernel's returned byte counts, including status-only queries.
 struct MemoryPort(u32, usize);
+impl MemoryPort {
+    fn link(rate: u32, frames: usize) -> std::result::Result<vad::Link, vad::Fault> {
+        Ok(
+            vad::Link::attach(Box::new(Self(rate, frames)))?.with_opener(|rate, frames| {
+                Ok((
+                    LegacyDeviceLayout::SixteenStereo,
+                    Box::new(Self(rate, frames)),
+                ))
+            }),
+        )
+    }
+}
+
 impl vad::Port for MemoryPort {
     fn invoke(
         &mut self,
@@ -125,6 +140,10 @@ impl vad::Port for MemoryPort {
         packet: &mut [u8],
         _block_start: Option<std::time::Instant>,
     ) -> std::result::Result<usize, vad::Fault> {
+        #[cfg(test)]
+        if code == vad::START && TRANSFER_PENDING.get() {
+            return Err(vad::Fault::Busy);
+        }
         match code {
             vad::ATTACH => return Ok(12),
             vad::START | vad::STOP | vad::DETACH => return Ok(0),
@@ -137,6 +156,10 @@ impl vad::Port for MemoryPort {
         }
         #[cfg(test)]
         WDM_STAMP.set(Some(u64::from_le_bytes(packet[20..28].try_into().unwrap())));
+        #[cfg(test)]
+        if WDM_FORMAT_CHANGE.replace(false) {
+            packet[0x50c..0x510].copy_from_slice(&1u32.to_le_bytes());
+        }
         #[cfg(test)]
         if FAILED_TRANSFER.get() == Some(packet[16]) {
             packet[0x1c8..0x1cc].copy_from_slice(&1u32.to_le_bytes());
@@ -234,7 +257,7 @@ impl Probe {
             let mut bridge = Bridge::new(device.get().cast(), profile, BUS_WIDTH)?;
             bridge.bind_link(
                 LegacyDeviceLayout::SixteenStereo,
-                vad::Link::attach(Box::new(MemoryPort(hz, frames))).map_err(|_| Error::Init)?,
+                MemoryPort::link(hz, frames).map_err(|_| Error::Init)?,
             );
             let stream = Standalone::open_with(bridge, null_mut(), bridge::BufferUse::Client)?;
             Ok(Self {
@@ -730,22 +753,105 @@ pub(crate) fn check_tool() {
             level: 256,
         })
         .unwrap();
-    let copy = || profile.clone();
-    probe.update(copy()).unwrap();
+    probe.update(profile.clone()).unwrap();
     for direction in [0, 1] {
         FAILED_TRANSFER.set(Some(direction));
         for _ in 1..96_000 / BLOCK_FRAMES {
             probe.silence().unwrap();
         }
-        assert!(!probe.stream().poll_for_restart(None).unwrap().0.reset);
+        let before = probe.stream().poll_for_restart(None).unwrap().0;
+        assert!(!before.reset && !before.wdm_recovery.unwrap().reconnecting);
         probe.silence().unwrap();
-        let activity = probe.stream().poll_for_restart(None).unwrap().0;
-        assert_eq!(activity.reset_reason, Some(ResetReason::Wdm));
+        let (activity, deferred) = probe.stream().poll_for_restart(None).unwrap();
+        assert_eq!(activity.reset_reason, None);
+        assert!(deferred.is_none() && activity.wdm_recovery.unwrap().offline);
         FAILED_TRANSFER.set(None);
-        probe = probe.reopen(copy()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let report = probe.stream().poll().unwrap();
+            assert!(!report.reset && report.wdm_recovery.unwrap().reconnecting);
+            if !report.wdm_recovery.unwrap().offline {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        WDM_FORMAT_CHANGE.set(true);
         assert_eq!(probe.measure(32).unwrap()[0], 1.);
         assert!(probe.measure(64).unwrap()[64] > 0.99);
-        assert!(!probe.stream().poll().unwrap().reset);
+        let after = probe.stream().poll().unwrap();
+        let status = after.wdm_recovery.unwrap();
+        assert!(!after.reset && !status.reconnecting);
+        assert_eq!(status.recovered, u64::from(direction) + 1);
+        assert_eq!(after.blocks, activity.blocks + 2);
+    }
+
+    // A real ASIO buffer change still wins during WDM recovery. Only the
+    // reopen recipe may move to the replacement stream, never the old worker.
+    TRANSFER_PENDING.set(true);
+    probe.silence().unwrap();
+    // DAW negotiation can run before the service timer observes the outage.
+    let before_detection = probe.stream().wdm_restart().unwrap();
+    assert!(before_detection.was_online);
+    for _ in 1..96_000 / BLOCK_FRAMES {
+        probe.silence().unwrap();
+    }
+    let report = probe.stream().poll_for_restart(None).unwrap().0;
+    assert!(report.wdm_recovery.unwrap().offline && !report.reset);
+    assert!(probe.request_buffer_size(64));
+    let report = probe.stream().poll_for_restart(None).unwrap().0;
+    assert_eq!(report.reset_reason, Some(ResetReason::Buffer));
+    let interrupted = probe.stream().wdm_restart().unwrap();
+    assert!(!interrupted.was_online);
+    drop(probe);
+    TRANSFER_PENDING.set(false);
+    check_replacement_format(profile.clone(), interrupted, false);
+    check_replacement_format(profile.clone(), before_detection.clone(), true);
+    check_replacement_format(profile, before_detection, false);
+}
+
+#[cfg(test)]
+fn check_replacement_format(profile: Profile, restart: vad::WdmRestart, fail_start: bool) {
+    let expect_recovery = !restart.was_online || fail_start;
+    let (_table, device) = simulated_device(44100, 64);
+    let config = ToolConfig {
+        inputs: BUS_WIDTH,
+        outputs: BUS_WIDTH,
+        ..Default::default()
+    };
+    // The device, its callback buffers and vtable outlive the stream.
+    unsafe {
+        let bridge = Bridge::new(device.get().cast(), profile, BUS_WIDTH).unwrap();
+        let mut stream = Standalone::prepare_restart(bridge, null_mut(), config, restart).unwrap();
+        assert_eq!(stream.rate(), 44100.);
+        assert_eq!(stream.frames(), 64);
+        assert_eq!(stream.poll().unwrap().wdm_recovery.unwrap().attempts, 0);
+        TRANSFER_PENDING.set(fail_start);
+        stream.begin().unwrap();
+        TRANSFER_PENDING.set(false);
+        let callback = (*device.get()).callback;
+        let initial = stream.poll().unwrap().wdm_recovery.unwrap();
+        assert_eq!(initial.offline, expect_recovery);
+        assert_eq!(initial.last_error, fail_start.then_some(vad::Fault::Busy));
+        if expect_recovery {
+            ((*callback).switch)(0, 1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while stream.poll().unwrap().wdm_recovery.unwrap().offline {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        SPEAKER.set(0);
+        ((*callback).switch)(i32::from(expect_recovery), 1);
+        SPEAKER.set(BUS_WIDTH);
+        let report = stream.poll().unwrap();
+        assert!(!report.reset && report.wdm.unwrap().mismatched_hz[0].is_none());
+        assert_eq!(
+            report.wdm_recovery.unwrap().recovered,
+            u64::from(expect_recovery)
+        );
+        assert_eq!(report.peaks[2].0[0], 1.);
+        assert!(stream.wdm_restart().unwrap().was_online);
     }
 }
 

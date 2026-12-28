@@ -1,6 +1,8 @@
 //! ASIOVADPRO x64, DLL 1800286f0..180029190 and SYS 140001008.
 //! Discovery reads SetupAPI and the service layout. Opening is always explicit.
 mod pending;
+mod recovery;
+pub(crate) use recovery::Recovery;
 
 use asio_link_core::{
     wdm::{HEADER, RESPONSE, TRANSFER_FRAME_BYTES},
@@ -14,7 +16,7 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -49,7 +51,7 @@ pub(crate) const DETACH: u32 = 0x9c402414;
 pub(crate) const START: u32 = 0x9c402420;
 pub(crate) const STOP: u32 = 0x9c402424;
 pub(crate) const TRANSFER: u32 = 0x9c402428;
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     System(i32),
     Layout,
@@ -61,6 +63,13 @@ pub enum Fault {
 impl From<windows::core::Error> for Fault {
     fn from(e: windows::core::Error) -> Self {
         Self::System(e.code().0)
+    }
+}
+
+impl From<std::io::Error> for Fault {
+    fn from(error: std::io::Error) -> Self {
+        let code = windows::core::WIN32_ERROR(error.raw_os_error().unwrap_or(1) as u32);
+        Self::System(code.to_hresult().0)
     }
 }
 
@@ -152,6 +161,17 @@ pub struct TransferWaits {
     pub timeouts: u64,
     pub cancel_requests: u64,
     pub retired: u64,
+}
+
+/// Per ASIO session. A pending attempt does not suspend ASIO or its clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryStatus {
+    pub reconnecting: bool,
+    /// False once the port is attached, even while the first block is being checked.
+    pub offline: bool,
+    pub attempts: u64,
+    pub recovered: u64,
+    pub last_error: Option<Fault>,
 }
 
 pub(crate) trait Port: Send {
@@ -428,74 +448,96 @@ enum StreamState {
     StopFailed,
 }
 
-pub(crate) struct Link(Mutex<Connection>);
+// Only explicitly reopenable ports participate in automatic recovery. In
+// particular, an injected transport must never fall back to physical hardware.
+type OpenedPort = (LegacyDeviceLayout, Box<dyn Port>);
+type Opener = Arc<dyn Fn(u32, usize) -> Result<OpenedPort> + Send + Sync>;
+
+/// Carries only the expected WDM layout and how to rediscover the device.
+/// A new ASIO format must not inherit a worker, handle or pending packet.
+#[derive(Clone)]
+pub struct WdmRestart {
+    pub(crate) layout: LegacyDeviceLayout,
+    pub(crate) was_online: bool,
+    open: Opener,
+}
+
+impl WdmRestart {
+    pub(crate) fn into_link(self) -> Link {
+        Link {
+            connection: Mutex::new(None),
+            opener: Some(self.open),
+        }
+    }
+}
+
+pub(crate) struct Link {
+    connection: Mutex<Option<Connection>>,
+    opener: Option<Opener>,
+}
+
 impl Link {
     pub(crate) fn open() -> Result<(LegacyDeviceLayout, Self)> {
+        let (layout, port) = Self::open_port()?;
+        Ok((
+            layout,
+            Self::attach(port)?.with_opener(|_, _| Self::open_port()),
+        ))
+    }
+
+    fn open_port() -> Result<OpenedPort> {
         let interface = discover()?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
             .custom_flags(0x40000080) // FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL
-            .open(interface.path)
-            .map_err(|e| {
-                Fault::System(
-                    windows::core::HRESULT::from(windows::core::WIN32_ERROR(
-                        e.raw_os_error().unwrap_or(1) as u32,
-                    ))
-                    .0,
-                )
-            })?;
+            .open(interface.path)?;
         Ok((
             interface.layout,
-            Self::attach(Box::new(WindowsPort::new(Request::new(file)?)?))?,
+            Box::new(WindowsPort::new(Request::new(file)?)?),
         ))
     }
 
+    pub(crate) fn with_opener(
+        mut self,
+        open: impl Fn(u32, usize) -> Result<OpenedPort> + Send + Sync + 'static,
+    ) -> Self {
+        self.opener = Some(Arc::new(open));
+        self
+    }
+
     pub(crate) fn waits(&self) -> Option<TransferWaits> {
-        Some(self.0.try_lock().ok()?.port.waits())
+        Some(self.connection.try_lock().ok()?.as_ref()?.port.waits())
     }
 
     pub(crate) fn prepare(&self, frames: usize, rate: f64) -> Result<()> {
-        let bytes = frames
-            .checked_mul(TRANSFER_FRAME_BYTES)
-            .and_then(|n| n.checked_add(HEADER))
-            .ok_or(Fault::Packet)?;
-        let period =
-            Duration::try_from_secs_f64(frames as f64 / rate).map_err(|_| Fault::Packet)?;
-        self.0
-            .lock()
-            .map_err(|_| Fault::Busy)?
-            .port
-            .prepare(bytes, period)
+        // A WDM outage can outlive a real ASIO buffer or rate change. The
+        // recovery worker will prepare the missing port at the new format.
+        if let Some(connection) = self.connection.lock().map_err(|_| Fault::Busy)?.as_mut() {
+            connection.prepare(frames, rate)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn attach(mut port: Box<dyn Port>) -> Result<Self> {
-        command(&mut *port, ATTACH)?;
-        Ok(Self(Mutex::new(Connection {
-            port,
-            state: StreamState::Stopped,
-        })))
+    pub(crate) fn attach(port: Box<dyn Port>) -> Result<Self> {
+        Ok(Self {
+            connection: Mutex::new(Some(Connection::attach(port)?)),
+            opener: None,
+        })
     }
 
     pub(crate) fn start(&self) -> Result<()> {
-        let mut connection = self.0.lock().map_err(|_| Fault::Busy)?;
-        match connection.state {
-            StreamState::Running => return Ok(()),
-            StreamState::StopFailed => return Err(Fault::Busy),
-            StreamState::Stopped => {}
+        if let Some(connection) = self.connection.lock().map_err(|_| Fault::Busy)?.as_mut() {
+            connection.start()?;
         }
-        command(&mut *connection.port, START)?;
-        connection.state = StreamState::Running;
         Ok(())
     }
 
     pub(crate) fn stop(&self) -> Result<()> {
-        let mut connection = self.0.lock().map_err(|_| Fault::Busy)?;
-        if connection.state != StreamState::Stopped {
-            connection.state = StreamState::StopFailed;
-            command(&mut *connection.port, STOP)?;
-            connection.state = StreamState::Stopped;
+        // A recovery worker owns and closes the old connection while offline.
+        if let Some(connection) = self.connection.lock().map_err(|_| Fault::Busy)?.as_mut() {
+            connection.stop()?;
         }
         Ok(())
     }
@@ -519,7 +561,8 @@ impl Link {
             1 | 2 => HEADER,
             _ => return None,
         };
-        let mut connection = self.0.try_lock().ok()?;
+        let mut guard = self.connection.try_lock().ok()?;
+        let connection = guard.as_mut()?;
         if connection.state != StreamState::Running {
             return None;
         }
@@ -536,13 +579,50 @@ impl Link {
     }
 }
 
-impl Drop for Link {
-    fn drop(&mut self) {
-        let connection = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        if connection.state != StreamState::Stopped {
-            let _ = command(&mut *connection.port, STOP);
+impl Connection {
+    fn attach(mut port: Box<dyn Port>) -> Result<Self> {
+        command(&mut *port, ATTACH)?;
+        Ok(Self {
+            port,
+            state: StreamState::Stopped,
+        })
+    }
+
+    fn prepare(&mut self, frames: usize, rate: f64) -> Result<()> {
+        let bytes = frames
+            .checked_mul(TRANSFER_FRAME_BYTES)
+            .and_then(|n| n.checked_add(HEADER))
+            .ok_or(Fault::Packet)?;
+        let period =
+            Duration::try_from_secs_f64(frames as f64 / rate).map_err(|_| Fault::Packet)?;
+        self.port.prepare(bytes, period)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        match self.state {
+            StreamState::Running => return Ok(()),
+            StreamState::StopFailed => return Err(Fault::Busy),
+            StreamState::Stopped => {}
         }
-        let _ = command(&mut *connection.port, DETACH);
+        command(&mut *self.port, START)?;
+        self.state = StreamState::Running;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if self.state != StreamState::Stopped {
+            self.state = StreamState::StopFailed;
+            command(&mut *self.port, STOP)?;
+            self.state = StreamState::Stopped;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        let _ = command(&mut *self.port, DETACH);
     }
 }
 
@@ -821,10 +901,13 @@ mod tests {
                 self.0.invoke(code, data, block)
             }
         }
-        let link = Link(Mutex::new(Connection {
-            port: Box::new(Stalled(port)),
-            state: StreamState::Running,
-        }));
+        let link = Link {
+            connection: Mutex::new(Some(Connection {
+                port: Box::new(Stalled(port)),
+                state: StreamState::Running,
+            })),
+            opener: None,
+        };
         unsafe {
             let win = CreateWindowExW(
                 WINDOW_EX_STYLE(0),

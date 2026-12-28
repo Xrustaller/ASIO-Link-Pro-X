@@ -677,6 +677,7 @@ impl ToolSignal {
 
 pub struct Standalone {
     meter_feed: Arc<meter_feed::Feed>,
+    wdm_recovery: Option<std::cell::RefCell<vad::Recovery>>,
     pub(crate) windows_monitor: std::cell::RefCell<crate::wasapi::Devices>,
     pub pcm_bits: u16,
     bridge: Bridge,

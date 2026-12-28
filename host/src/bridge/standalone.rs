@@ -119,6 +119,32 @@ impl Standalone {
         Self::prepare_with(bridge, window, config, BufferUse::Mixer)
     }
 
+    /// Keep a known layout even if WDM disappears during ASIO reconfiguration.
+    pub fn wdm_restart(&self) -> Option<vad::WdmRestart> {
+        Some(self.wdm_recovery.as_ref()?.borrow().restart())
+    }
+
+    /// # Safety
+    /// Same requirements as prepare. The old stream must have been closed.
+    pub unsafe fn prepare_restart(
+        mut bridge: Bridge,
+        window: Ptr,
+        config: ToolConfig,
+        restart: vad::WdmRestart,
+    ) -> Result<Self> {
+        if bridge.transport.is_some() {
+            return Err(Error::InvalidConfig);
+        }
+        let was_online = restart.was_online;
+        bridge.bind_link(restart.layout, restart.into_link());
+        let mut stream = Self::prepare(bridge, window, config)?;
+        let recovery = stream.wdm_recovery.as_mut().ok_or(Error::Init)?.get_mut();
+        if was_online {
+            recovery.resume_on_start();
+        }
+        Ok(stream)
+    }
+
     unsafe fn prepare_with(
         bridge: Bridge,
         window: Ptr,
@@ -197,8 +223,16 @@ impl Standalone {
             client.activity = Some(Box::default());
             client.meter_feed = Some(meter_feed.clone());
         }
+        let wdm_recovery = match &bridge.transport {
+            Some((layout, Transport::Native(link))) => {
+                vad::Recovery::new(link, *layout, frames as usize, rate)
+                    .map(std::cell::RefCell::new)
+            }
+            _ => None,
+        };
         Ok(Self {
             meter_feed,
+            wdm_recovery,
             windows_monitor: Default::default(),
             pcm_bits,
             bridge,
@@ -211,6 +245,9 @@ impl Standalone {
     }
 
     pub fn begin(&mut self) -> Result<()> {
+        if let Some(recovery) = &mut self.wdm_recovery {
+            recovery.get_mut().begin();
+        }
         unsafe { self.bridge.start() }
     }
 
@@ -466,6 +503,15 @@ impl Standalone {
         defer: bool,
         stalled: Option<u64>,
     ) -> Result<(Activity, Option<DawReset>)> {
+        let mut recovery = self
+            .wdm_recovery
+            .as_ref()
+            .map(std::cell::RefCell::try_borrow_mut)
+            .transpose()
+            .map_err(|_| Error::Busy)?;
+        if let Some(recovery) = &mut recovery {
+            recovery.collect();
+        }
         // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
         let notices = NOTICES.swap(0, Ordering::AcqRel);
         if notices & (1 << asio_message::LATENCIES_CHANGED) != 0 {
@@ -480,30 +526,22 @@ impl Standalone {
         let graph = guard.as_mut().ok_or(Error::Init)?;
         let client = graph.client.as_mut().ok_or(Error::Init)?;
         let timing = client.timing;
-        let wdm = client
-            .endpoint
-            .as_ref()
-            .map(|endpoint| endpoint.bus.monitor());
-        let wdm_waits = client
-            .endpoint
-            .as_ref()
-            .and_then(|endpoint| match &endpoint.send {
-                Transport::Native(link) => link.waits(),
-                Transport::Callback(_) => None,
-            });
         let daw_progress = client
             .peers
             .iter()
             .find(|peer| peer.primary)
             .map(|peer| (peer.state(), peer.completed()));
         let mut reset = RESET.load(Ordering::Acquire);
-        if client
-            .endpoint
-            .as_mut()
-            .is_some_and(|endpoint| endpoint.bus.take_clock_reset())
-            && reset == 0
-        {
-            reset = CLOCK_RESET;
+        if let Some(endpoint) = &mut client.endpoint {
+            if endpoint.bus.take_clock_reset() {
+                if recovery.is_some() {
+                    // This flag belongs to a Windows endpoint. A clock jump
+                    // reported by the ASIO callback still takes precedence.
+                    endpoint.bus.refresh_formats();
+                } else if reset == 0 {
+                    reset = CLOCK_RESET;
+                }
+            }
         }
         // Recheck the counter under GRAPH. A block may have arrived after the UI timeout.
         // An unclaimed, closed or paused primary cannot advance the counter.
@@ -516,14 +554,34 @@ impl Standalone {
                 ))
             ) {
             Some(ResetReason::Stalled)
-        } else if client
-            .endpoint
-            .as_ref()
-            .is_some_and(|endpoint| endpoint.bus.disconnected())
+        } else if recovery.is_none()
+            && client
+                .endpoint
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.bus.disconnected())
         {
             Some(ResetReason::Wdm)
         } else {
             None
+        };
+        if reset == 0 && fault.is_none() && graph.processed != 0 {
+            if let (Some(recovery), Some(endpoint)) = (&mut recovery, &mut client.endpoint) {
+                recovery.update(&mut endpoint.bus, graph.processed, Instant::now());
+            }
+        }
+        let wdm = client
+            .endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.bus.monitor());
+        let wdm_waits = match &recovery {
+            Some(recovery) => Some(recovery.waits()),
+            None => client
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| match &endpoint.send {
+                    Transport::Native(link) => link.waits(),
+                    Transport::Callback(_) => None,
+                }),
         };
         let deferred = if defer && (reset != 0 || fault.is_some()) && !client.peers.is_empty() {
             Some(DawReset {
@@ -557,6 +615,10 @@ impl Standalone {
         // Acquire the named event only after the audio graph is unlocked.
         let check = multi::Peer::owner_check_due(&mut client.peers, Instant::now());
         drop(guard);
+        let wdm_recovery = recovery.as_mut().map(|recovery| {
+            recovery.launch();
+            recovery.status
+        });
         if let Some(key) = check {
             if let Ok(owner) = multi::ClientOwner::acquire(key) {
                 let _ = self.with_peer(key, |peer| {
@@ -577,6 +639,7 @@ impl Standalone {
                 timing,
                 wdm,
                 wdm_waits,
+                wdm_recovery,
                 rows: rows.each_ref().map(Meter::active_channels),
                 peaks: rows,
                 aux_peaks,

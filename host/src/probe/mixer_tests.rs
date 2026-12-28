@@ -76,7 +76,7 @@ fn with_stereo_frames<const KIND: i32, R>(
         if wdm {
             bridge.bind_link(
                 LegacyDeviceLayout::SixteenStereo,
-                vad::Link::attach(Box::new(MemoryPort(48000, frames))).unwrap(),
+                MemoryPort::link(48000, frames).unwrap(),
             );
         }
         let stream = Standalone::open_with(bridge, null_mut(), usage).unwrap();
@@ -491,6 +491,151 @@ fn windows_roundtrip(embedded: bool, wdm: bool) {
     });
 }
 
+fn stereo_with_wdm() -> Profile {
+    let mut profile = routes(2);
+    // Add SPEAKERS 01 to the left input and tap HOST OUT into MIX 01.
+    for (group, bank) in [(2, 0), (3, 1)] {
+        profile
+            .set(Route {
+                group,
+                bank,
+                row: 0,
+                column: 0,
+                level: 256,
+            })
+            .unwrap();
+    }
+    profile
+}
+
+fn with_passthrough_daw(
+    stream: &Standalone,
+    embedded: bool,
+    blocks: usize,
+    run: impl FnOnce(multi::Key),
+) {
+    let key = stream.add_daw(500).unwrap();
+    let frames = stream.frames() as usize;
+    let mut daw = multi::Remote::reserve(key, 2, frames, stream.rate(), &routes(2)).unwrap();
+    let render = |_: multi::Block, input: &[f64], out: &mut [f64]| out.copy_from_slice(input);
+    if embedded {
+        assert!(daw.bind_embedded(move |block, input, out| {
+            render(block, input, out);
+            true
+        }));
+    }
+    daw.enable().unwrap();
+    std::thread::scope(|scope| {
+        if !embedded {
+            scope.spawn(|| {
+                for _ in 0..blocks {
+                    assert!(daw.process(render).unwrap());
+                }
+            });
+        }
+        run(key);
+    });
+    assert_eq!(daw.take_notices(), 0);
+    assert!(!daw.is_closed());
+}
+
+#[test]
+#[ignore = "owns the process-wide simulated ASIO callback"]
+fn wdm_reconnect_keeps_the_same_daw_and_first_sample() {
+    const FRAMES: usize = 64;
+    const FIRST_FAILURE: usize = 4;
+    // The control thread polls just beyond the two-second failure threshold.
+    const RESUME: usize = FIRST_FAILURE + 2 * 48_000 / FRAMES + 16;
+    const BLOCKS: usize = RESUME + 512;
+    const PULSE: i16 = 8192;
+    for embedded in [false, true] {
+        with_stereo_frames::<19, _>(2, BufferUse::Mixer, true, FRAMES, |stream, device| {
+            stream.update(stereo_with_wdm()).unwrap();
+            with_passthrough_daw(stream, embedded, BLOCKS, |key| {
+                let mut attached = true;
+                let mut resumed = false;
+                for block in 0..BLOCKS {
+                    let half = block % 2;
+                    let stalled = (FIRST_FAILURE..RESUME).contains(&block);
+                    TRANSFER_PENDING.set(stalled);
+                    CAPTURE.set(None);
+                    // Send the impulse exactly once, in the first block after
+                    // publication. A silent first transfer must not get a retry.
+                    let first = block >= RESUME && attached && !resumed;
+                    let mut signal = [0; BLOCK_FRAMES];
+                    if first {
+                        signal[0] = PULSE;
+                    }
+                    INPUT.set(Some(signal));
+                    // Unique binary fractions below 0.5 leave room for the WDM pulse.
+                    let mut expected: [[f32; FRAMES]; 2] = std::array::from_fn(|lane| {
+                        std::array::from_fn(|n| {
+                            let sample = (block * FRAMES + n + 1) as f32 / 262_144.;
+                            if lane == 0 {
+                                sample
+                            } else {
+                                -sample
+                            }
+                        })
+                    });
+                    // The simulated device owns two f32 buffer halves per lane.
+                    unsafe {
+                        for (lane, samples) in expected.iter().enumerate() {
+                            (&mut *device.samples[lane][half].get())[..FRAMES]
+                                .copy_from_slice(samples);
+                        }
+                        ((*device.callback).switch)(half as i32, 1);
+                    }
+                    let read = INPUT.take().is_none();
+                    let mix = CAPTURE.take();
+                    assert_eq!(read, attached && !stalled, "SPEAKERS at block {block}");
+                    assert_eq!(mix.is_some(), read, "MIX at block {block}");
+                    if first {
+                        resumed = true;
+                        expected[0][0] += f32::from(PULSE) / f32::from(i16::MAX);
+                    }
+                    if let Some(samples) = mix {
+                        let error = (samples[0] - expected[0][0]).abs();
+                        assert!(error <= 1. / f32::from(i16::MAX), "MIX at block {block}");
+                    }
+                    for (lane, samples) in expected.iter().enumerate() {
+                        let output = unsafe { &*device.samples[BUS_WIDTH + lane][half].get() };
+                        assert_eq!(
+                            &output[..FRAMES],
+                            samples,
+                            "embedded={embedded}, block {block}, lane {lane}"
+                        );
+                    }
+                    if block + 1 < RESUME {
+                        continue;
+                    }
+                    let (report, deferred) = stream.poll_for_restart(None).unwrap();
+                    assert!(!report.reset && report.reset_reason.is_none() && deferred.is_none());
+                    assert_eq!(stream.peer_status(key), Some(multi::CLAIM_ACTIVE));
+                    assert_eq!(
+                        report.daw_progress,
+                        Some((multi::CLAIM_ACTIVE, (block + 1) as u64))
+                    );
+                    assert_eq!(report.timing.missed, 0);
+                    let status = report.wdm_recovery.unwrap();
+                    if block + 1 == RESUME {
+                        assert!(status.offline);
+                    }
+                    attached = !status.offline;
+                    assert_eq!(status.attempts, 1);
+                    assert_eq!(status.reconnecting, !resumed);
+                    assert_eq!(status.recovered, u64::from(resumed));
+                    assert_eq!(status.last_error, None);
+                    if !attached {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                assert!(resumed, "WDM port did not reopen");
+            });
+        });
+    }
+}
+
 // No WASAPI events arrive while ASIO and the DAW continue to exchange
 // changing PCM. Force both starvation and overflow, unplug, then reconnect.
 #[test]
@@ -506,20 +651,7 @@ fn windows_stall_cannot_interrupt_the_daw() {
     for (embedded, wdm) in [(false, false), (true, false), (false, true), (true, true)] {
         with_stereo_frames::<17, _>(2, BufferUse::Mixer, wdm, FRAMES, |stream, device| {
             if wdm {
-                let mut profile = routes(2);
-                // Add SPEAKERS 01 to the left input and tap HOST OUT into MIX 01.
-                for (group, bank) in [(2, 0), (3, 1)] {
-                    profile
-                        .set(Route {
-                            group,
-                            bank,
-                            row: 0,
-                            column: 0,
-                            level: 256,
-                        })
-                        .unwrap();
-                }
-                stream.update(profile).unwrap();
+                stream.update(stereo_with_wdm()).unwrap();
             }
             let routes_to_windows = [WINDOWS_IN, WINDOWS_OUT].map(|group| Route {
                 group,
@@ -529,26 +661,7 @@ fn windows_stall_cannot_interrupt_the_daw() {
                 level: 256,
             });
             let rack = install_test_rack(stream, routes_to_windows.into(), FRAMES, [0.; 2]);
-            let key = stream.add_daw(500).unwrap();
-            let mut daw = multi::Remote::reserve(key, 2, FRAMES, 48000., &routes(2)).unwrap();
-            let render = |_: multi::Block, input: &[f64], out: &mut [f64]| {
-                out.copy_from_slice(input);
-            };
-            if embedded {
-                assert!(daw.bind_embedded(move |b, input, out| {
-                    render(b, input, out);
-                    true
-                }));
-            }
-            daw.enable().unwrap();
-            std::thread::scope(|scope| {
-                if !embedded {
-                    scope.spawn(move || {
-                        for _ in 0..BLOCKS {
-                            assert!(daw.process(render).unwrap());
-                        }
-                    });
-                }
+            with_passthrough_daw(stream, embedded, BLOCKS, |_| {
                 for block in 0..BLOCKS {
                     if block == 192 {
                         let status = stream.windows_status();

@@ -118,6 +118,7 @@ pub struct Activity {
     pub timing: Timing,
     pub wdm: Option<asio_link_core::wdm::Monitor>,
     pub wdm_waits: Option<crate::vad::TransferWaits>,
+    pub wdm_recovery: Option<crate::vad::RecoveryStatus>,
     /// One bit per channel. Row order is DRIVER OUT, DRIVER IN, SPEAKERS,
     /// MIX, NETWORK IN/OUT and HOST IN/OUT.
     pub rows: [u64; 8],
