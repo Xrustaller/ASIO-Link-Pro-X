@@ -160,6 +160,29 @@ impl LaunchError {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum WdmStart {
+    Disabled,
+    Attach,
+    Resume(asio_link_host::vad::WdmRestart),
+}
+
+impl WdmStart {
+    pub(super) fn for_restart(live: &Live) -> Self {
+        if !live.wdm {
+            Self::Disabled
+        } else if let Some(restart) = live.stream().wdm_restart() {
+            Self::Resume(restart)
+        } else {
+            Self::Attach
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 pub(crate) unsafe fn try_launch(
     window: HWND,
     id: DriverId,
@@ -179,7 +202,12 @@ pub(crate) unsafe fn try_launch(
             profile: mixer.profile.clone(),
         }
     });
-    let mut live = open_device(window, preset, name, wdm, start, settings)?;
+    let mode = if wdm {
+        WdmStart::Attach
+    } else {
+        WdmStart::Disabled
+    };
+    let mut live = open_device(window, preset, name, mode, start, settings)?;
     if start {
         // A failed ticket or profile write cannot be fixed by reopening hardware.
         app(|mixer| live.confirm_start(mixer, true)).map_err(LaunchError::permanent)?;
@@ -220,11 +248,10 @@ pub(super) unsafe fn open(
     window: HWND,
     preset: Preset,
     name: &str,
-    wdm: bool,
-    start: bool,
+    mode: WdmStart,
     settings: tool::Prefs,
 ) -> Result<Live, String> {
-    open_device(window, preset, name, wdm, start, settings).map_err(|error| error.message)
+    open_device(window, preset, name, mode, true, settings).map_err(|error| error.message)
 }
 
 #[inline(never)]
@@ -232,7 +259,7 @@ unsafe fn open_device(
     window: HWND,
     preset: Preset,
     name: &str,
-    wdm: bool,
+    mode: WdmStart,
     start: bool,
     settings: tool::Prefs,
 ) -> Result<Live, LaunchError> {
@@ -254,7 +281,9 @@ unsafe fn open_device(
         message: asio_link_host::local_format!(FMT_COULD_NOT_OPEN_0X, name = name, e = error),
         retryable: error != E_INVALIDARG.0 && error != E_ACCESSDENIED.0,
     })?;
-    if wdm {
+    let wdm = mode.enabled();
+    let restarting = matches!(mode, WdmStart::Resume(_));
+    if matches!(mode, WdmStart::Attach) {
         bridge.attach_vad().map_err(|error| LaunchError {
             message: asio_link_host::local_format!(FMT_COULD_NOT_CONNECT_TO_ASIOVADPRO, e = error),
             retryable: matches!(
@@ -263,7 +292,11 @@ unsafe fn open_device(
             ),
         })?;
     }
-    let stream = Standalone::prepare(bridge, window.0, config).map_err(|error| {
+    let stream = match mode {
+        WdmStart::Resume(restart) => Standalone::prepare_restart(bridge, window.0, config, restart),
+        _ => Standalone::prepare(bridge, window.0, config),
+    }
+    .map_err(|error| {
         LaunchError::asio(
             asio_link_host::local_format!(FMT_COULD_NOT_INITIALIZE, name = name, e = error),
             error,
@@ -289,6 +322,12 @@ unsafe fn open_device(
     // Live drops the device before restoring any provisional Windows format,
     // including on failure of begin_device or the monitoring timer.
     let mut live = Live::new(StreamOwner::Device(Box::new(stream)), wdm);
+    if wdm && settings.format {
+        live.wdm_format = Some(wdm_format::FormatSync::new(
+            restarting,
+            policy.is_none() || !policy_warnings.is_empty(),
+        ));
+    }
     live.initial_flags = settings.flags();
     live.warnings.policy = policy_warnings;
     live.policy = policy;

@@ -15,6 +15,7 @@ pub use startup::start_ready;
 pub use startup::{can_toggle, daw_running, launch, toggle};
 pub(crate) use startup::{finish_launch, selected_driver, try_launch};
 mod recovery;
+mod wdm_format;
 use recovery::reopen;
 
 use super::*;
@@ -150,6 +151,7 @@ pub struct Live {
     owner: StreamOwner,
     pub(crate) warnings: devices::WdmWarnings,
     policy: Option<asio_link_host::warm::PolicySession>,
+    wdm_format: Option<wdm_format::FormatSync>,
     pub wdm: bool,
     pub initial_flags: [bool; 12],
     pub activity: Box<Activity>,
@@ -180,6 +182,7 @@ impl Live {
             wave: None,
             warnings: devices::WdmWarnings::default(),
             policy: None,
+            wdm_format: None,
             warm: Vec::new(),
             recover: true,
             recovered: false,
@@ -571,6 +574,15 @@ impl Live {
         self.started && self.clips.hot(row, channel, now)
     }
 
+    pub(crate) fn wdm_reconnecting(&self) -> bool {
+        self.started
+            && self.wdm
+            && self
+                .activity
+                .wdm_recovery
+                .is_some_and(|state| state.reconnecting)
+    }
+
     pub fn lost_row(&self, row: usize, now: Instant) -> bool {
         if !self.started {
             return false;
@@ -589,6 +601,15 @@ impl Live {
             ) || (self.wdm && matches!(row, SPEAKERS_ROW | MIX_ROW));
         }
         match row {
+            // Once the port is back, use each endpoint's own status even
+            // while the opposite direction is still being verified.
+            SPEAKERS_ROW | MIX_ROW => {
+                self.wdm
+                    && self
+                        .activity
+                        .wdm_recovery
+                        .is_some_and(|state| state.offline)
+            }
             HOST_INPUT_ROW | HOST_OUTPUT_ROW if self.primary.is_some() => {
                 match self.activity.daw_progress {
                     None | Some((DAW_UNCLAIMED | DAW_PAUSED, _)) => false,
@@ -643,6 +664,11 @@ impl Live {
                 self.stream().rate(),
                 self.stream().frames()
             );
+        }
+        // waiting() also controls the ASIO tray icon. WDM can be offline
+        // while the physical driver and every DAW continue rendering.
+        if self.wdm_reconnecting() {
+            return format!("WDM · {}", asio_link_host::tr!(RECONNECTING));
         }
         if self.tone || self.wave.is_some() {
             return asio_link_host::tr!(TEST_TONE_ON).into();

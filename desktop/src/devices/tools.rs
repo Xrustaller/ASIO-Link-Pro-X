@@ -153,7 +153,7 @@ pub(crate) fn check_tools(model: &mut App, managed: bool) {
 #[test]
 #[ignore = "isolated mock ASIO owner"]
 fn wdm_failure_survives_replacement_and_clean_stop() {
-    use asio_link_host::vad::TransferWaits;
+    use asio_link_host::vad::{Fault, RecoveryStatus, TransferWaits};
     let mut model = App::new();
     let mut failed = Live::simulated(model.profile.clone());
     failed.mock().silence().unwrap();
@@ -167,10 +167,49 @@ fn wdm_failure_survives_replacement_and_clean_stop() {
     failed.activity.timing.max_wdm_read = 22654;
     failed.activity.timing.max_wdm_write = 177;
     failed.activity.wdm.as_mut().unwrap().failed_reads = 7;
-    failed.activity.reset_reason = Some(asio_link_host::ResetReason::Wdm);
     model.live = Some(failed);
+    let active = asio_status(&model);
+    let session = model.live.as_mut().unwrap();
+    session.activity.wdm_recovery = Some(RecoveryStatus {
+        reconnecting: true,
+        offline: true,
+        attempts: 2,
+        recovered: 0,
+        last_error: Some(Fault::System(0x80070005u32 as i32)),
+    });
+    assert!(session.status().contains(tr!(RECONNECTING)));
+    assert!(session.waiting().is_none());
+    let now = std::time::Instant::now();
+    for row in 0..12 {
+        assert_eq!(
+            session.lost_row(row, now),
+            matches!(row as u32, SPEAKERS_IN | MIX_OUT)
+        );
+    }
+    assert_eq!(asio_status(&model), active);
+    assert!(module_status(&model).contains(tr!(RECONNECTING)));
+    let ongoing = wdm_diagnostics(&model);
+    assert!(ongoing.contains(&local_format!(FMT_WDM_RECOVERY, 2, 0)));
+    assert!(ongoing.contains("0x80070005"));
+
+    let session = model.live.as_mut().unwrap();
+    session.activity.wdm_recovery.as_mut().unwrap().offline = false;
+    assert!(session.status().contains(tr!(RECONNECTING)));
+    assert!(!session.lost_row(SPEAKERS_IN as usize, now));
+    assert!(!session.lost_row(MIX_OUT as usize, now));
+    session.activity.wdm_recovery = Some(RecoveryStatus {
+        attempts: 3,
+        recovered: 1,
+        ..Default::default()
+    });
+    assert!(!session.status().contains(tr!(RECONNECTING)));
+    assert!(!session.lost_row(SPEAKERS_IN as usize, now));
+    assert!(!session.lost_row(MIX_OUT as usize, now));
+    assert_eq!(asio_status(&model), active);
+    assert!(!wdm_diagnostics(&model).contains("0x80070005"));
     drop(live::detach(&mut model));
     let saved = wdm_diagnostics(&model);
+    assert!(saved.contains(&local_format!(FMT_WDM_RECOVERY, 3, 1)));
     assert!(saved.contains(&local_format!(FMT_WDM_WAITS, 23, 7, 7, 1)));
     assert!(saved.contains(&local_format!(FMT_WDM_MAXIMUM, 22654, 177)));
     assert!(saved.contains(&local_format!(FMT_WDM_ERRORS, 7, 0, 0)));

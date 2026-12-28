@@ -2,7 +2,7 @@ use super::*;
 #[inline(never)]
 unsafe fn negotiate(
     window: HWND,
-    mut prepare: impl FnMut(Preset, bool, tool::Prefs) -> Result<Live, String>,
+    mut prepare: impl FnMut(Preset, startup::WdmStart, tool::Prefs) -> Result<Live, String>,
 ) -> bool {
     let request = app(|mixer| {
         if mixer.switching || mixer.daw.is_none() {
@@ -25,7 +25,7 @@ unsafe fn negotiate(
             && mixer.driver.is_some();
         let change = live.stream().change_request(key, allowed)?;
         let previous_format = (live.stream().rate() as u32, live.stream().frames());
-        let wdm = live.wdm;
+        let wdm = startup::WdmStart::for_restart(live);
         let id = mixer.driver?;
         mixer.switching = true;
         Some((
@@ -58,7 +58,7 @@ unsafe fn negotiate(
                 channels,
                 profile,
             },
-            wdm,
+            wdm.clone(),
             settings,
         )?;
         if live.stream().rate() != hz as f64 || live.stream().frames() != frames {
@@ -80,7 +80,7 @@ unsafe fn negotiate(
         }
         Err(error) => {
             mixer.switching = false;
-            failed_reopen(mixer, wdm);
+            failed_reopen(mixer, wdm.enabled());
             mixer.note = error;
         }
     });
@@ -162,7 +162,7 @@ pub unsafe fn tick(window: HWND, id: usize) {
         return;
     }
     if negotiate(window, |preset, wdm, settings| {
-        open(window, preset, "ASIO", wdm, true, settings)
+        open(window, preset, "ASIO", wdm, settings)
     }) {
         refresh_state(window);
         return;
@@ -228,6 +228,8 @@ pub unsafe fn tick(window: HWND, id: usize) {
                 mixer.note = stopped_message(why, recording);
             });
         }
+    } else {
+        wdm_format::service();
     }
     refresh_state(window);
 }
@@ -288,9 +290,9 @@ fn format_change_tracks_the_settings_used_to_open_the_driver() {
     let request = thread::spawn(move || remote.request_change(44100, 256));
     let start = Instant::now();
     let mut attempted = vec![];
-    let mut prepare = |preset: Preset, wdm: bool, settings: tool::Prefs| {
+    let mut prepare = |preset: Preset, wdm: startup::WdmStart, settings: tool::Prefs| {
         attempted.push((settings.hz, settings.frames));
-        assert!(wdm && settings.strict && settings.allow32);
+        assert!(matches!(wdm, startup::WdmStart::Resume(_)) && settings.strict && settings.allow32);
         // The new rate is unavailable, so the same device must reopen at 48 kHz.
         if settings.hz == 44100 {
             return Err("unsupported rate".to_string());

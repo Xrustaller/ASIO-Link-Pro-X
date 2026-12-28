@@ -16,6 +16,7 @@ pub(super) unsafe fn reopen(window: HWND, why: &str, target: Option<DriverId>) {
     });
     let mut warnings = Vec::new();
     let recording = old.jobs[RECORDING_JOB].is_some();
+    let wdm_start = startup::WdmStart::for_restart(&old);
     let network = MediaRecovery::stop(window, &mut old, target.is_some(), &mut warnings);
     let Live {
         clients,
@@ -102,8 +103,7 @@ pub(super) unsafe fn reopen(window: HWND, why: &str, target: Option<DriverId>) {
                         profile: profile_copy,
                     },
                     &name,
-                    wdm,
-                    true,
+                    wdm_start.clone(),
                     prefs,
                 )?
             }

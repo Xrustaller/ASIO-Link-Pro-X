@@ -141,6 +141,7 @@ pub(crate) struct WdmSummary {
     max_read_us: u64,
     max_write_us: u64,
     waits: Option<asio_link_host::vad::TransferWaits>,
+    recovery: Option<asio_link_host::vad::RecoveryStatus>,
     failed_reads: u64,
     failed_writes: u64,
     invalid_formats: u64,
@@ -156,6 +157,9 @@ impl WdmSummary {
             max_read_us: timing.max_wdm_read,
             max_write_us: timing.max_wdm_write,
             waits: session.activity.wdm_waits,
+            recovery: session.activity.wdm_recovery.filter(|status| {
+                status.reconnecting || status.attempts > 0 || status.last_error.is_some()
+            }),
             failed_reads: stats.failed_reads,
             failed_writes: stats.failed_writes,
             invalid_formats: stats.invalid_formats,
@@ -168,6 +172,7 @@ impl WdmSummary {
             summary.failed_reads != 0
                 || summary.failed_writes != 0
                 || summary.invalid_formats != 0
+                || summary.recovery.is_some()
                 || summary.waits.is_some_and(|waits| {
                     waits.timeouts != 0 || waits.cancel_requests != 0 || waits.retired != 0
                 })
@@ -193,6 +198,24 @@ impl WdmSummary {
             self.failed_writes,
             self.invalid_formats
         ));
+        if let Some(recovery) = self.recovery {
+            text.push_str(&local_format!(
+                FMT_WDM_RECOVERY,
+                recovery.attempts,
+                recovery.recovered
+            ));
+            if let Some(error) = recovery.last_error {
+                use asio_link_host::{tr, vad::Fault};
+                let reason = match error {
+                    Fault::System(code) => format!("0x{code:08X}"),
+                    Fault::Layout => tr!(WDM_LAYOUT_MISMATCH).into(),
+                    Fault::Version => tr!(WDM_VERSION_MISMATCH).into(),
+                    Fault::Busy => tr!(WDM_DRIVER_BUSY).into(),
+                    Fault::Packet => tr!(WDM_PACKET_ERROR).into(),
+                };
+                text.push_str(&local_format!(FMT_WDM_RECONNECT_ERROR, reason));
+            }
+        }
         text
     }
 }
@@ -318,7 +341,11 @@ fn module_status(model: &App) -> String {
         "ASIO     {}\nWDM     {}\n{}     {}\nLOOPER     {}\n\
          NETWORK IN / OUT     {} / {}\nNETWORK 2 IN / OUT     {} / {}\nFLAC     {}",
         state(session.started),
-        state(session.wdm),
+        if session.wdm_reconnecting() {
+            tr!(RECONNECTING)
+        } else {
+            state(session.wdm)
+        },
         tr!(ASIO_CLIENTS),
         session.clients.len(),
         state(session.looping),

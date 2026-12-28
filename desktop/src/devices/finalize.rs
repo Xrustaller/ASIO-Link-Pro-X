@@ -12,6 +12,7 @@ const FINALIZER_POLL_MS: u32 = 40;
 #[derive(Default)]
 pub(crate) struct WdmWarnings {
     pub policy: Vec<String>,
+    pub resync: Vec<String>,
     pub windows: Option<String>,
     // Friendly names can change or be shared by multiple Windows outputs.
     outputs: std::collections::BTreeMap<String, String>,
@@ -23,6 +24,7 @@ impl WdmWarnings {
             .iter()
             .chain(self.outputs.values())
             .chain(&self.policy)
+            .chain(&self.resync)
     }
 
     fn observe(&mut self, id: &str, result: Result<(), String>) {

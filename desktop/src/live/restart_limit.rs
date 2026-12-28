@@ -23,12 +23,16 @@ impl RestartLimit {
         prior_activity: &Activity,
         current: &Activity,
     ) {
-        let wdm_failed = current.wdm.as_ref().is_some_and(|current_wdm| {
-            let previous = prior_activity.wdm.as_ref();
-            current_wdm.failed_reads > previous.map_or(0, |previous_wdm| previous_wdm.failed_reads)
-                || current_wdm.failed_writes
-                    > previous.map_or(0, |previous_wdm| previous_wdm.failed_writes)
-        });
+        // Only a transport without independent recovery can still require
+        // restarting ASIO after a sustained WDM failure.
+        let wdm_failed = current.wdm_recovery.is_none()
+            && current.wdm.as_ref().is_some_and(|current_wdm| {
+                let previous = prior_activity.wdm.as_ref();
+                current_wdm.failed_reads
+                    > previous.map_or(0, |previous_wdm| previous_wdm.failed_reads)
+                    || current_wdm.failed_writes
+                        > previous.map_or(0, |previous_wdm| previous_wdm.failed_writes)
+            });
         let client_progressing = !managed
             || current.daw_progress.is_some_and(|(state, done)| {
                 state == DAW_ACTIVE
@@ -72,6 +76,39 @@ impl RestartLimit {
         } else if elapsed >= STABLE_AUDIO && audio >= STABLE_AUDIO {
             *self = Self::default();
         }
+    }
+}
+
+#[test]
+fn independent_wdm_failure_does_not_consume_the_asio_restart_budget() {
+    for independent in [false, true] {
+        let mut limit = RestartLimit {
+            attempts: MAX_RESTARTS,
+            stable: None,
+        };
+        let mut previous = Activity::default();
+        let mut now = Instant::now();
+        for poll in 1..=31 {
+            now += Duration::from_millis(100);
+            let blocks = poll * 10;
+            let current = Activity {
+                blocks,
+                daw_progress: Some((DAW_ACTIVE, blocks)),
+                wdm: Some(asio_link_core::wdm::Monitor {
+                    failed_reads: blocks,
+                    failed_writes: blocks,
+                    ..Default::default()
+                }),
+                wdm_recovery: independent.then_some(asio_link_host::vad::RecoveryStatus {
+                    reconnecting: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            limit.observe(now, Duration::from_millis(10), true, &previous, &current);
+            previous = current;
+        }
+        assert_eq!(limit.attempts, if independent { 0 } else { MAX_RESTARTS });
     }
 }
 
