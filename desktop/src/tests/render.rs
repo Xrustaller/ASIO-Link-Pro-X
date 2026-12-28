@@ -525,6 +525,10 @@ pub(super) unsafe fn channel_indicators(window: HWND) {
                 rate: 48000,
                 latency_ms: 12,
                 drops: 3,
+                events: asio_link_host::wasapi::PortEvents {
+                    underruns: 3,
+                    ..Default::default()
+                },
                 peaks: [1.25, 0.5],
             };
             mixer.show_pair(WINDOWS_TAB).unwrap();

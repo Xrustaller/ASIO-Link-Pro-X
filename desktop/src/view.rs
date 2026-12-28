@@ -23,6 +23,18 @@ pub(crate) const PROBE_CHANNELS: usize = 32;
 pub(crate) const MAX_WDM_DELAY_MS: f64 = 50.;
 pub(crate) const MAX_NETWORK_DELAY_MS: f64 = 250.;
 const WINDOWS_LABEL_END: i32 = 162;
+const HINT_HEIGHT: i32 = 34;
+const HINT_LINE: i32 = 22;
+
+// Invalidate the previous bubble too when the new text needs fewer lines.
+pub(crate) fn hint_repaint_height(pin: Pin) -> i32 {
+    if matches!(pin.0, WINDOWS_IN | WINDOWS_OUT) {
+        HINT_HEIGHT + 2 * HINT_LINE
+    } else {
+        HINT_HEIGHT
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WindowsMeter {
     pub level: f32,

@@ -210,6 +210,7 @@ impl Port {
         let session = self.session();
         let shared = &self.shared;
         let online = session != 0;
+        let events = shared.queue.events();
         let status = PortStatus {
             online,
             rate: shared.device_rate.load(Relaxed),
@@ -219,7 +220,8 @@ impl Port {
             } else {
                 0
             },
-            drops: shared.queue.drops.load(Relaxed),
+            drops: events.total(),
+            events,
             peaks: words.map(|word| {
                 if online && (word >> 32) as u32 == session {
                     f32::from_bits(word as u32)
@@ -446,8 +448,7 @@ impl io::Stream for Stream<'_> {
     fn discontinuity(&mut self) -> Result<(), String> {
         // Drop queued samples and converter history together. Keep the WASAPI
         // session and all other slots running.
-        self.shared.queue.drops.fetch_add(1, Relaxed);
-        self.shared.queue.discard();
+        self.shared.queue.discontinuity();
         self.clear_filter()
     }
 

@@ -386,8 +386,8 @@ fn windows_preview() {
             channels: 2,
             rate: 48000,
             latency_ms: 33,
-            drops: 0,
             peaks: [0.24 + 0.12 * slot as f32, 0.18 + 0.14 * slot as f32],
+            ..Default::default()
         };
         live.windows_status.outputs[slot] = status;
         status.channels = mixer.windows.inputs[slot].as_ref().unwrap().channels;

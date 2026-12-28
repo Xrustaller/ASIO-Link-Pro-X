@@ -8,6 +8,7 @@ const SAME_BLOCK_GRACE: Duration = Duration::from_millis(100);
 const LEVEL_RELEASE: Duration = Duration::from_millis(250);
 const IDLE_AFTER: Duration = Duration::from_millis(500);
 const PEAK_FALL: Duration = Duration::from_millis(900);
+const WINDOWS_WARNING_HOLD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default)]
 struct PeakMarker {
@@ -75,6 +76,7 @@ pub(super) struct Display {
     // only by the fast timer, so measure elapsed time independently.
     windows_clock: MeterClock,
     windows_sessions: wasapi::SessionIds,
+    windows_warnings: [[Option<Instant>; wasapi::SLOTS]; 2],
     windows: [[WindowsLane; 2 * wasapi::SLOTS]; 2],
     active: Option<Instant>,
     interval: u32,
@@ -129,6 +131,7 @@ impl Display {
             for (slot, port) in ports.iter_mut().enumerate() {
                 if self.windows_sessions[row][slot] != sessions[row][slot] {
                     *port = wasapi::PortStatus::default();
+                    self.windows_warnings[row][slot] = None;
                     self.windows[row][windows_lanes(slot)].fill(WindowsLane::default());
                 }
             }
@@ -152,11 +155,23 @@ impl Display {
         ] {
             for (slot, (before, port)) in previous_ports.iter().zip(current_ports).enumerate() {
                 let pair = &mut self.windows[row][windows_lanes(slot)];
+                let warning = &mut self.windows_warnings[row][slot];
                 if before.online != port.online
                     || before.rate != port.rate
                     || before.channels != port.channels
                 {
                     pair.fill(WindowsLane::default());
+                    *warning = None;
+                } else if port.online && port.drops > before.drops && elapsed < WINDOWS_WARNING_HOLD
+                {
+                    // Totals survive a reopen. Warn only about new events seen
+                    // during continuous polling, never history from the tray.
+                    *warning = Some(now);
+                } else if warning
+                    .is_some_and(|at| now.saturating_duration_since(at) >= WINDOWS_WARNING_HOLD)
+                {
+                    *warning = None;
+                    dirty = true;
                 }
                 if !port.online {
                     continue;
@@ -251,6 +266,10 @@ impl Display {
 }
 
 impl Live {
+    pub(crate) fn windows_warning(&self, group: u32, slot: usize) -> bool {
+        self.meters.windows_warnings[usize::from(group == WINDOWS_OUT)][slot].is_some()
+    }
+
     pub(crate) fn windows_meter(
         &self,
         Pin(group, channel): Pin,
@@ -355,6 +374,52 @@ pub(super) unsafe fn frame(window: HWND) {
     if let Some(changes) = changes {
         surface::refresh_meters(window, changes);
     }
+}
+
+#[test]
+fn windows_warnings_follow_new_events_per_session_and_expire_even_in_silence() {
+    let mut display = Display::default();
+    let now = Instant::now();
+    let tick = Duration::from_millis(30);
+    let mut sessions = wasapi::SessionIds::default();
+    sessions[0][3] = 1;
+    sessions[1][3] = 2;
+    let mut initial = wasapi::Status::default();
+    display.retain_windows(&mut initial, sessions);
+    initial.inputs[3].online = true;
+    initial.outputs[3].online = true;
+    display.update_windows(&Default::default(), &initial, 0, now);
+
+    let mut gaps = initial;
+    gaps.inputs[3].drops = 1;
+    gaps.outputs[3].drops = 2;
+    assert!(display.update_windows(&initial, &gaps, 1, now + tick));
+    assert_eq!(display.windows_warnings[0][3], Some(now + tick));
+    assert_eq!(display.windows_warnings[1][3], Some(now + tick));
+    assert_eq!(display.windows_warnings[0][0], None);
+
+    // Both totals survive the reopen, but only the output changes session.
+    let mut previous = gaps;
+    sessions[1][3] = 3;
+    display.retain_windows(&mut previous, sessions);
+    display.update_windows(&previous, &gaps, 2, now + 2 * tick);
+    assert_eq!(display.windows_warnings[1][3], None);
+    assert_eq!(display.windows_warnings[0][3], Some(now + tick));
+
+    let mut more = gaps;
+    more.inputs[3].drops += 1;
+    display.update_windows(&gaps, &more, 3, now + 3 * tick);
+    let end = now + 3 * tick + WINDOWS_WARNING_HOLD;
+    assert!(!display.update_windows(&more, &more, 4, end - tick));
+    assert!(display.update_windows(&more, &more, 5, end));
+    assert_eq!(display.windows_warnings[0][3], None);
+    assert!(!display.update_windows(&more, &more, 6, end + tick));
+
+    // Polling paused while minimized. The first reading is a new baseline.
+    let mut resumed = more;
+    resumed.inputs[3].drops += 1;
+    display.update_windows(&more, &resumed, 7, end + Duration::from_secs(30));
+    assert_eq!(display.windows_warnings[0][3], None);
 }
 
 #[test]

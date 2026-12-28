@@ -21,7 +21,7 @@ fn render_stall_does_not_splice_pre_gap_audio_into_a_trimmed_queue() {
             assert!(queue.push(64, |_| [0.; 2]));
         }
         assert!(queue.primed() && queue.fill() > 3 * queue.target());
-        assert_eq!(queue.drops.load(Relaxed), 0);
+        assert_eq!(queue.events().total(), 0);
         stream.render(&mut packet).unwrap();
         assert!(packet.iter().all(|&x| x == 0.), "old audio at {hz} Hz");
         for _ in 0..5 {
@@ -31,8 +31,10 @@ fn render_stall_does_not_splice_pre_gap_audio_into_a_trimmed_queue() {
             stream.render(&mut packet).unwrap();
         }
         assert!(packet[frames - 1] < -0.4, "no recovery at {hz} Hz");
-        assert_eq!(queue.drops.load(Relaxed), 1);
-        assert!(port.take_status().online);
+        let status = port.take_status();
+        assert_eq!(status.drops, 1);
+        assert_eq!(status.events.trims, 1);
+        assert!(status.online);
     }
 }
 
@@ -54,7 +56,11 @@ fn capture_gap_preserves_headroom_and_drains_only_the_interrupted_tail() {
         stream.capture(&[0.; FRAMES]).unwrap();
         // Each starvation adds 4 ms at 48 kHz.
         assert_eq!(queue.target(), queue.base + step * 192);
-        assert_eq!(port.take_status().latency_ms, initial + step as u32 * 4);
+        let status = port.take_status();
+        assert_eq!(status.latency_ms, initial + step as u32 * 4);
+        assert_eq!(status.events.underruns, step as u64);
+        assert_eq!(status.events.discontinuities, step as u64);
+        assert_eq!(status.drops, 2 * step as u64);
         assert!(queue.push(queue.target(), |_| [0.; 2]));
         assert!(queue.pop(queue.fill(), |_, samples| assert_eq!(samples, [0.; 2])));
     }

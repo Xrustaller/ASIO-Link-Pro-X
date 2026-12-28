@@ -1044,46 +1044,80 @@ unsafe fn draw_channel_hint(
     let (dc, window_width) = (canvas.dc, grid.w);
     if let Some(pin) = model.hover_pin {
         let peak = PeakHint::read(model, now);
-        let alias = model
-            .endpoints
-            .pin
-            .filter(|p| *p == pin)
-            .and_then(|_| model.endpoints.label(model.wdm_width()))
-            .or_else(|| windows_audio::hint(model, pin));
-        if peak.is_none() && alias.is_none() {
-            return;
-        }
-        let text = alias.unwrap_or_else(|| pin_text(pin, model.tab(), model.wdm_width()));
-        let (left, top, right, _) = grid.cell(pin, model);
-        let mut size = windows::Win32::Foundation::SIZE::default();
-        canvas.select_font(1);
-        let _ = GetTextExtentPoint32W(dc, canvas.wide(&text), &mut size);
         // Reserve stable space for the number so the bubble never moves with the signal.
         let readout = if peak.is_some() { 146 } else { 0 };
-        let width = (size.cx + 26 + readout).clamp(100, window_width - 2 * layout::GRID_MARGIN);
+        let max_width = window_width - 2 * layout::GRID_MARGIN;
+        const PADDING: i32 = 26;
+        canvas.select_font(1);
+        let mut measure = |text: &str| {
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, canvas.wide(text), &mut size);
+            size.cx
+        };
+        let lines = if let Some(lines) =
+            windows_audio::hint(model, pin, max_width - PADDING, readout, &mut measure)
+        {
+            lines
+        } else {
+            let alias = model
+                .endpoints
+                .pin
+                .filter(|p| *p == pin)
+                .and_then(|_| model.endpoints.label(model.wdm_width()));
+            if peak.is_none() && alias.is_none() {
+                return;
+            }
+            let title = alias.unwrap_or_else(|| pin_text(pin, model.tab(), model.wdm_width()));
+            [title, String::new(), String::new()]
+        };
+        let (left, top, right, _) = grid.cell(pin, model);
+        let mut title_top = top - HINT_HEIGHT;
+        let mut width = measure(&lines[0]) + readout;
+        for line in lines[1..].iter().filter(|s| !s.is_empty()) {
+            width = width.max(measure(line));
+            title_top -= HINT_LINE;
+        }
+        let width = (width + PADDING).clamp(100, max_width);
         let x = ((left + right - width) / 2).clamp(
             layout::GRID_MARGIN,
             window_width - layout::GRID_MARGIN - width,
         );
         let ink = tone(pin.0);
-        canvas.rect((x, top - 34, x + width, top - 3), 0x111c2a, ink, 6);
+        let title_bottom = title_top + HINT_HEIGHT - 3;
+        canvas.rect((x, title_top, x + width, top - 3), 0x111c2a, ink, 6);
         canvas.label(
-            (x + 8, top - 34, x + width - readout - 8, top - 3),
-            &text,
+            (x + 8, title_top, x + width - readout - 8, title_bottom),
+            &lines[0],
             TEXT,
             1,
             true,
         );
+        // Share the title's bottom padding with the first line of details.
+        let mut y = title_bottom - 4;
+        for line in lines[1..].iter().filter(|s| !s.is_empty()) {
+            canvas.label(
+                (x + 8, y, x + width - 8, y + HINT_LINE),
+                line,
+                TEXT,
+                1,
+                true,
+            );
+            y += HINT_LINE;
+        }
         if let Some(peak) = peak {
             let divider = x + width - readout;
-            canvas.line((divider, top - 27), (divider, top - 10), 0x364659);
+            canvas.line(
+                (divider, title_top + 7),
+                (divider, title_bottom - 7),
+                0x364659,
+            );
             let color = if peak.tenths.is_some_and(|db| db > 0) {
                 0xff6879
             } else {
                 MINT
             };
             canvas.label(
-                (divider + 3, top - 34, x + width - 4, top - 3),
+                (divider + 3, title_top, x + width - 4, title_bottom),
                 &peak.label(),
                 color,
                 1,

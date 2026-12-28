@@ -152,7 +152,8 @@ pub(super) unsafe fn refresh_areas(win: HWND, changes: [u64; 12], areas: &[Area]
                 mark((10, top, grid.w - 10, bottom));
                 if let Some(pin) = model.hover_pin.filter(|pin| pin.0 == group) {
                     // Hints extend above the meters and can cover controls.
-                    mark((0, grid.cell(pin, model).1 - 34, grid.w, top + 6));
+                    let above = grid.cell(pin, model).1 - hint_repaint_height(pin);
+                    mark((0, above, grid.w, top + 6));
                     meters_only = false;
                 }
             }

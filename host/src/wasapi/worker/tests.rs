@@ -441,6 +441,7 @@ fn capture_gap_clears_queued_audio_and_converter_history_only_once() {
     let status = port.take_status();
     assert_eq!(status.latency_ms, delay);
     assert_eq!(status.drops, 1);
+    assert_eq!(status.events.discontinuities, 1);
     assert!(status.online);
 }
 
@@ -645,6 +646,23 @@ fn invalid_device_or_route_is_rejected_before_starting_any_worker() {
 }
 
 #[test]
+fn capture_trim_counts_once_and_port_history_survives_reopen() {
+    let port = Port::new(&endpoint("mic", 1), Access::Capture, RATE, FRAMES);
+    let mut stream = Stream::new(&port.shared, true);
+    stream.opened(RATE, 1, 10).unwrap();
+    let queue = &port.shared.queue;
+    for _ in 0..4 {
+        assert!(queue.push(queue.target(), |_| [0.; 2]));
+    }
+    assert!(queue.pop(FRAMES, |_, _| {}));
+    let status = port.take_status();
+    assert_eq!(status.events.trims, 1);
+    assert_eq!(status.drops, 1);
+    stream.opened(44100, 1, 10).unwrap();
+    assert_eq!(port.take_status().events, status.events);
+}
+
+#[test]
 fn queue_overflow_and_starvation_reprime_without_corrupting_stereo() {
     let queue = Queue::new(48000, FRAMES);
     assert!(!queue.push(usize::MAX, |_| panic!()));
@@ -652,11 +670,15 @@ fn queue_overflow_and_starvation_reprime_without_corrupting_stereo() {
     assert!(queue.pop(queue.base, |i, p| assert_eq!(p, [i as f32, -(i as f32)])));
     assert!(!queue.pop(FRAMES, |_, _| panic!()));
     assert!(!queue.primed());
-    assert_eq!(queue.drops.load(Relaxed), 2);
+    let events = queue.events();
+    assert_eq!(events.overflows, 1);
+    assert_eq!(events.underruns, 1);
+    assert_eq!(events.total(), 2);
     assert!(queue.push(FRAMES, |_| [1., 1.]));
     assert!(!queue.pop(FRAMES, |_, _| panic!()));
     queue.reset();
     assert_eq!(queue.fill(), 0);
+    assert_eq!(queue.events(), events);
 }
 
 #[test]
@@ -680,7 +702,8 @@ fn overflow_replaces_stale_audio_and_invalidates_an_inflight_read() {
     assert!(queue.pop(queue.base, |i, pair| {
         assert_eq!(pair, if i < 64 { [0.25, 0.5] } else { [0.75, 1.] });
     }));
-    assert_eq!(queue.drops.load(Relaxed), 1);
+    assert_eq!(queue.events().overflows, 1);
+    assert_eq!(queue.events().total(), 1);
 }
 
 #[test]
@@ -714,9 +737,9 @@ fn long_device_period_and_small_asio_blocks_work_in_both_directions() {
         assert!(render.push(64, |_| [0.25, -0.5]));
     }
     assert_eq!(capture.fill(), 0);
-    assert_eq!(capture.drops.load(Relaxed), 9);
+    assert_eq!(capture.events().total(), 9);
     assert!(render.pop(4800, |_, frame| assert_eq!(frame, [0.25, -0.5])));
-    assert_eq!(render.drops.load(Relaxed), 0);
+    assert_eq!(render.events().total(), 0);
 }
 
 #[test]
@@ -844,7 +867,7 @@ fn independent_device_clocks_stabilize_capture_and_render_queues() {
         render.smoothed_skew_secs
     );
     for queue in [&source.shared.queue, &sink.shared.queue] {
-        assert_eq!(queue.drops.load(Relaxed), 0);
+        assert_eq!(queue.events().total(), 0);
         assert!(
             queue.fill().abs_diff(queue.base - FRAMES) < FRAMES,
             "{}",

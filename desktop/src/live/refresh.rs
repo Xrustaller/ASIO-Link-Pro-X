@@ -4,7 +4,6 @@ use super::*;
 
 // Logical pixels. Extend the repaint beyond the cell to cover its label and border.
 const TOOLBAR_BOTTOM: i32 = 98;
-const HINT_HEIGHT: i32 = 34;
 const LABEL_HEIGHT: i32 = 32;
 const FOOTER_HEIGHT: i32 = 44;
 const NETWORK_CONTROLS_WIDTH: i32 = 350;
@@ -137,7 +136,7 @@ fn changes(
     if previous.peak_hint != next.peak_hint {
         if let Some(hint) = next.peak_hint.or(previous.peak_hint) {
             let top = layout.cell(hint.pin, mixer).1;
-            areas.push((0, top - HINT_HEIGHT, layout.w, top + 2));
+            areas.push((0, top - hint_repaint_height(hint.pin), layout.w, top + 2));
         }
     }
     for (direction, changed) in labels.into_iter().enumerate() {

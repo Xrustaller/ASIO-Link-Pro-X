@@ -1,5 +1,6 @@
 //! One producer, one consumer. A frame always crosses the thread boundary
 //! as one word, including for mono devices (the right lane is zero).
+use super::PortEvents;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -15,7 +16,10 @@ pub(super) struct Queue {
     pub base: usize,
     extra: AtomicUsize,
     starved: AtomicBool,
-    pub drops: AtomicU64,
+    underruns: AtomicU64,
+    overflows: AtomicU64,
+    trims: AtomicU64,
+    discontinuities: AtomicU64,
 }
 
 impl Queue {
@@ -39,8 +43,26 @@ impl Queue {
             base: target,
             extra: AtomicUsize::new(0),
             starved: AtomicBool::new(false),
-            drops: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
+            trims: AtomicU64::new(0),
+            discontinuities: AtomicU64::new(0),
         }
+    }
+
+    // Sum on the monitoring side. Each incident still costs one atomic increment.
+    pub fn events(&self) -> PortEvents {
+        PortEvents {
+            underruns: self.underruns.load(Relaxed),
+            overflows: self.overflows.load(Relaxed),
+            trims: self.trims.load(Relaxed),
+            discontinuities: self.discontinuities.load(Relaxed),
+        }
+    }
+
+    pub fn discontinuity(&self) {
+        self.discontinuities.fetch_add(1, Relaxed);
+        self.discard();
     }
 
     pub fn reset(&self) {
@@ -51,7 +73,7 @@ impl Queue {
 
     /// Invalidate outstanding reservations without waiting for a callback.
     /// A gap in the same session preserves the target and starvation signal.
-    pub fn discard(&self) {
+    fn discard(&self) {
         let skip = 2 * self.data.len();
         let base = self.write.fetch_add(skip, AcqRel).wrapping_add(skip);
         self.large_packet.store(0, Relaxed);
@@ -116,7 +138,7 @@ impl Queue {
             return false; // Endpoint is resetting.
         }
         if frames > self.capacity() {
-            self.drops.fetch_add(1, Relaxed);
+            self.overflows.fetch_add(1, Relaxed);
             return false;
         }
         if used > self.capacity() - frames {
@@ -127,10 +149,10 @@ impl Queue {
                 .compare_exchange(read, start << 1, AcqRel, Acquire)
             {
                 Ok(_) => {
-                    self.drops.fetch_add(1, Relaxed);
+                    self.overflows.fetch_add(1, Relaxed);
                 }
                 Err(current) if Self::distance(start, current) > self.capacity() - frames => {
-                    self.drops.fetch_add(1, Relaxed);
+                    self.overflows.fetch_add(1, Relaxed);
                     return false;
                 }
                 Err(_) => {}
@@ -180,7 +202,7 @@ impl Queue {
             .compare_exchange(start, next, AcqRel, Acquire)
             .is_ok()
         {
-            self.drops.fetch_add(1, Relaxed);
+            self.trims.fetch_add(1, Relaxed);
         }
     }
 
@@ -216,7 +238,7 @@ impl Queue {
                 .compare_exchange(start, end << 1, Release, Relaxed)
                 .is_ok()
             {
-                self.drops.fetch_add(1, Relaxed);
+                self.underruns.fetch_add(1, Relaxed);
                 self.starved.store(true, Release);
             }
             return false;
@@ -244,7 +266,7 @@ impl Queue {
             .compare_exchange(start, next, Release, Relaxed)
             .is_ok();
         if committed && skip != 0 {
-            self.drops.fetch_add(1, Relaxed);
+            self.trims.fetch_add(1, Relaxed);
         }
         committed
     }

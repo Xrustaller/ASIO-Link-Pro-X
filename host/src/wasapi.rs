@@ -46,13 +46,31 @@ pub struct Status {
 /// Capture, then playback, by slot. Zero means no open stream.
 pub type SessionIds = [[u32; SLOTS]; 2];
 
+/// Counts events over the lifetime of a port, including device reopens.
+/// A single event can affect any number of audio frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortEvents {
+    pub underruns: u64,
+    pub overflows: u64,
+    pub trims: u64,
+    pub discontinuities: u64,
+}
+
+impl PortEvents {
+    pub fn total(self) -> u64 {
+        self.underruns + self.overflows + self.trims + self.discontinuities
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PortStatus {
     pub online: bool,
     pub channels: usize,
     pub rate: u32,
     pub latency_ms: u32,
+    /// Total events, retained for consumers of the original meter API.
     pub drops: u64,
+    pub events: PortEvents,
     pub peaks: [f32; 2],
 }
 
