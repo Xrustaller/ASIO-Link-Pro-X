@@ -2,6 +2,41 @@ use super::*;
 use asio_link_core::pcm::{Channel, Format};
 
 #[test]
+fn render_stall_does_not_splice_pre_gap_audio_into_a_trimmed_queue() {
+    for (hz, frames) in [(48_000, 480), (44_100, 441)] {
+        let port = Port::new(&endpoint("usb", 1), Access::Shared, RATE, 64);
+        let mut stream = Stream::new(&port.shared, false);
+        stream.opened(hz, 1, 10).unwrap();
+        let q = &port.shared.queue;
+        let mut packet = vec![0.; frames];
+        for _ in 0..25 {
+            assert!(q.push(64, |_| [0.75, 0.]));
+        }
+        stream.render(&mut packet).unwrap();
+        assert!(q.primed() && packet[frames - 1] > 0.5);
+
+        // The ASIO producer keeps writing for 100 ms while render stalls.
+        // This triggers a trim on read, not an overflow on write.
+        for _ in 0..75 {
+            assert!(q.push(64, |_| [0.; 2]));
+        }
+        assert!(q.primed() && q.fill() > 3 * q.target());
+        assert_eq!(q.drops.load(Relaxed), 0);
+        stream.render(&mut packet).unwrap();
+        assert!(packet.iter().all(|&x| x == 0.), "old audio at {hz} Hz");
+        for _ in 0..5 {
+            for _ in 0..8 {
+                assert!(q.push(64, |_| [-0.5, 0.]));
+            }
+            stream.render(&mut packet).unwrap();
+        }
+        assert!(packet[frames - 1] < -0.4, "no recovery at {hz} Hz");
+        assert_eq!(q.drops.load(Relaxed), 1);
+        assert!(port.take_status().online);
+    }
+}
+
+#[test]
 fn capture_gap_preserves_headroom_and_drains_only_the_interrupted_tail() {
     let port = Port::new(&endpoint("mic", 1), Access::Capture, RATE, 64);
     let mut stream = Stream::new(&port.shared, true);

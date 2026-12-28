@@ -144,7 +144,49 @@ impl Queue {
             .is_ok()
     }
 
-    pub fn pop(&self, n: usize, mut take: impl FnMut(usize, [f32; 2])) -> bool {
+    // A long device period is not a stall. Never trim a single burst
+    // just because the other side uses a much smaller ASIO block.
+    fn skip(&self, available: usize, target: usize) -> usize {
+        let target = target.max(self.large_packet.load(Relaxed));
+        if available > 3 * target {
+            available - target
+        } else {
+            0
+        }
+    }
+
+    // Decide once per render packet, before playing any converter tail.
+    // Revoke priming on a trim just as the producer does on overflow.
+    pub fn trim_render(&self, n: usize) {
+        let start = self.read.load(Acquire);
+        let end = self.write.load(Acquire);
+        let available = Self::distance(end, start);
+        if available > self.capacity() {
+            return;
+        }
+        let skip = self.skip(available, self.target().max(n));
+        if skip == 0 {
+            return;
+        }
+        let next = (start >> 1).wrapping_add(skip) << 1;
+        if self
+            .read
+            .compare_exchange(start, next, AcqRel, Acquire)
+            .is_ok()
+        {
+            self.drops.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn pop(&self, n: usize, take: impl FnMut(usize, [f32; 2])) -> bool {
+        self.read_frames(n, true, take)
+    }
+
+    pub fn pop_render(&self, n: usize, take: impl FnMut(usize, [f32; 2])) -> bool {
+        self.read_frames(n, false, take)
+    }
+
+    fn read_frames(&self, n: usize, trim: bool, mut take: impl FnMut(usize, [f32; 2])) -> bool {
         let start = self.read.load(Acquire);
         let end = self.write.load(Acquire);
         let available = Self::distance(end, start);
@@ -168,11 +210,8 @@ impl Queue {
             }
             return false;
         }
-        // A long device period is not a stall. Never trim a single burst
-        // just because the other side uses a much smaller ASIO block.
-        let target = target.max(self.large_packet.load(Relaxed));
-        let skip = if available > 3 * target {
-            available - target
+        let skip = if trim {
+            self.skip(available, target)
         } else {
             0
         };

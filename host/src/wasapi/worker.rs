@@ -350,8 +350,11 @@ impl<'a> Stream<'a> {
             return Err("WASAPI packet exceeds the audio buffer".into());
         }
         let starved = q.take_starvation();
-        // A stalled render worker can return to a queue already replaced
-        // by the ASIO producer. Its old converter tail is no longer valid.
+        // A stall can trim old audio here or replace the queue on overflow.
+        // In either case the old converter tail is no longer valid.
+        if !self.input {
+            q.trim_render(n);
+        }
         let replaced = !self.input && !self.cold && !q.primed();
         if (starved || replaced) && !self.source.is_empty() {
             self.clear_filter()?;
@@ -510,7 +513,7 @@ impl io::Stream for Stream<'_> {
                     return Err("WASAPI render packet exceeds the audio buffer".into());
                 }
                 self.source.resize(needed * c, 0.);
-                if !self.shared.queue.pop(needed, |i, [l, r]| {
+                if !self.shared.queue.pop_render(needed, |i, [l, r]| {
                     self.source[i] = f64::from(l);
                     if c == 2 {
                         self.source[needed + i] = f64::from(r);
