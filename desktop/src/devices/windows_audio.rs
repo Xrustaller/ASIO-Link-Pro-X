@@ -35,7 +35,8 @@ impl List {
         let mut devices = result.unwrap_or_default();
         let mut ids = std::collections::BTreeSet::new();
         devices.retain(|d| ids.insert(d.id.clone()));
-        devices.sort_by_cached_key(|d| (d.name.to_lowercase(), d.id.clone()));
+        // Keep exact duplicates together for numbering even when case variants share a sort key.
+        devices.sort_by_cached_key(|d| (d.name.to_lowercase(), d.name.clone(), d.id.clone()));
         // A hardware width change affects which lanes may keep their
         // routes. An unknown format (rate 0) is only a stereo fallback.
         for selected in self.slots.iter_mut().flatten() {
@@ -53,14 +54,14 @@ impl List {
                 } else {
                     port.name.clone()
                 };
-                let width = if port.channels == 1 {
-                    tr!(WINDOWS_MONO)
-                } else {
-                    tr!(WINDOWS_STEREO)
-                };
-                label.push_str(&format!("  ·  {width}"));
+                // When the format is unknown, two channels is only a routing fallback.
                 if port.rate != 0 {
-                    label.push_str("  ·  ");
+                    let width = if port.channels == 1 {
+                        tr!(WINDOWS_MONO)
+                    } else {
+                        tr!(WINDOWS_STEREO)
+                    };
+                    label.push_str(&format!("  ·  {width}  ·  "));
                     label.push_str(&local_format!(FMT_WINDOWS_RATE, port.rate));
                 }
                 self.choices.push(Choice {

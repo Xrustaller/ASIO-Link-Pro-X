@@ -4,7 +4,11 @@ use asio_link_host::{local_format, tr, wasapi::PortStatus};
 
 fn status_text(rate: u32, status: Option<PortStatus>, detail: bool) -> (String, u32) {
     let Some(s) = status else {
-        return (local_format!(FMT_WINDOWS_RATE, rate), DIM);
+        let text = match rate {
+            0 => "—".to_owned(),
+            _ => local_format!(FMT_WINDOWS_RATE, rate),
+        };
+        return (text, DIM);
     };
     let (mut text, color) = if s.online {
         (
@@ -28,6 +32,19 @@ fn status_text(rate: u32, status: Option<PortStatus>, detail: bool) -> (String, 
         text.push_str(&format!("↓{}", s.drops));
     }
     (text, if s.online { 0xffc460 } else { color })
+}
+
+#[test]
+fn unknown_device_rate_is_hidden_until_the_stream_opens() {
+    let active = PortStatus {
+        online: true,
+        rate: 48000,
+        ..Default::default()
+    };
+    for detail in [false, true] {
+        assert_eq!(status_text(0, None, detail), ("—".to_owned(), DIM));
+        assert!(status_text(0, Some(active), detail).0.contains("48000"));
+    }
 }
 
 pub(super) fn hint(a: &App, pin: Pin) -> Option<String> {

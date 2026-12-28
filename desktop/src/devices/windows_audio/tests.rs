@@ -25,6 +25,25 @@ fn inventory(input: bool) -> Result<Vec<Endpoint>, String> {
 }
 
 #[test]
+fn choices_number_duplicate_names_even_when_case_variants_interleave_by_id() {
+    let mut list = List::default();
+    list.refresh(Ok(vec![
+        port("c", "USB", 2),
+        port("b", "usb", 2),
+        port("a", "USB", 2),
+    ]));
+    let [first, second, other] = list.choices.as_slice() else {
+        panic!("expected three devices");
+    };
+    assert_eq!(first.port.id, "a");
+    assert!(first.label.starts_with("#1  USB"));
+    assert_eq!(second.port.id, "c");
+    assert!(second.label.starts_with("#2  USB"));
+    assert_eq!(other.port.id, "b");
+    assert!(other.label.starts_with("usb"));
+}
+
+#[test]
 fn choices_preserve_ids_and_offline_slots_across_refresh() {
     let a = port("a", "USB", 1);
     let b = port("b", "USB", 1);
@@ -55,6 +74,7 @@ fn choices_preserve_ids_and_offline_slots_across_refresh() {
     let mut unknown = port("b", "USB", 2);
     unknown.rate = 0;
     list.refresh(Ok(vec![unknown]));
+    assert_eq!(list.choices[0].label, "USB");
     assert_eq!(list.slots[3].as_ref().unwrap().channels, 1);
     list.refresh(Ok(vec![port("b", "USB", 2)]));
     assert_eq!(list.slots[3].as_ref().unwrap().channels, 2);
