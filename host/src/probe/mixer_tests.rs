@@ -503,8 +503,24 @@ fn windows_stall_cannot_interrupt_the_daw() {
         format: Format::I24,
         stride: 3,
     };
-    for embedded in [false, true] {
-        with_stereo_frames::<17, _>(2, BufferUse::Mixer, false, FRAMES, |stream, device| {
+    for (embedded, wdm) in [(false, false), (true, false), (false, true), (true, true)] {
+        with_stereo_frames::<17, _>(2, BufferUse::Mixer, wdm, FRAMES, |stream, device| {
+            if wdm {
+                let mut profile = routes(2);
+                // Add SPEAKERS 01 to the left input and tap HOST OUT into MIX 01.
+                for (group, bank) in [(2, 0), (3, 1)] {
+                    profile
+                        .set(Route {
+                            group,
+                            bank,
+                            row: 0,
+                            column: 0,
+                            level: 256,
+                        })
+                        .unwrap();
+                }
+                stream.update(profile).unwrap();
+            }
             let routes_to_windows = [WINDOWS_IN, WINDOWS_OUT].map(|group| Route {
                 group,
                 bank: 0,
@@ -543,7 +559,19 @@ fn windows_stall_cannot_interrupt_the_daw() {
                         rack.online(true);
                     }
                     let half = block % 2;
-                    let expected: [[f64; FRAMES]; 2] = std::array::from_fn(|lane| {
+                    // Both WDM directions share the same outstanding request.
+                    // Resume with an impulse in the very first frame.
+                    let pending = wdm && (64..384).contains(&block);
+                    TRANSFER_PENDING.set(pending);
+                    CAPTURE.set(None);
+                    if wdm {
+                        let mut signal = [0; BLOCK_FRAMES];
+                        if block == 384 {
+                            signal[0] = 8192;
+                        }
+                        INPUT.set(Some(signal));
+                    }
+                    let mut expected: [[f64; FRAMES]; 2] = std::array::from_fn(|lane| {
                         std::array::from_fn(|n| {
                             let code = (1 + block * FRAMES + n) as f64 / 65536.;
                             if lane == 0 {
@@ -562,6 +590,17 @@ fn windows_stall_cannot_interrupt_the_daw() {
                             codec.encode_device(samples, bytes).unwrap();
                         }
                         ((*device.callback).switch)(half as i32, 1);
+                        if wdm && block == 384 {
+                            // The legacy WDM codec maps positive PCM16 full scale to 1.
+                            expected[0][0] += 8192. / f64::from(i16::MAX);
+                        }
+                        if wdm {
+                            let mix = CAPTURE.take();
+                            assert_eq!(mix.is_none(), pending, "block {block}");
+                            if let Some(samples) = mix {
+                                assert!((samples[0] as f64 - expected[0][0]).abs() < 0.0001);
+                            }
+                        }
                         for (i, samples) in expected.iter().enumerate() {
                             let ptr = (*device.samples[BUS_WIDTH + i][half].get()).as_ptr();
                             let bytes = std::slice::from_raw_parts(ptr.cast(), FRAMES * 3);
@@ -572,7 +611,7 @@ fn windows_stall_cannot_interrupt_the_daw() {
                                     .iter()
                                     .zip(samples)
                                     .all(|(a, b)| (a - b).abs() < 3. / 8388608.),
-                                "embedded={embedded}, block {block}, lane {i}: {} vs {}",
+                                "embedded={embedded}, wdm={wdm}, block {block}, lane {i}: {} vs {}",
                                 actual[0],
                                 samples[0]
                             );
@@ -589,6 +628,7 @@ fn windows_stall_cannot_interrupt_the_daw() {
             let final_report = stream.poll().unwrap();
             assert_eq!(final_report.blocks, BLOCKS as u64);
             assert_eq!(final_report.timing.missed, 0);
+            assert!(!final_report.reset);
         });
     }
 }

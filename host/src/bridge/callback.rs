@@ -66,7 +66,7 @@ impl Client {
         let mut cycle = Cycle {
             meta,
             started: callback_start,
-            wdm: self.receive_inputs(meta.stamp, output),
+            wdm: self.receive_inputs(meta.stamp, output, callback_start),
             clients_started: None,
             capture_active: false,
         };
@@ -139,7 +139,12 @@ impl Client {
         }
     }
 
-    unsafe fn receive_inputs(&mut self, stamp: u64, output: &mut [f64]) -> WdmAccess {
+    unsafe fn receive_inputs(
+        &mut self,
+        stamp: u64,
+        output: &mut [f64],
+        block_start: Instant,
+    ) -> WdmAccess {
         let speakers_ready = self.endpoint.as_mut().is_some_and(|endpoint| {
             let send = &endpoint.send;
             let start = self.period.map(|_| Instant::now());
@@ -147,7 +152,7 @@ impl Client {
                 endpoint
                     .bus
                     .read(&mut self.host_input, output, stamp, |packet| send
-                        .exchange(packet)),
+                        .exchange(packet, block_start)),
                 Ok(Outcome::Complete)
             );
             if let Some(start) = start {
@@ -364,7 +369,7 @@ impl Client {
             output,
             cycle.capture_active.then_some(endpoint.capture.as_slice()),
             cycle.meta.stamp,
-            |packet| send.exchange(packet),
+            |packet| send.exchange(packet, cycle.started),
         );
         if let Some(start) = start {
             self.timing.wdm_write = start.elapsed().as_micros() as u64;

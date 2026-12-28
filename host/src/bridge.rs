@@ -24,10 +24,10 @@ enum Transport {
 }
 
 impl Transport {
-    unsafe fn exchange(&self, packet: &mut [u8]) -> Option<usize> {
+    unsafe fn exchange(&self, packet: &mut [u8], block_start: Instant) -> Option<usize> {
         match self {
             Self::Callback(send) => usize::try_from(send(packet.as_mut_ptr(), packet.len())).ok(),
-            Self::Native(link) => link.exchange(packet),
+            Self::Native(link) => link.exchange(packet, block_start),
         }
     }
 }
@@ -562,7 +562,8 @@ impl Bridge {
                 )
                 .map_err(|_| Error::InvalidConfig)?;
                 if let Transport::Native(link) = &send {
-                    link.prepare(frames_per_channel).map_err(|_| Error::Init)?;
+                    link.prepare(frames_per_channel, session.rate)
+                        .map_err(|_| Error::Init)?;
                     bus.use_native_packets();
                     session.vad = Some(link.clone());
                 }

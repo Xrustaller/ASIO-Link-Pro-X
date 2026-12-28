@@ -6,7 +6,7 @@ impl vad::Port for VadLog {
         &mut self,
         code: u32,
         _: &mut [u8],
-        _: bool,
+        _: Option<std::time::Instant>,
     ) -> std::result::Result<usize, vad::Fault> {
         self.0.lock().unwrap().push(code);
         Ok(if code == vad::ATTACH { 12 } else { 0 })

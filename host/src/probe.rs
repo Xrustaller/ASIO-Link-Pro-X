@@ -109,6 +109,8 @@ thread_local! {
     static WDM_STAMP: Cell<Option<u64>> = const { Cell::new(None) };
     #[cfg(test)]
     static FAILED_TRANSFER: Cell<Option<u8>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static TRANSFER_PENDING: Cell<bool> = const { Cell::new(false) };
     static INPUT:Cell<Option<[i16;BLOCK_FRAMES]>>=const{Cell::new(None)};
     static PAUSED:Cell<bool>=const{Cell::new(false)};
     static SPEAKER:Cell<usize>=const{Cell::new(BUS_WIDTH)};
@@ -121,13 +123,17 @@ impl vad::Port for MemoryPort {
         &mut self,
         code: u32,
         packet: &mut [u8],
-        _output: bool,
+        _block_start: Option<std::time::Instant>,
     ) -> std::result::Result<usize, vad::Fault> {
         match code {
             vad::ATTACH => return Ok(12),
             vad::START | vad::STOP | vad::DETACH => return Ok(0),
             vad::TRANSFER if packet.len() == HEADER + BUS_WIDTH * self.1 * 4 => (),
             _ => return Err(vad::Fault::Packet),
+        }
+        #[cfg(test)]
+        if TRANSFER_PENDING.get() {
+            return Err(vad::Fault::Busy);
         }
         #[cfg(test)]
         WDM_STAMP.set(Some(u64::from_le_bytes(packet[20..28].try_into().unwrap())));
@@ -189,7 +195,13 @@ fn short_wdm_block_stays_in_first_stereo_pair() {
         let mut port = MemoryPort(48000, frames);
         let mut packet = vec![0; HEADER + BUS_WIDTH * frames * 4];
         INPUT.set(Some([1234; BLOCK_FRAMES]));
-        vad::Port::invoke(&mut port, vad::TRANSFER, &mut packet, false).unwrap();
+        vad::Port::invoke(
+            &mut port,
+            vad::TRANSFER,
+            &mut packet,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
         let (signal, silence) = packet[HEADER..].split_at(frames.min(BLOCK_FRAMES) * 4);
         let (stereo, remainder) = signal.as_chunks::<4>();
         assert!(remainder.is_empty());

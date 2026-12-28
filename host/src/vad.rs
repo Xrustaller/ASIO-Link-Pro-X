@@ -1,5 +1,7 @@
 //! ASIOVADPRO x64, DLL 1800286f0..180029190 and SYS 140001008.
 //! Discovery reads SetupAPI and the service layout. Opening is always explicit.
+mod pending;
+
 use asio_link_core::{
     wdm::{HEADER, RESPONSE, TRANSFER_FRAME_BYTES},
     LegacyDeviceLayout,
@@ -13,6 +15,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     sync::Mutex,
+    time::{Duration, Instant},
 };
 use windows::{
     core::{w, GUID, PCWSTR},
@@ -20,7 +23,6 @@ use windows::{
         Devices::DeviceAndDriverInstallation::*,
         Foundation::{
             FreeLibrary, ERROR_IO_PENDING, ERROR_TIMEOUT, HANDLE, HMODULE, WAIT_OBJECT_0,
-            WAIT_TIMEOUT,
         },
         System::{
             LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS},
@@ -41,6 +43,7 @@ const CLASS: GUID = GUID::from_u128(0x5b722bf8_f0ab_47ee_b9c8_8d61d31375a2);
 const VERSION: u32 = 0x131ca6d;
 const COMMAND_BYTES: usize = 3 * size_of::<u32>();
 const CANCEL_GRACE_MS: u32 = 2;
+const CONTROL_TIMEOUT_MS: u32 = 250;
 pub(crate) const ATTACH: u32 = 0x9c402410;
 pub(crate) const DETACH: u32 = 0x9c402414;
 pub(crate) const START: u32 = 0x9c402420;
@@ -156,11 +159,13 @@ pub(crate) trait Port: Send {
         TransferWaits::default()
     }
 
-    fn prepare(&mut self, _bytes: usize) -> Result<()> {
+    fn prepare(&mut self, _bytes: usize, _period: Duration) -> Result<()> {
         Ok(())
     }
 
-    fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize>;
+    /// Only TRANSFER belongs to an ASIO block. Control commands run outside it.
+    fn invoke(&mut self, code: u32, data: &mut [u8], block_start: Option<Instant>)
+        -> Result<usize>;
 }
 
 // Only one request per port. Keep both kernel-visible addresses stable even
@@ -173,12 +178,25 @@ struct Request {
 }
 
 // SAFETY: the Link mutex serializes access. The only other owner is the
-// completion callback, which takes exclusive ownership after a timeout.
+// completion callback, which takes exclusive ownership of a late transfer.
 unsafe impl Send for Request {}
 
 struct WindowsPort {
     request: Option<Request>,
+    pending: pending::Transfer,
     waits: TransferWaits,
+    period: Duration,
+}
+
+// Allow quick asynchronous completions in the current block. Two transfers
+// can consume at most a quarter of the period together. Leave the last eighth
+// for output conversion and never spin for a full millisecond on large buffers.
+fn probe_budget(period: Duration, elapsed: Duration) -> Duration {
+    let slice = period / 8;
+    (period - slice)
+        .saturating_sub(elapsed)
+        .min(slice)
+        .min(Duration::from_micros(200))
 }
 
 impl Request {
@@ -201,6 +219,37 @@ impl Request {
     fn cancel(&self) {
         unsafe {
             let _ = CancelIoEx(self.handle(), Some(self.op.get()));
+        }
+    }
+
+    fn signalled(&self, timeout_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.event(), timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    fn completed_in_block(&self, block_start: Instant, period: Duration) -> bool {
+        if self.signalled(0) {
+            return true;
+        }
+        let now = Instant::now();
+        let deadline = now + probe_budget(period, now.saturating_duration_since(block_start));
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+            if self.signalled(0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // CancelIoEx can race a successful completion. Only a signalled event
+    // permits reuse of the packet, even when cancellation itself succeeded.
+    fn cancel_or_retire(self, cancel: fn(&Self)) -> Option<Self> {
+        cancel(&self);
+        if self.signalled(CANCEL_GRACE_MS) {
+            Some(self)
+        } else {
+            self.retire();
+            None
         }
     }
 
@@ -254,52 +303,40 @@ impl Request {
     }
 }
 
-// A delayed audio transfer blocks the callback. Startup and shutdown
-// run outside the callback and can wait longer for the driver.
-fn timeout_ms(code: u32) -> u32 {
-    if code == TRANSFER {
-        20
-    } else {
-        250
-    }
-}
-
 impl WindowsPort {
-    fn new(request: Request) -> Self {
-        Self {
+    fn new(request: Request) -> Result<Self> {
+        Ok(Self {
             request: Some(request),
+            pending: pending::Transfer::new()?,
             waits: TransferWaits::default(),
-        }
+            period: Duration::ZERO,
+        })
     }
 
-    fn wait_pending(&mut self, code: u32, cancel: impl FnOnce(&Request)) -> Result<()> {
+    fn wait_pending(&mut self, block: Option<Instant>, cancel: fn(&Request)) -> Result<()> {
         let request = self.request.as_ref().ok_or(Fault::Busy)?;
-        let audio = code == TRANSFER;
-        if audio {
+        if let Some(started) = block {
             self.waits.pending = self.waits.pending.saturating_add(1);
-        }
-        unsafe {
-            let result = WaitForSingleObject(request.event(), timeout_ms(code));
-            if result == WAIT_OBJECT_0 {
+            if request.completed_in_block(started, self.period) {
                 return Ok(());
             }
-            if audio {
-                if result == WAIT_TIMEOUT {
-                    self.waits.timeouts = self.waits.timeouts.saturating_add(1);
-                }
-                self.waits.cancel_requests = self.waits.cancel_requests.saturating_add(1);
-            }
-            // ERROR_NOT_FOUND can race normal completion. Only the event
-            // permits reuse, regardless of the cancellation result.
-            cancel(request);
-            if WaitForSingleObject(request.event(), CANCEL_GRACE_MS) != WAIT_OBJECT_0 {
-                if audio {
-                    self.waits.retired = self.waits.retired.saturating_add(1);
-                }
-                self.request.take().unwrap().retire();
-            }
+            // The caller's block ends here. Only our private packet remains
+            // with Windows, never the ASIO buffers or the graph lock.
+            self.pending.submit(self.request.take().unwrap(), cancel);
+            return Err(Fault::Busy);
         }
+        if request.signalled(CONTROL_TIMEOUT_MS) {
+            return Ok(());
+        }
+        self.request = self.request.take().unwrap().cancel_or_retire(cancel);
         Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
+    }
+
+    fn ready_request(&mut self, control: bool) -> Result<&mut Request> {
+        if self.request.is_none() {
+            self.request = self.pending.reclaim(control, &mut self.waits);
+        }
+        self.request.as_mut().ok_or(Fault::Busy)
     }
 }
 
@@ -308,15 +345,18 @@ impl Port for WindowsPort {
         self.waits
     }
 
-    fn prepare(&mut self, bytes: usize) -> Result<()> {
-        let request = self.request.as_mut().ok_or(Fault::Busy)?;
+    fn prepare(&mut self, bytes: usize, period: Duration) -> Result<()> {
+        let request = self.ready_request(true)?;
         request.packet.resize(bytes.max(COMMAND_BYTES), 0);
+        self.period = period;
         Ok(())
     }
 
-    fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
+    fn invoke(&mut self, code: u32, data: &mut [u8], block: Option<Instant>) -> Result<usize> {
+        debug_assert_eq!(code == TRANSFER, block.is_some());
+        let output = matches!(code, ATTACH | TRANSFER);
         let size = u32::try_from(data.len()).map_err(|_| Fault::Packet)?;
-        let request = self.request.as_mut().ok_or(Fault::Busy)?;
+        let request = self.ready_request(code != TRANSFER)?;
         request
             .packet
             .get_mut(..data.len())
@@ -345,7 +385,7 @@ impl Port for WindowsPort {
                 if e.code() != ERROR_IO_PENDING.to_hresult() {
                     return Err(e.into());
                 }
-                self.wait_pending(code, Request::cancel)?;
+                self.wait_pending(block, Request::cancel)?;
             }
             GetOverlappedResult(handle, overlapped, &mut done, false)?;
         }
@@ -362,7 +402,7 @@ fn command(port: &mut dyn Port, code: u32) -> Result<()> {
     let mut packet = [0u8; COMMAND_BYTES];
     packet[..4].copy_from_slice(&VERSION.to_le_bytes());
     packet[4..8].copy_from_slice(&std::process::id().to_le_bytes());
-    let returned_bytes = port.invoke(code, &mut packet, code == ATTACH)?;
+    let returned_bytes = port.invoke(code, &mut packet, None)?;
     if code == ATTACH {
         if returned_bytes != COMMAND_BYTES || packet[..4] != VERSION.to_le_bytes() {
             return Err(Fault::Version);
@@ -376,7 +416,16 @@ fn command(port: &mut dyn Port, code: u32) -> Result<()> {
 
 struct Connection {
     port: Box<dyn Port>,
-    running: bool,
+    state: StreamState,
+}
+
+#[derive(PartialEq, Eq)]
+enum StreamState {
+    Stopped,
+    Running,
+    // The driver may still own the previous stream. Retry STOP or reopen
+    // the port before another START, never report this session as running.
+    StopFailed,
 }
 
 pub(crate) struct Link(Mutex<Connection>);
@@ -399,7 +448,7 @@ impl Link {
             })?;
         Ok((
             interface.layout,
-            Self::attach(Box::new(WindowsPort::new(Request::new(file)?)))?,
+            Self::attach(Box::new(WindowsPort::new(Request::new(file)?)?))?,
         ))
     }
 
@@ -407,41 +456,51 @@ impl Link {
         Some(self.0.try_lock().ok()?.port.waits())
     }
 
-    pub(crate) fn prepare(&self, frames: usize) -> Result<()> {
+    pub(crate) fn prepare(&self, frames: usize, rate: f64) -> Result<()> {
         let bytes = frames
-            .checked_mul(128)
+            .checked_mul(TRANSFER_FRAME_BYTES)
             .and_then(|n| n.checked_add(HEADER))
             .ok_or(Fault::Packet)?;
-        self.0.lock().map_err(|_| Fault::Busy)?.port.prepare(bytes)
+        let period =
+            Duration::try_from_secs_f64(frames as f64 / rate).map_err(|_| Fault::Packet)?;
+        self.0
+            .lock()
+            .map_err(|_| Fault::Busy)?
+            .port
+            .prepare(bytes, period)
     }
 
     pub(crate) fn attach(mut port: Box<dyn Port>) -> Result<Self> {
         command(&mut *port, ATTACH)?;
         Ok(Self(Mutex::new(Connection {
             port,
-            running: false,
+            state: StreamState::Stopped,
         })))
     }
 
     pub(crate) fn start(&self) -> Result<()> {
         let mut connection = self.0.lock().map_err(|_| Fault::Busy)?;
-        if !connection.running {
-            command(&mut *connection.port, START)?;
-            connection.running = true
+        match connection.state {
+            StreamState::Running => return Ok(()),
+            StreamState::StopFailed => return Err(Fault::Busy),
+            StreamState::Stopped => {}
         }
+        command(&mut *connection.port, START)?;
+        connection.state = StreamState::Running;
         Ok(())
     }
 
     pub(crate) fn stop(&self) -> Result<()> {
         let mut connection = self.0.lock().map_err(|_| Fault::Busy)?;
-        if connection.running {
+        if connection.state != StreamState::Stopped {
+            connection.state = StreamState::StopFailed;
             command(&mut *connection.port, STOP)?;
-            connection.running = false
+            connection.state = StreamState::Stopped;
         }
         Ok(())
     }
 
-    pub(crate) fn exchange(&self, packet: &mut [u8]) -> Option<usize> {
+    pub(crate) fn exchange(&self, packet: &mut [u8], block_start: Instant) -> Option<usize> {
         if packet.len() < HEADER {
             return None;
         }
@@ -461,10 +520,13 @@ impl Link {
             _ => return None,
         };
         let mut connection = self.0.try_lock().ok()?;
-        if !connection.running {
+        if connection.state != StreamState::Running {
             return None;
         }
-        let returned_bytes = connection.port.invoke(TRANSFER, packet, true).ok()?;
+        let returned_bytes = connection
+            .port
+            .invoke(TRANSFER, packet, Some(block_start))
+            .ok()?;
         // SYS reports the entire copied prefix. Injected transports use
         // RESPONSE for the 0x3c4 status area only. Never accept partial PCM.
         if returned_bytes != expected {
@@ -477,7 +539,7 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let connection = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        if connection.running {
+        if connection.state != StreamState::Stopped {
             let _ = command(&mut *connection.port, STOP);
         }
         let _ = command(&mut *connection.port, DETACH);
@@ -487,7 +549,31 @@ impl Drop for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::{
+        io::Write,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    fn begin_read(port: &mut WindowsPort) {
+        use windows::Win32::Storage::FileSystem::ReadFile;
+        let request = port.ready_request(false).unwrap();
+        unsafe {
+            ResetEvent(request.event()).unwrap();
+            *request.op.get() = OVERLAPPED {
+                hEvent: request.event(),
+                ..Default::default()
+            };
+            let result = ReadFile(
+                request.handle(),
+                Some(&mut request.packet),
+                None,
+                Some(request.op.get()),
+            );
+            assert_eq!(result.unwrap_err().code(), ERROR_IO_PENDING.to_hresult());
+        }
+    }
+
     // A real overlapped pipe read exercises the same Windows completion and
     // cancellation machinery without touching the installed audio driver.
     fn pending_read() -> (WindowsPort, File) {
@@ -507,33 +593,45 @@ mod tests {
             assert!(!server.is_invalid());
             let file = File::from_raw_handle(server.0);
             let writer = OpenOptions::new().write(true).open(name).unwrap();
-            let mut request = Request::new(file).unwrap();
-            let result = ReadFile(
-                server,
-                Some(&mut request.packet),
-                None,
-                Some(request.op.get()),
-            );
-            assert_eq!(result.unwrap_err().code(), ERROR_IO_PENDING.to_hresult());
-            (WindowsPort::new(request), writer)
+            let mut port = WindowsPort::new(Request::new(file).unwrap()).unwrap();
+            begin_read(&mut port);
+            (port, writer)
+        }
+    }
+
+    fn await_completion(port: &mut WindowsPort) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while port.ready_request(false).is_err() && port.waits().retired == 0 {
+            assert!(Instant::now() < deadline, "pending request not reclaimed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn pending_budget_respects_rate_buffer_and_time_already_spent() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            for frames in [32, 64, 256, 512, 2048] {
+                let period = Duration::from_secs_f64(frames as f64 / rate as f64);
+                let budget = probe_budget(period, Duration::ZERO);
+                assert!(budget > Duration::ZERO && budget <= period / 8);
+                assert!(budget <= Duration::from_micros(200));
+                let before_output = period - period / 8;
+                assert_eq!(probe_budget(period, before_output), Duration::ZERO);
+                assert_eq!(probe_budget(period, period), Duration::ZERO);
+                let left = Duration::from_micros(5);
+                assert_eq!(probe_budget(period, before_output - left), left);
+            }
         }
     }
 
     #[test]
     fn completed_io_counts_only_pending_audio_requests() {
-        use std::{io::Write, time::Duration};
-        for (code, delay) in [(STOP, 0), (TRANSFER, 100), (TRANSFER, 1000)] {
+        for code in [STOP, TRANSFER] {
             let (mut port, mut writer) = pending_read();
-            std::thread::scope(|scope| {
-                let (started, ready) = std::sync::mpsc::sync_channel(0);
-                scope.spawn(move || {
-                    started.send(()).unwrap();
-                    std::thread::sleep(Duration::from_micros(delay));
-                    writer.write_all(&[1; 12]).unwrap();
-                });
-                ready.recv().unwrap();
-                port.wait_pending(code, Request::cancel).unwrap();
-            });
+            writer.write_all(&[1; COMMAND_BYTES]).unwrap();
+            assert!(port.request.as_ref().unwrap().signalled(1000));
+            port.wait_pending((code == TRANSFER).then(Instant::now), Request::cancel)
+                .unwrap();
             assert_eq!(
                 port.waits(),
                 TransferWaits {
@@ -545,14 +643,72 @@ mod tests {
     }
 
     #[test]
+    fn late_reply_is_discarded_before_next_block() {
+        let (mut port, mut writer) = pending_read();
+        for n in 1..=8 {
+            if n > 1 {
+                begin_read(&mut port);
+            }
+            assert_eq!(
+                port.wait_pending(Some(Instant::now()), Request::cancel),
+                Err(Fault::Busy)
+            );
+            let mut audio = [0x33; COMMAND_BYTES];
+            assert_eq!(
+                port.invoke(TRANSFER, &mut audio, Some(Instant::now())),
+                Err(Fault::Busy)
+            );
+            assert_eq!(audio, [0x33; COMMAND_BYTES]);
+            writer.write_all(&[0x11; COMMAND_BYTES]).unwrap();
+            await_completion(&mut port);
+
+            // A new block must have its own completion and payload.
+            begin_read(&mut port);
+            assert!(!port.request.as_ref().unwrap().signalled(0));
+            writer.write_all(&[n; COMMAND_BYTES]).unwrap();
+            assert!(port.request.as_ref().unwrap().signalled(1000));
+            port.wait_pending(Some(Instant::now()), Request::cancel)
+                .unwrap();
+            assert_eq!(port.request.as_ref().unwrap().packet, [n; COMMAND_BYTES]);
+        }
+        assert_eq!(
+            port.waits(),
+            TransferWaits {
+                pending: 16,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn control_can_reclaim_a_transfer_before_resizing() {
+        let (mut port, _writer) = pending_read();
+        assert_eq!(
+            port.wait_pending(Some(Instant::now()), Request::cancel),
+            Err(Fault::Busy)
+        );
+        port.prepare(
+            HEADER + 64 * TRANSFER_FRAME_BYTES,
+            Duration::from_secs_f64(64. / 48000.),
+        )
+        .unwrap();
+        assert_eq!(port.waits().cancel_requests, 1);
+        assert_eq!(
+            port.request.as_ref().unwrap().packet.len(),
+            HEADER + 64 * TRANSFER_FRAME_BYTES
+        );
+        assert!(port.request.as_ref().unwrap().signalled(0));
+    }
+
+    #[test]
     fn stalled_read_is_cancelled() {
-        use std::time::{Duration, Instant};
         use windows::Win32::Foundation::ERROR_OPERATION_ABORTED;
         let (mut port, _writer) = pending_read();
-        let start = Instant::now();
-        let result = port.wait_pending(TRANSFER, Request::cancel);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(result, Err(Fault::System(ERROR_TIMEOUT.to_hresult().0)));
+        assert_eq!(
+            port.wait_pending(Some(Instant::now()), Request::cancel),
+            Err(Fault::Busy)
+        );
+        await_completion(&mut port);
         assert_eq!(port.waits().pending, 1);
         assert_eq!(port.waits().timeouts, 1);
         assert_eq!(port.waits().cancel_requests, 1);
@@ -566,20 +722,51 @@ mod tests {
     }
 
     #[test]
-    fn late_audio_completion_cannot_reuse_the_replacement_port() {
-        use std::{
-            io::Write,
-            time::{Duration, Instant},
-        };
+    fn blocked_cancellation_does_not_hold_the_audio_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
 
+        fn slow_cancel(request: &Request) {
+            ENTERED.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !RELEASE.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            request.cancel();
+            ENTERED.store(false, Ordering::Release);
+        }
+
+        let (mut port, _writer) = pending_read();
+        assert_eq!(
+            port.wait_pending(Some(Instant::now()), slow_cancel),
+            Err(Fault::Busy)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ENTERED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..1024 {
+            assert!(matches!(port.ready_request(false), Err(Fault::Busy)));
+        }
+        assert!(ENTERED.load(Ordering::Acquire));
+        RELEASE.store(true, Ordering::Release);
+        await_completion(&mut port);
+        assert_eq!(port.waits().timeouts, 1);
+        assert_eq!(port.waits().cancel_requests, 1);
+    }
+
+    #[test]
+    fn late_audio_completion_cannot_reuse_the_replacement_port() {
         let (mut stalled, mut old_writer) = pending_read();
-        let started = Instant::now();
         // Model a driver that ignores cancellation past the audio timeout.
         // Keep the original request outstanding while opening its replacement.
         assert_eq!(
-            stalled.wait_pending(TRANSFER, |_| {}),
-            Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
+            stalled.wait_pending(Some(Instant::now()), |_| {}),
+            Err(Fault::Busy)
         );
+        await_completion(&mut stalled);
         assert_eq!(
             stalled.waits(),
             TransferWaits {
@@ -589,16 +776,17 @@ mod tests {
                 retired: 1,
             }
         );
-        assert_eq!(stalled.prepare(12), Err(Fault::Busy));
+        assert_eq!(stalled.prepare(12, Duration::ZERO), Err(Fault::Busy));
         drop(stalled);
 
         let (mut current, mut writer) = pending_read();
-        std::thread::sleep(Duration::from_millis(25).saturating_sub(started.elapsed()));
         old_writer.write_all(&[0x11; 12]).unwrap();
-        let event = current.request.as_ref().unwrap().event();
-        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        assert!(!current.request.as_ref().unwrap().signalled(0));
         writer.write_all(&[0x22; 12]).unwrap();
-        current.wait_pending(TRANSFER, Request::cancel).unwrap();
+        assert!(current.request.as_ref().unwrap().signalled(1000));
+        current
+            .wait_pending(Some(Instant::now()), Request::cancel)
+            .unwrap();
         assert_eq!(current.request.as_ref().unwrap().packet, [0x22; 12]);
         assert_eq!(
             current.waits(),
@@ -611,30 +799,31 @@ mod tests {
 
     #[test]
     fn delayed_completion_survives_port_shutdown() {
-        use std::{
-            io::Write,
-            time::{Duration, Instant},
-        };
         let (port, mut writer) = pending_read();
         use windows::Win32::UI::WindowsAndMessaging::*;
         // Simulate a STOP that ignores cancellation and completes only after
         // the control window has resumed processing messages.
         struct Stalled(WindowsPort);
         impl Port for Stalled {
-            fn invoke(&mut self, code: u32, data: &mut [u8], output: bool) -> Result<usize> {
+            fn invoke(
+                &mut self,
+                code: u32,
+                data: &mut [u8],
+                block: Option<Instant>,
+            ) -> Result<usize> {
                 if self.0.request.is_some() {
                     assert_eq!(code, STOP);
-                    let result = self.0.wait_pending(code, |_| {});
+                    let result = self.0.wait_pending(block, |_| {});
                     assert_eq!(self.0.waits(), TransferWaits::default());
                     result?;
                     unreachable!();
                 }
-                self.0.invoke(code, data, output)
+                self.0.invoke(code, data, block)
             }
         }
         let link = Link(Mutex::new(Connection {
             port: Box::new(Stalled(port)),
-            running: true,
+            state: StreamState::Running,
         }));
         unsafe {
             let win = CreateWindowExW(
@@ -659,6 +848,7 @@ mod tests {
                 Err(Fault::System(ERROR_TIMEOUT.to_hresult().0))
             );
             assert_eq!(link.stop(), Err(Fault::Busy));
+            assert_eq!(link.start(), Err(Fault::Busy));
             drop(link);
             let mut msg = MSG::default();
             assert!(PeekMessageW(&mut msg, Some(win), WM_APP, WM_APP, PM_REMOVE).as_bool());
@@ -682,9 +872,14 @@ mod tests {
     }
 
     impl Port for Fake {
-        fn invoke(&mut self, code: u32, packet: &mut [u8], output: bool) -> Result<usize> {
+        fn invoke(
+            &mut self,
+            code: u32,
+            packet: &mut [u8],
+            block: Option<Instant>,
+        ) -> Result<usize> {
             self.log.lock().unwrap().push(code);
-            assert_eq!(output, matches!(code, ATTACH | TRANSFER));
+            assert_eq!(block.is_some(), code == TRANSFER);
             if code == TRANSFER {
                 let returned_bytes = if packet[16] == 0 {
                     packet.len()
@@ -759,15 +954,18 @@ mod tests {
             let mut packet = vec![0; HEADER + 128 * 256];
             packet[..4].copy_from_slice(&256u32.to_le_bytes());
             packet[4..8].copy_from_slice(&32768u32.to_le_bytes());
-            assert_eq!(link.exchange(&mut packet), None);
+            assert_eq!(link.exchange(&mut packet, Instant::now()), None);
             link.start().unwrap();
             link.start().unwrap();
             for dir in [0, 1, 2] {
                 packet[16] = dir;
-                assert_eq!(link.exchange(&mut packet), (fail == 0).then_some(RESPONSE));
+                assert_eq!(
+                    link.exchange(&mut packet, Instant::now()),
+                    (fail == 0).then_some(RESPONSE)
+                );
             }
             packet[16] = 3;
-            assert_eq!(link.exchange(&mut packet), None);
+            assert_eq!(link.exchange(&mut packet, Instant::now()), None);
             link.stop().unwrap();
             link.stop().unwrap();
             link.start().unwrap();
