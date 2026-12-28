@@ -540,13 +540,8 @@ impl Bus {
             self.monitor.mix_mismatched_hz.fill(None);
             return Ok(Outcome::Deferred);
         }
-        self.routing
-            .from_host
-            .render(frames, host, &mut self.capture)?;
-        self.routing
-            .from_driver
-            .render(frames, driver, &mut self.scratch[..32 * frames])?;
-        // Both matrices clear holes. A peer can still supply any of the 32
+        let second_bank = self.render_capture(host, driver)?;
+        // Matrix rendering clears holes. A peer can still supply any of the 32
         // lanes, independently of this profile's local routes.
         let routed = if shared.is_some() {
             u32::MAX
@@ -568,7 +563,12 @@ impl Bus {
                 channels_per_device
             };
             let first_channel = i * channels_per_device;
-            self.mix_capture(first_channel..first_channel + *channels, shared, routed);
+            self.mix_capture(
+                first_channel..first_channel + *channels,
+                shared,
+                routed,
+                second_bank,
+            );
             let Some(stream_format) = device else {
                 self.packet.set_mix_format(i, &[0; FORMAT_BYTES]);
                 if DeviceFormat::rate(&format) != 0 {
@@ -612,6 +612,7 @@ impl Bus {
                     i * channels_per_device + channels..(i + 1) * channels_per_device,
                     shared,
                     routed,
+                    second_bank,
                 );
             }
             self.capture_peaks.fill(0.);
@@ -626,6 +627,7 @@ impl Bus {
                         i * channels_per_device + channels..i * channels_per_device + delivered,
                         shared,
                         routed,
+                        second_bank,
                     );
                 }
                 self.capture_peaks
@@ -639,11 +641,37 @@ impl Bus {
         Ok(outcome)
     }
 
+    /// Render straight into the MIX buffer when only one bank contributes.
+    /// Only a two-bank mix may read scratch, which also holds SPEAKERS data.
+    fn render_capture(&mut self, host: &[f64], driver: &[f64]) -> Result<bool, &'static str> {
+        let frames = self.frames;
+        let routing = &self.routing;
+        // Keep the normal render order and validation for incomplete channels.
+        if host.len().is_multiple_of(frames) && driver.len().is_multiple_of(frames) {
+            if routing.from_host.is_empty() {
+                routing
+                    .from_driver
+                    .render(frames, driver, &mut self.capture)?;
+                return Ok(false);
+            }
+            if routing.from_driver.is_empty() {
+                routing.from_host.render(frames, host, &mut self.capture)?;
+                return Ok(false);
+            }
+        }
+        routing.from_host.render(frames, host, &mut self.capture)?;
+        routing
+            .from_driver
+            .render(frames, driver, &mut self.scratch[..32 * frames])?;
+        Ok(true)
+    }
+
     fn mix_capture(
         &mut self,
         channels: std::ops::Range<usize>,
         shared: Option<&[f64]>,
         routed: u32,
+        second_bank: bool,
     ) {
         let frames = self.frames;
         for channel in channels {
@@ -653,8 +681,10 @@ impl Bus {
             let start = channel * frames;
             let lane = &mut self.capture[start..start + frames];
             let mut peak = 0.0_f64;
-            for (i, (x, y)) in lane.iter_mut().zip(&self.scratch[start..]).enumerate() {
-                let mixed = *x + *y;
+            let extra = second_bank.then(|| &self.scratch[start..start + frames]);
+            for (i, x) in lane.iter_mut().enumerate() {
+                // Adding the empty bank's +0.0 also normalizes negative zero.
+                let mixed = *x + extra.map_or(0., |s| s[i]);
                 let sample = match shared {
                     Some(s) => mixed + s[start + i],
                     None if self.shared => mixed + 0., // preserve the sign of a formerly silent sum

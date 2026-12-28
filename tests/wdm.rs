@@ -349,6 +349,114 @@ fn sparse_mix_combines_both_banks_and_clears_the_previous_peer_return() {
 }
 
 #[test]
+fn single_bank_mix_matches_two_banks_through_route_and_format_changes() {
+    use asio_link_core::oas::Route;
+
+    let host = [-0., 0.125, -1.5, 0.5, f64::NAN];
+    let driver = [-0., -0.75, 0.25, 1.5, 0.5];
+    let peer = [0.125; 32 * 5];
+    for layout in [
+        LegacyDeviceLayout::SixteenStereo,
+        LegacyDeviceLayout::FourEightChannel,
+    ] {
+        let devices = layout.settings().0 as usize;
+        let make_bus = || {
+            let mut bus = Bus::new(layout, &empty_profile(), host.len(), 48000, 32).unwrap();
+            bus.use_native_packets();
+            bus.shared_speakers(true);
+            bus
+        };
+        let mut bus = make_bus();
+        let mut reference = make_bus();
+        // Start with nonzero scratch, then switch banks without recreating the bus.
+        for enabled in [[true, true], [true, false], [false, true], [false, false]] {
+            let mut profile = empty_profile();
+            for (bank, connected) in enabled.into_iter().enumerate() {
+                if connected {
+                    profile
+                        .set(Route {
+                            group: 3,
+                            bank: bank as u8,
+                            row: 31,
+                            column: 0,
+                            level: 256,
+                        })
+                        .unwrap();
+                }
+            }
+            bus.swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
+                .unwrap();
+            // Source 32 is absent. Its routes force both matrices to render
+            // without contributing a sample to the reference sum.
+            for bank in 0..2 {
+                profile
+                    .set(Route {
+                        group: 3,
+                        bank,
+                        row: 31,
+                        column: 31,
+                        level: 256,
+                    })
+                    .unwrap();
+            }
+            reference
+                .swap_routing(&mut Routing::prepare(&profile, 48000).unwrap())
+                .unwrap();
+            for (bits, active, with_peer) in [
+                (16, devices, false),
+                (24, devices, true),
+                (32, 1, false),
+                (32, 0, true),
+                (32, devices, true),
+                (32, devices, false),
+            ] {
+                let write = |bus: &mut Bus| {
+                    let mut packet = vec![];
+                    let outcome = bus
+                        .write_shared(&host, &driver, with_peer.then_some(&peer), 0, |buf| {
+                            packet.extend_from_slice(buf);
+                            if active == 0 {
+                                None
+                            } else {
+                                pcm_reply_bits(buf, devices, active, bits)
+                            }
+                        })
+                        .unwrap();
+                    (
+                        packet,
+                        outcome,
+                        bus.capture_samples()
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect::<Vec<_>>(),
+                        bus.capture_peaks().map(f32::to_bits),
+                    )
+                };
+                assert_eq!(write(&mut bus), write(&mut reference));
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_mix_banks_still_reject_partial_channels() {
+    let mut bus = Bus::new(
+        LegacyDeviceLayout::SixteenStereo,
+        &empty_profile(),
+        4,
+        48000,
+        32,
+    )
+    .unwrap();
+    for (host, driver) in [(3, 4), (4, 3)] {
+        assert_eq!(
+            bus.write(&[0.; 4][..host], &[0.; 4][..driver], 0, |_| unreachable!()),
+            Err("Partial channel")
+        );
+    }
+}
+
+#[test]
 #[ignore = "WDM capture timing with in-memory format negotiation"]
 fn measure_sparse_capture() {
     use asio_link_core::oas::Route;
