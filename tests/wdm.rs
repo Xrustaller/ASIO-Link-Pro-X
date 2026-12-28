@@ -925,6 +925,7 @@ fn reconnect_clears_live_state_but_keeps_session_totals_and_clock_settings() {
     }
     let before = bus.monitor();
     assert_eq!(bus.speaker_samples()[0], 1.);
+    assert_ne!(bus.decoded_speakers(), 0);
     assert_eq!(before.mismatched_hz[1], Some(44100));
     assert_eq!(before.mix_mismatched_hz[1], Some(44100));
     assert!(before.invalid_formats > 0);
@@ -949,6 +950,7 @@ fn reconnect_clears_live_state_but_keeps_session_totals_and_clock_settings() {
     assert_eq!(after.mismatched_hz, [None; 16]);
     assert_eq!(after.mix_mismatched_hz, [None; 16]);
     assert!(bus.speaker_samples().iter().all(|&s| s == 0.));
+    assert_eq!(bus.decoded_speakers(), 0);
     assert!(!bus.take_clock_reset());
 
     transfer(&mut bus, Direction::Read, |buffer| {
@@ -1438,6 +1440,7 @@ fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
                     })
                     .unwrap();
                     assert!(bus.speaker_samples().iter().all(|&x| x > 0.));
+                    assert_eq!(bus.decoded_speakers(), u32::MAX);
                     // A narrower group leaves stale lanes and nonzero packet padding.
                     host.fill(-0.);
                     bus.read(&mut host, &mut driver, 1, |buffer| {
@@ -1455,11 +1458,14 @@ fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
                         .chain(&host)
                         .chain(&driver)
                         .all(|x| x.to_bits() == 0));
+                    assert_eq!(bus.decoded_speakers(), 0);
                     bus.read(&mut host, &mut driver, 2, |buffer| {
                         pcm_reply_bits(buffer, device_count, 0, bits)
                     })
                     .unwrap();
+                    assert_eq!(bus.decoded_speakers(), 0);
                     bus.read(&mut host, &mut driver, 3, reply).unwrap();
+                    assert_eq!(bus.decoded_speakers(), 0);
                     assert!(bus.monitor().runs[..device_count]
                         .iter()
                         .all(|r| r.first.is_none() && r.running));
@@ -1476,6 +1482,10 @@ fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
                         let lane = last_device * channels_per_device
                             + (byte_offset % stride) / sample_bytes;
                         let frame = byte_offset / stride;
+                        assert_eq!(
+                            bus.decoded_speakers(),
+                            ((1_u32 << channels) - 1) << (last_device * channels_per_device)
+                        );
                         for (i, &sample) in bus.speaker_samples().iter().enumerate() {
                             assert_eq!(sample != 0., i == lane * frames + frame);
                             assert_eq!(sample.to_bits(), host[i].to_bits());
@@ -1490,6 +1500,7 @@ fn speakers_keep_the_very_first_nonzero_byte_and_clear_retired_channels() {
                         Outcome::Complete
                     );
                     assert!(bus.speaker_samples().iter().all(|x| x.to_bits() == 0));
+                    assert_eq!(bus.decoded_speakers(), 0);
                 }
             }
         }

@@ -29,38 +29,55 @@ impl Meter {
 
     pub(crate) fn record(&mut self, samples: &[f64], frames: usize) {
         for (peak, channel) in self.0.iter_mut().zip(samples.chunks_exact(frames)) {
-            // Shift away only the sign bit. Both +0 and -0 count as silence,
-            // while subnormal samples still take the regular peak path.
-            // Gate the full scan on the first sample, so active channels keep
-            // the single-pass peak loop below.
-            if channel[0].to_bits() << 1 == 0
-                && channel
-                    .iter()
-                    .fold(0_u64, |bits, sample| bits | sample.to_bits())
-                    << 1
-                    == 0
-            {
-                *peak = peak.max(0.);
-                continue;
-            }
-            // Independent maxima avoid a sample-by-sample dependency chain.
-            // An unordered comparison leaves the previous maximum intact.
-            let (groups, tail) = channel.as_chunks::<4>();
-            let mut maxima = [0.0_f64; 4];
-            for group in groups {
-                for i in 0..4 {
-                    let sample = group[i].abs();
-                    if sample > maxima[i] {
-                        maxima[i] = sample;
-                    }
+            Self::record_channel(peak, channel);
+        }
+    }
+
+    pub(super) fn record_speakers(&mut self, samples: &[f64], frames: usize, mut decoded: u32) {
+        if decoded == u32::MAX {
+            return self.record(samples, frames);
+        }
+        // Peaks accumulate until the UI polls. A silent block leaves them intact.
+        while decoded != 0 {
+            let channel = decoded.trailing_zeros() as usize;
+            let start = channel * frames;
+            Self::record_channel(&mut self.0[channel], &samples[start..start + frames]);
+            decoded &= decoded - 1;
+        }
+    }
+
+    fn record_channel(peak: &mut f32, channel: &[f64]) {
+        // Shift away only the sign bit. Both +0 and -0 count as silence,
+        // while subnormal samples still take the regular peak path.
+        // Gate the full scan on the first sample, so active channels keep
+        // the single-pass peak loop below.
+        if channel[0].to_bits() << 1 == 0
+            && channel
+                .iter()
+                .fold(0_u64, |bits, sample| bits | sample.to_bits())
+                << 1
+                == 0
+        {
+            *peak = peak.max(0.);
+            return;
+        }
+        // Independent maxima avoid a sample-by-sample dependency chain.
+        // An unordered comparison leaves the previous maximum intact.
+        let (groups, tail) = channel.as_chunks::<4>();
+        let mut maxima = [0.0_f64; 4];
+        for group in groups {
+            for i in 0..4 {
+                let sample = group[i].abs();
+                if sample > maxima[i] {
+                    maxima[i] = sample;
                 }
             }
-            let value = maxima.into_iter().fold(0.0_f64, f64::max);
-            let value = tail
-                .iter()
-                .fold(value, |maximum, sample| maximum.max(sample.abs()));
-            *peak = peak.max(value as f32);
         }
+        let value = maxima.into_iter().fold(0.0_f64, f64::max);
+        let value = tail
+            .iter()
+            .fold(value, |maximum, sample| maximum.max(sample.abs()));
+        *peak = peak.max(value as f32);
     }
 }
 
@@ -143,6 +160,26 @@ pub enum ResetReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_speakers_match_full_scan_until_poll() {
+        for frames in [1, 7, 64, 255, 512] {
+            let mut reference = Meter::default();
+            let mut meter = Meter::default();
+            let mut samples = vec![0.; 32 * frames];
+            for decoded in [0_u32, 0x8000_0001, 0x00ff_0000, 0, u32::MAX, 3, 0] {
+                samples.fill(0.);
+                for (i, channel) in samples.chunks_exact_mut(frames).enumerate() {
+                    if decoded & (1 << i) != 0 {
+                        channel[frames - 1] = -((i + 1) as f64) / 16.;
+                    }
+                }
+                reference.record(&samples, frames);
+                meter.record_speakers(&samples, frames, decoded);
+                assert_eq!(meter.0.map(f32::to_bits), reference.0.map(f32::to_bits));
+            }
+        }
+    }
 
     #[test]
     fn activity_mask_tracks_short_peaks_at_both_ends_of_the_bus() {

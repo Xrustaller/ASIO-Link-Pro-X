@@ -375,7 +375,11 @@ impl Client {
             self.timing.wdm_write = start.elapsed().as_micros() as u64;
         }
         if let Some(rows) = &mut self.activity {
-            rows[row::SPEAKERS].record(endpoint.bus.speaker_samples(), frames);
+            rows[row::SPEAKERS].record_speakers(
+                endpoint.bus.speaker_samples(),
+                frames,
+                endpoint.bus.decoded_speakers(),
+            );
             if matches!(written, Ok(Outcome::Complete)) {
                 for (destination, peak) in rows[row::MIX]
                     .0

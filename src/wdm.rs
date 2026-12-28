@@ -98,6 +98,7 @@ pub struct Bus {
     frames: usize,
     rate: u32,
     speakers: Vec<f64>,
+    decoded_speakers: u32,
     capture: Vec<f64>,
     capture_peaks: [f32; 32],
     scratch: Vec<f64>,
@@ -222,6 +223,7 @@ impl Bus {
             frames,
             rate,
             speakers: samples(frames * 32)?,
+            decoded_speakers: 0,
             capture: samples(frames * 32)?,
             capture_peaks: [0.; 32],
             scratch: samples(scratch)?,
@@ -255,6 +257,7 @@ impl Bus {
         self.mix_formats.fill([0; FORMAT_BYTES]);
         self.packet.clear();
         self.speakers.fill(0.);
+        self.decoded_speakers = 0;
         self.capture.fill(0.);
         self.capture_peaks.fill(0.);
         self.scratch.fill(0.);
@@ -355,6 +358,7 @@ impl Bus {
         timestamp: u64,
         send: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<Outcome, &'static str> {
+        self.decoded_speakers = 0;
         self.packet.audio().fill(0);
         let outcome = self
             .request(false, timestamp, send)
@@ -418,6 +422,10 @@ impl Bus {
                     )?;
                 }
             }
+            // Silence was checked for the whole device, not each lane.
+            // Include even unrouted inputs, excluding unused format padding.
+            let lanes = (1_u32 << stream_format.channels) - 1;
+            self.decoded_speakers |= lanes << (i * channels_per_device);
             self.monitor.runs[i].observe(true, samples, frames);
         }
         self.speakers[decoded_end..].fill(0.);
@@ -474,6 +482,11 @@ impl Bus {
     /// Planar speaker samples from the most recent read, before routing.
     pub fn speaker_samples(&self) -> &[f64] {
         &self.speakers
+    }
+
+    /// Channels that may contain audio in the most recent SPEAKERS block.
+    pub fn decoded_speakers(&self) -> u32 {
+        self.decoded_speakers
     }
 
     /// Pre-clamp peaks of channels actually delivered by the last successful write.
