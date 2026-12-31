@@ -7,7 +7,7 @@ mod refresh;
 pub(crate) use meters::check_fast_read;
 pub(crate) use meters::sync_timer;
 use poll::stopped_message;
-pub use poll::{driver_reset, tick};
+pub use poll::{driver_notification, tick};
 mod startup;
 use startup::open;
 #[cfg(test)]
@@ -749,7 +749,7 @@ fn wdm_delay_retry_uses_the_current_profile() {
     assert!(!live.routes_pending && !live.rejected);
 }
 
-const TIMER: usize = 71;
+pub(super) const TIMER: usize = 71;
 const SERVICE_INTERVAL_MS: u32 = 80;
 // Only call when discarding or replacing the owner. Temporary moves for
 // control-panel calls must not count as ending a session.

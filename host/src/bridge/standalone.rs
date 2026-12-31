@@ -1,4 +1,12 @@
 use super::*;
+use crate::reset::LATENCY_NOTICE;
+use std::sync::{MutexGuard, TryLockError};
+
+const RESET_NOTICE: u32 = 1 << asio_message::RESET_REQUEST;
+// A change often arrives immediately before bufferSwitch. Bound the time
+// the owner thread gives that callback to release the graph.
+const LATENCY_LOCK_BUDGET: Duration = Duration::from_micros(500);
+
 unsafe extern "system" fn silent_client(_: i32, _: i32) {}
 
 unsafe extern "system" fn standalone_message(
@@ -12,8 +20,12 @@ unsafe extern "system" fn standalone_message(
         SELECTOR_SUPPORTED => matches!(value, ENGINE_VERSION..=LATENCIES_CHANGED) as i32,
         ENGINE_VERSION => 2,
         RESET_REQUEST => 1,
-        RESYNC_REQUEST | LATENCIES_CHANGED => {
+        RESYNC_REQUEST => {
             NOTICES.fetch_or(1 << selector, Ordering::Release);
+            1
+        }
+        LATENCIES_CHANGED => {
+            reset::latency_changed();
             1
         }
         BUFFER_SIZE_CHANGE => {
@@ -68,7 +80,7 @@ impl DawReset {
     pub fn retry(&self) {
         for peer in &self.peers {
             if peer.primary && peer.state() == multi::CLAIM_ACTIVE {
-                peer.notify(1 << asio_message::RESET_REQUEST);
+                peer.notify(RESET_NOTICE);
             }
         }
     }
@@ -82,11 +94,64 @@ impl DawReset {
 
 impl Drop for DawReset {
     fn drop(&mut self) {
+        if self.replacement_format.is_some() {
+            return;
+        }
         for peer in &self.peers {
-            if self.replacement_format.is_none() {
-                peer.notify(1 << asio_message::RESET_REQUEST)
+            peer.notify(RESET_NOTICE);
+        }
+    }
+}
+
+impl Client {
+    // Called with GRAPH locked. A new block may have arrived after the UI timeout.
+    fn poll_reset_reason(
+        &mut self,
+        stalled: bool,
+        daw_progress: Option<(u64, u64)>,
+        wdm_can_recover: bool,
+    ) -> Option<ResetReason> {
+        let reset = RESET.load(Ordering::Acquire);
+        if let Some(endpoint) = &mut self.endpoint {
+            // Consume the endpoint flag even if an ASIO reset is pending.
+            if endpoint.bus.take_clock_reset() {
+                if wdm_can_recover {
+                    endpoint.bus.refresh_formats();
+                } else if reset == 0 {
+                    return Some(ResetReason::Clock);
+                }
             }
         }
+
+        // A driver request takes precedence over failures inferred by polling.
+        match reset {
+            0 => {}
+            CLOCK_RESET => return Some(ResetReason::Clock),
+            RATE_CHANGED => return Some(ResetReason::Rate),
+            asio_message::BUFFER_SIZE_CHANGE => return Some(ResetReason::Buffer),
+            _ => return Some(ResetReason::Driver),
+        }
+
+        // An unclaimed, closed or paused primary cannot advance the counter.
+        let primary_idle = matches!(
+            daw_progress,
+            Some((
+                multi::CLAIM_FREE | multi::CLAIM_RELEASED | multi::CLAIM_PAUSED,
+                _
+            ))
+        );
+        if stalled && !primary_idle {
+            return Some(ResetReason::Stalled);
+        }
+        if !wdm_can_recover
+            && self
+                .endpoint
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.bus.disconnected())
+        {
+            return Some(ResetReason::Wdm);
+        }
+        None
     }
 }
 
@@ -498,10 +563,75 @@ impl Standalone {
         self.poll_inner(true, stalled)
     }
 
+    // getLatencies may re-enter ASIO callbacks. Always query before taking GRAPH.
+    fn refresh_latency(&self) -> bool {
+        let Some(latency) = self.bridge.device_latency() else {
+            return false;
+        };
+        self.latency.set(Some(latency));
+        true
+    }
+
+    // The window wake must not consume meters, advance recovery or steal a
+    // pending resync from the normal service poll.
+    pub(crate) fn forward_latency_change(&self) {
+        if NOTICES.fetch_and(!LATENCY_NOTICE, Ordering::AcqRel) & LATENCY_NOTICE == 0 {
+            return;
+        }
+        if !self.refresh_latency() {
+            // Some drivers are still applying the change. Let the timer try
+            // once more instead of advertising the last successful reading.
+            NOTICES.fetch_or(LATENCY_NOTICE, Ordering::Release);
+            return;
+        }
+        let Ok(guard) = Self::graph_for_notices(LATENCY_NOTICE) else {
+            return;
+        };
+        if RESET.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if let Some(client) = guard.as_ref().and_then(|graph| graph.client.as_ref()) {
+            self.notify_peers(&client.peers, LATENCY_NOTICE);
+        }
+    }
+
+    fn graph_for_notices(notices: u32) -> Result<MutexGuard<'static, Option<Graph>>> {
+        let mut guard = GRAPH.try_lock();
+        if notices & LATENCY_NOTICE != 0 && matches!(guard, Err(TryLockError::WouldBlock)) {
+            let deadline = Instant::now() + LATENCY_LOCK_BUDGET;
+            while matches!(guard, Err(TryLockError::WouldBlock)) && Instant::now() < deadline {
+                std::thread::yield_now();
+                guard = GRAPH.try_lock();
+            }
+        }
+        guard.map_err(|_| {
+            NOTICES.fetch_or(notices, Ordering::Release);
+            Error::Busy
+        })
+    }
+
+    fn notify_peers(&self, peers: &[multi::Peer], bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        let latency = if bits & LATENCY_NOTICE != 0 {
+            self.latency.get()
+        } else {
+            None
+        };
+        for peer in peers {
+            // Publish both values before waking a DAW that may query immediately.
+            if let Some([input, output]) = latency {
+                peer.latency(input, output);
+            }
+            peer.notify(bits);
+        }
+    }
+
     fn poll_inner(
         &self,
-        defer: bool,
-        stalled: Option<u64>,
+        defer_reset: bool,
+        stalled_at: Option<u64>,
     ) -> Result<(Activity, Option<DawReset>)> {
         let mut recovery = self
             .wdm_recovery
@@ -512,17 +642,11 @@ impl Standalone {
         if let Some(recovery) = &mut recovery {
             recovery.collect();
         }
-        // Driver methods may re-enter ASIO callbacks. Query before taking GRAPH.
-        let notices = NOTICES.swap(0, Ordering::AcqRel);
-        if notices & (1 << asio_message::LATENCIES_CHANGED) != 0 {
-            if let Some(latency) = self.bridge.device_latency() {
-                self.latency.set(Some(latency));
-            }
+        let mut notices = NOTICES.swap(0, Ordering::AcqRel);
+        if notices & LATENCY_NOTICE != 0 && !self.refresh_latency() {
+            notices &= !LATENCY_NOTICE;
         }
-        let mut guard = GRAPH.try_lock().map_err(|_| {
-            NOTICES.fetch_or(notices, Ordering::Release);
-            Error::Busy
-        })?;
+        let mut guard = Self::graph_for_notices(notices)?;
         let graph = guard.as_mut().ok_or(Error::Init)?;
         let client = graph.client.as_mut().ok_or(Error::Init)?;
         let timing = client.timing;
@@ -531,42 +655,12 @@ impl Standalone {
             .iter()
             .find(|peer| peer.primary)
             .map(|peer| (peer.state(), peer.completed()));
-        let mut reset = RESET.load(Ordering::Acquire);
-        if let Some(endpoint) = &mut client.endpoint {
-            if endpoint.bus.take_clock_reset() {
-                if recovery.is_some() {
-                    // This flag belongs to a Windows endpoint. A clock jump
-                    // reported by the ASIO callback still takes precedence.
-                    endpoint.bus.refresh_formats();
-                } else if reset == 0 {
-                    reset = CLOCK_RESET;
-                }
-            }
-        }
-        // Recheck the counter under GRAPH. A block may have arrived after the UI timeout.
-        // An unclaimed, closed or paused primary cannot advance the counter.
-        let fault = if stalled == Some(graph.processed)
-            && !matches!(
-                daw_progress,
-                Some((
-                    multi::CLAIM_FREE | multi::CLAIM_RELEASED | multi::CLAIM_PAUSED,
-                    _
-                ))
-            ) {
-            Some(ResetReason::Stalled)
-        } else if recovery.is_none()
-            && client
-                .endpoint
-                .as_ref()
-                .is_some_and(|endpoint| endpoint.bus.disconnected())
-        {
-            Some(ResetReason::Wdm)
-        } else {
-            None
-        };
-        if reset == 0 && fault.is_none() && graph.processed != 0 {
+        let blocks = graph.processed;
+        let reset_reason =
+            client.poll_reset_reason(stalled_at == Some(blocks), daw_progress, recovery.is_some());
+        if reset_reason.is_none() && blocks != 0 {
             if let (Some(recovery), Some(endpoint)) = (&mut recovery, &mut client.endpoint) {
-                recovery.update(&mut endpoint.bus, graph.processed, Instant::now());
+                recovery.update(&mut endpoint.bus, blocks, Instant::now());
             }
         }
         let wdm = client
@@ -583,33 +677,21 @@ impl Standalone {
                     Transport::Callback(_) => None,
                 }),
         };
-        let deferred = if defer && (reset != 0 || fault.is_some()) && !client.peers.is_empty() {
+        let deferred = if defer_reset && reset_reason.is_some() && !client.peers.is_empty() {
+            // Keep the entire peer list quiet until the replacement is visible.
             Some(DawReset {
                 peers: std::mem::take(&mut client.peers),
                 replacement_format: None,
             })
         } else {
+            if reset_reason.is_some() {
+                notices |= RESET_NOTICE;
+            }
+            self.notify_peers(&client.peers, notices);
             None
         };
-        let bits = notices
-            | if reset != 0 || fault.is_some() {
-                1 << asio_message::RESET_REQUEST
-            } else {
-                0
-            };
-        if bits != 0 {
-            for peer in &client.peers {
-                if notices & (1 << asio_message::LATENCIES_CHANGED) != 0 {
-                    if let Some([input_latency, output_latency]) = self.latency.get() {
-                        peer.latency(input_latency, output_latency)
-                    }
-                }
-                peer.notify(bits);
-            }
-        }
         // Keep the peaks and completed-block counter on the same boundary.
         // The UI can build its masks while the next block is being rendered.
-        let blocks = graph.processed;
         let (_, rows, aux_peaks) = self.meter_feed.take();
         // Probe at most one stalled or paused secondary per service poll.
         // Acquire the named event only after the audio graph is unlocked.
@@ -627,13 +709,6 @@ impl Standalone {
                 });
             }
         }
-        let reset_reason = match reset {
-            0 => fault,
-            CLOCK_RESET => Some(ResetReason::Clock),
-            RATE_CHANGED => Some(ResetReason::Rate),
-            asio_message::BUFFER_SIZE_CHANGE => Some(ResetReason::Buffer),
-            _ => Some(ResetReason::Driver),
-        };
         Ok((
             Activity {
                 timing,

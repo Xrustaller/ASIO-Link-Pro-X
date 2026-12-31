@@ -3,34 +3,18 @@ use super::*;
 use asio_link_core::oas::Document;
 use asio_link_host::{
     invite::Invite,
-    multi::{Block, Key, Remote},
+    multi::{Key, Remote},
 };
 use std::{
     sync::{atomic::AtomicBool, Arc},
     thread::JoinHandle,
 };
+
+mod buffers;
+mod worker;
+
 const INVALID_MODE: i32 = Error::InvalidMode as i32;
 const NO_CLOCK: i32 = Error::NoClock as i32;
-
-// Only the IPC worker processes audio. Embedded control notices do not need MMCSS.
-struct AudioTask(windows::Win32::Foundation::HANDLE);
-impl AudioTask {
-    fn register() -> Option<Self> {
-        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-        let mut index = 0;
-        unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) }
-            .ok()
-            .map(Self)
-    }
-}
-
-impl Drop for AudioTask {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
-        }
-    }
-}
 
 type Plain = unsafe extern "system" fn(i32, i32);
 #[repr(C)]
@@ -145,132 +129,6 @@ impl Device {
             let _ = worker.join();
         }
     }
-}
-
-impl Buffers {
-    unsafe fn process<const LOCAL: bool>(
-        &mut self,
-        block: Block,
-        src: &[f64],
-        dst: &mut [f64],
-        rate: f64,
-        clock: &ClockState,
-    ) -> bool {
-        if !clock.run.load(SeqCst) || !(0..=1).contains(&block.half) {
-            return false;
-        }
-        if block.reset {
-            if let Some(message) = self.message {
-                // kAsioResetRequest. Only the host decides whether to reinitialize.
-                message(3, 0, null_mut(), null_mut());
-            }
-        }
-        let half = block.half as usize;
-        for lane in &mut self.lanes {
-            let samples = &mut lane.data[half];
-            let len = samples.len();
-            let start = len * lane.index;
-            if lane.input {
-                let input = &src[start..start + len];
-                if LOCAL {
-                    // Same signed-zero normalization as Remote::process_until.
-                    for (dst, sample) in samples.iter_mut().zip(input) {
-                        *dst = *sample + 0.;
-                    }
-                } else {
-                    samples.copy_from_slice(input)
-                }
-            } else {
-                samples.fill(0.)
-            }
-        }
-        *clock.now.lock().unwrap() = (block.position, block.timestamp);
-        if let Some(callback) = self.timed {
-            // ASIOTime, including its reserved words and zeroed timeCode.
-            // The first two u64s are reserved. Swapping the halves below writes
-            // ASIO’s high-word-first timestamps into the little-endian buffer.
-            let mut time = [0u64; 20];
-            time[2] = 1f64.to_bits();
-            time[3] = block.timestamp.rotate_left(32);
-            time[4] = block.position.rotate_left(32);
-            time[5] = rate.to_bits();
-            time[6] = 0b111; // System time, sample position and sample rate are valid.
-            callback(time.as_mut_ptr().cast(), block.half, block.direct);
-        } else if let Some(callback) = self.plain {
-            callback(block.half, block.direct)
-        }
-        for lane in self.lanes.iter().filter(|l| !l.input) {
-            let data = &lane.data[half];
-            let start = data.len() * lane.index;
-            let output = &mut dst[start..start + data.len()];
-            if LOCAL {
-                for (out, sample) in output.iter_mut().zip(data) {
-                    *out += *sample + 0.;
-                }
-            } else {
-                output.copy_from_slice(data);
-            }
-        }
-        true
-    }
-}
-
-#[test]
-fn embedded_sparse_buffers_match_ipc() {
-    thread_local! {static LANES: std::cell::Cell<[[*mut f64;2];2]> = const {std::cell::Cell::new([[null_mut();2];2])};}
-    unsafe extern "system" fn copy_half(half: i32, _: i32) {
-        let [src, dst] = LANES.get();
-        std::ptr::copy_nonoverlapping(src[half as usize], dst[half as usize], 4);
-    }
-    let clock = ClockState {
-        now: Mutex::new((0, 0)),
-        latency: Mutex::new([0, 0]),
-        run: AtomicBool::new(true),
-    };
-    let mut buffers = Buffers {
-        rate: None,
-        message: None,
-        plain: Some(copy_half),
-        timed: None,
-        lanes: vec![
-            Lane {
-                input: true,
-                index: 1,
-                data: [vec![0.; 4], vec![0.; 4]],
-            },
-            Lane {
-                input: false,
-                index: 0,
-                data: [vec![0.; 4], vec![0.; 4]],
-            },
-        ],
-    };
-    let ptrs = |lane: &mut Lane| lane.data.each_mut().map(|v| v.as_mut_ptr());
-    LANES.set([ptrs(&mut buffers.lanes[0]), ptrs(&mut buffers.lanes[1])]);
-    for half in [0, 1] {
-        let block = Block {
-            sequence: 1,
-            half,
-            reset: false,
-            direct: 1,
-            timestamp: 123,
-            position: 456,
-        };
-        let src = [0.; 4]
-            .into_iter()
-            .chain([-0., 0.5, -1., half as f64])
-            .collect::<Vec<_>>();
-        let mut ipc = [0.; 8];
-        let mut dst = [0.25; 8];
-        unsafe {
-            assert!(buffers.process::<false>(block, &src, &mut ipc, 48000., &clock));
-            assert!(buffers.process::<true>(block, &src, &mut dst, 48000., &clock));
-        }
-        assert_eq!(dst, ipc.map(|x| 0.25 + x));
-        assert_eq!(buffers.lanes[0].data[half as usize][0].to_bits(), 0);
-        assert_eq!(*clock.now.lock().unwrap(), (456, 123));
-    }
-    LANES.set([[null_mut(); 2]; 2]);
 }
 
 unsafe fn device<'a>(this: This) -> &'a Device {
@@ -476,10 +334,8 @@ unsafe extern "system" fn info(this: This, info: *mut Info) -> i32 {
     let Some(channel) = info.as_mut() else {
         return INVALID;
     };
-    if !(0..peer.channels[usize::from(channel.input != 1)]).contains(&channel.index)
-        || !matches!(channel.input, 0 | 1)
-    {
-        return -1000;
+    if buffers::channel_side(peer.channels, channel.input, channel.index).is_none() {
+        return -1000; // ASE_NotPresent
     }
     channel.kind = 20; // ASIOSTFloat64LSB matches the peer’s planar f64 buffers.
     channel.group = 0;
@@ -535,27 +391,8 @@ unsafe extern "system" fn create(
     }
     let channels_requested = std::slice::from_raw_parts_mut(descriptors, buffer_count as usize);
     let channels = peer.channels;
-    let mut used = [0u64; 2];
-    for (i, descriptor) in channels_requested.iter().enumerate() {
-        let side = usize::from(descriptor.input != 1);
-        if !matches!(descriptor.input, 0 | 1) || !(0..channels[side]).contains(&descriptor.index) {
-            return INVALID;
-        }
-        // OAS supports 64 lanes. Keep larger custom host layouts compatible.
-        if descriptor.index >= 64 {
-            if channels_requested[..i]
-                .iter()
-                .any(|other| other.input == descriptor.input && other.index == descriptor.index)
-            {
-                return INVALID;
-            }
-            continue;
-        }
-        let bit = 1u64 << descriptor.index;
-        if used[side] & bit != 0 {
-            return INVALID;
-        }
-        used[side] |= bit;
+    if !buffers::valid_descriptors(channels_requested, channels) {
+        return INVALID;
     }
     if frames != peer.frames {
         let result_code = request_format_change(this, peer.rate, frames);
@@ -565,26 +402,10 @@ unsafe extern "system" fn create(
     }
     let peer = device(this);
     // A replacement session may have a different channel layout.
-    if peer.channels != channels
-        && channels_requested
-            .iter()
-            .any(|descriptor| descriptor.index >= peer.channels[usize::from(descriptor.input != 1)])
-    {
+    if peer.channels != channels && !buffers::valid_descriptors(channels_requested, peer.channels) {
         return INVALID;
     }
-    let mut lanes = Vec::<Lane>::with_capacity(channels_requested.len());
-    for descriptor in channels_requested.iter() {
-        let input = descriptor.input == 1;
-        let index = descriptor.index as usize;
-        lanes.push(Lane {
-            input,
-            index,
-            data: std::array::from_fn(|_| vec![0.; frames as usize]),
-        });
-    }
-    for (descriptor, lane) in channels_requested.iter_mut().zip(&mut lanes) {
-        descriptor.halves = lane.data.each_mut().map(|half| half.as_mut_ptr().cast())
-    }
+    let lanes = buffers::allocate_lanes(channels_requested, frames as usize);
     *peer.active.lock().unwrap() = lanes.iter().map(|lane| (lane.input, lane.index)).collect();
     peer.work.lock().unwrap().buffers = Some(Arc::new(Mutex::new(Buffers {
         rate: if (*callbacks).rate.is_null() {
@@ -616,10 +437,10 @@ unsafe extern "system" fn start(this: This) -> i32 {
             INVALID_MODE
         };
     }
-    let embedded = (*this).primary && daw::running();
+    let prefer_embedded = (*this).primary && daw::running();
     let work = peer.work.clone();
     let clock = peer.clock.clone();
-    let hz = peer.rate;
+    let sample_rate = peer.rate;
     let wake = {
         let session = work.lock().unwrap();
         if session.buffers.is_none() {
@@ -632,79 +453,9 @@ unsafe extern "system" fn start(this: This) -> i32 {
     match std::thread::Builder::new()
         .name("ASIO Link client".into())
         .spawn(move || {
-            let mut session = work.lock().unwrap();
-            let Work { remote, buffers } = &mut *session;
-            let buffers = buffers.as_ref().unwrap();
-            let local = embedded
-                && remote.bind_embedded({
-                    let audio = buffers.clone();
-                    let clock = clock.clone();
-                    move |block, src, dst| {
-                        // Never wait on a control notification from the hardware thread.
-                        audio.try_lock().is_ok_and(|mut block_buffers| {
-                            block_buffers.process::<true>(block, src, dst, hz, &clock)
-                        })
-                    }
-                });
-            let mut ipc = (!local).then(|| buffers.lock().unwrap());
-            let _task = (!local).then(AudioTask::register);
-            // Announce the first block only after the callback thread exists.
-            let enabled = remote.enable().is_ok();
-            if ready.send(enabled).is_err() || !enabled {
-                remote.pause();
-                clock.run.store(false, SeqCst);
-                return;
-            }
-            while clock.run.load(SeqCst) {
-                let (flags, rate, frames) = remote.take_events();
-                if flags != 0 || rate != 0 || frames != 0 {
-                    let control = local.then(|| buffers.lock().unwrap());
-                    let block_buffers = control.as_deref().or(ipc.as_deref()).unwrap();
-                    if flags & asio_link_host::multi::DRIVER_NOTICE != 0 {
-                        remote.answer_driver(|| {
-                            block_buffers
-                                .message
-                                .is_some_and(|cb| cb(3, 0, null_mut(), null_mut()) == 1)
-                        });
-                    }
-                    if rate != 0 {
-                        if let Some(changed) = block_buffers.rate {
-                            changed(rate as f64);
-                        }
-                    }
-                    if flags & (1 << 6) != 0 {
-                        *clock.latency.lock().unwrap() = remote.latency();
-                    }
-                    if let Some(message) = block_buffers.message {
-                        // A host that handles kAsioBufferSizeChange rebuilds its
-                        // buffers itself. Otherwise request a full reset.
-                        let handled = frames > 0 && message(4, frames, null_mut(), null_mut()) == 1;
-                        for selector in [6, 5, 3] {
-                            if selector == 3 && handled {
-                                continue;
-                            }
-                            if flags & (1 << selector) != 0 {
-                                message(selector, 0, null_mut(), null_mut());
-                            }
-                        }
-                    }
-                }
-                if remote
-                    .process_until(
-                        || !clock.run.load(SeqCst),
-                        |block, src, dst| {
-                            if let Some(block_buffers) = ipc.as_deref_mut() {
-                                block_buffers.process::<false>(block, src, dst, hz, &clock);
-                            }
-                        },
-                    )
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            remote.pause();
-            clock.run.store(false, SeqCst);
+            work.lock()
+                .unwrap()
+                .run(prefer_embedded, sample_rate, &clock, ready)
         }) {
         Ok(worker) => {
             if started.recv() != Ok(true) {

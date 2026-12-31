@@ -1,4 +1,20 @@
 use super::*;
+
+// Keep the current session while a device selection or a route update is
+// pending. Reopening for the DAW's format request would discard that work.
+fn can_change_format(live: &Live) -> bool {
+    live.started
+        && live.requested_driver().is_none()
+        && !live.looping
+        && live.jobs.iter().all(Option::is_none)
+        && !live.tone
+        && !live.through
+        && live.wave.is_none()
+        && live.clients.is_empty()
+        && !live.rejected
+        && !live.routes_pending
+}
+
 #[inline(never)]
 unsafe fn negotiate(
     window: HWND,
@@ -10,19 +26,8 @@ unsafe fn negotiate(
         }
         let live = mixer.live.as_ref()?;
         let key = live.primary.as_ref()?.key;
-        // A pending device selection belongs to this Live. Accepting a
-        // concurrent format change would drop it before the DAW was notified.
-        let allowed = live.started
-            && live.requested_driver().is_none()
-            && !live.looping
-            && live.jobs.iter().all(Option::is_none)
-            && !live.tone
-            && !live.through
-            && live.wave.is_none()
-            && live.clients.is_empty()
-            && !live.rejected
-            && !live.routes_pending
-            && mixer.driver.is_some();
+        // Even a refused request needs an explicit reply to the DAW.
+        let allowed = can_change_format(live) && mixer.driver.is_some();
         let change = live.stream().change_request(key, allowed)?;
         let previous_format = (live.stream().rate() as u32, live.stream().frames());
         let wdm = startup::WdmStart::for_restart(live);
@@ -109,21 +114,87 @@ pub(super) fn stopped_message(why: &str, recording: bool) -> String {
     }
 }
 
-pub unsafe fn driver_reset(window: HWND, generation: usize) {
+pub unsafe fn driver_notification(window: HWND, message: u32, generation: usize) {
     // A modal driver panel may pump messages while the model is borrowed or
-    // the stream is changing. Leave RESET pending for the normal timer then.
-    let ready = STATE.with(|state| {
+    // the stream is changing. Leave the flags pending for the normal timer then.
+    let needs_reset = STATE.with(|state| {
         let Ok(state) = state.try_borrow_mut() else {
             return false;
         };
-        state
-            .as_ref()
-            .filter(|mixer| !mixer.switching)
-            .and_then(|mixer| mixer.live.as_ref())
-            .is_some_and(|live| live.started && live.stream().reset_pending(window, generation))
+        let Some(mixer) = state.as_ref() else {
+            return false;
+        };
+        let Some(live) = &mixer.live else {
+            return false;
+        };
+        if mixer.switching || !live.started {
+            return false;
+        }
+        let stream = live.stream();
+        match message {
+            Standalone::RESET_MESSAGE => stream.reset_pending(window, generation),
+            Standalone::LATENCY_MESSAGE => {
+                stream.handle_latency_message(window, generation);
+                false
+            }
+            _ => false,
+        }
     });
-    if ready {
+    if needs_reset {
         tick(window, TIMER);
+    }
+}
+
+// Drop the App borrow before reopening or stopping a driver. Both operations
+// can pump messages and call back into the window.
+enum StreamFailure {
+    Restart {
+        reason: ResetReason,
+        driver_change_pending: bool,
+    },
+    Stop {
+        reason: Option<ResetReason>,
+        wdm: bool,
+        recording: bool,
+    },
+}
+
+fn poll_stream(mixer: &mut App) -> Option<StreamFailure> {
+    let live = mixer.live.as_mut()?;
+    if !live.tick(&mixer.profile) {
+        let reason = live.activity.reset_reason;
+        if let Some(reason) = reason.filter(|_| live.can_recover()) {
+            return Some(StreamFailure::Restart {
+                reason,
+                driver_change_pending: live.requested_driver().is_some(),
+            });
+        }
+        return Some(StreamFailure::Stop {
+            reason,
+            wdm: live.wdm,
+            recording: live.jobs[RECORDING_JOB].is_some(),
+        });
+    }
+    if !mixer.switching {
+        live.retry_windows(&mixer.windows, Instant::now());
+    }
+    // Persist the replacement only once the DAW has returned an audio block.
+    if live.awaiting_return && live.activity.daw_progress.is_some_and(|(_, done)| done > 0) {
+        live.awaiting_return = false;
+        daw::saved(mixer);
+    }
+    None
+}
+
+fn reset_message(reason: Option<ResetReason>) -> &'static str {
+    match reason {
+        Some(ResetReason::Stalled) => asio_link_host::tr!(NO_ASIO_BLOCKS_REASON),
+        Some(ResetReason::Wdm) => asio_link_host::tr!(ASIOVADPRO_DISCONNECTED),
+        Some(ResetReason::Clock) => asio_link_host::tr!(CLOCK_DISCONTINUITY),
+        Some(ResetReason::Rate) => asio_link_host::tr!(SAMPLE_RATE_CHANGED),
+        Some(ResetReason::Buffer) => asio_link_host::tr!(BUFFER_SIZE_CHANGED),
+        Some(ResetReason::Driver) => asio_link_host::tr!(DRIVER_REQUESTED_A_RESET),
+        None => asio_link_host::tr!(ASIO_POLLING_FAILED),
     }
 }
 
@@ -141,7 +212,7 @@ pub unsafe fn tick(window: HWND, id: usize) {
             .live
             .as_ref()
             .and_then(|live| live.jobs[RECORDING_JOB].as_ref())
-            .is_some_and(|job| job.status() == 3)
+            .is_some_and(|job| job.status() == MEDIA_JOB_FAILED)
     }) {
         if let Err(error) = devices::control(|live| devices::stop_record(window, live)) {
             app(|mixer| mixer.note = format!("FLAC · {error}"));
@@ -167,69 +238,29 @@ pub unsafe fn tick(window: HWND, id: usize) {
         refresh_state(window);
         return;
     }
-    let event = app(|mixer| {
-        let live = mixer.live.as_mut()?;
-        if live.tick(&mixer.profile) {
-            if !mixer.switching {
-                live.retry_windows(&mixer.windows, Instant::now());
-            }
-            // Opening hardware and publishing an invitation do not prove
-            // that the DAW accepted the new format and returned audio.
-            if live.awaiting_return && live.activity.daw_progress.is_some_and(|(_, done)| done > 0)
-            {
-                live.awaiting_return = false;
-                daw::saved(mixer);
-            }
-            return None;
-        }
-        let reason = live.activity.reset_reason;
-        Some((
+    match app(poll_stream) {
+        Some(StreamFailure::Restart {
             reason,
-            reason.is_some() && live.can_recover(),
-            live.wdm,
-            live.jobs[RECORDING_JOB].is_some(),
-        ))
-    });
-    if let Some((reason, retry, wdm, recording)) = event {
-        let why = match reason {
-            Some(ResetReason::Stalled) => asio_link_host::tr!(NO_ASIO_BLOCKS_REASON),
-            Some(ResetReason::Wdm) => {
-                asio_link_host::tr!(ASIOVADPRO_DISCONNECTED)
-            }
-            Some(ResetReason::Clock) => {
-                asio_link_host::tr!(CLOCK_DISCONTINUITY)
-            }
-            Some(ResetReason::Rate) => {
-                asio_link_host::tr!(SAMPLE_RATE_CHANGED)
-            }
-            Some(ResetReason::Buffer) => {
-                asio_link_host::tr!(BUFFER_SIZE_CHANGED)
-            }
-            Some(ResetReason::Driver) => {
-                asio_link_host::tr!(DRIVER_REQUESTED_A_RESET)
-            }
-            None => asio_link_host::tr!(ASIO_POLLING_FAILED),
-        };
-        if retry {
-            let interrupted = app(|mixer| {
-                mixer
-                    .live
-                    .as_ref()
-                    .is_some_and(|live| live.requested_driver().is_some())
-            });
-            reopen(window, why, None);
-            if interrupted {
+            driver_change_pending,
+        }) => {
+            reopen(window, reset_message(Some(reason)), None);
+            if driver_change_pending {
                 tool::driver_finished();
             }
-        } else {
+        }
+        Some(StreamFailure::Stop {
+            reason,
+            wdm,
+            recording,
+        }) => {
+            let why = reset_message(reason);
             stop(window);
             app(|mixer| {
                 mixer.failed_stream = Some(wdm);
                 mixer.note = stopped_message(why, recording);
             });
         }
-    } else {
-        wdm_format::service();
+        None => wdm_format::service(),
     }
     refresh_state(window);
 }

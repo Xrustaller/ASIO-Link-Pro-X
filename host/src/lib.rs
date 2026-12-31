@@ -88,16 +88,17 @@ mod asio_slot {
     pub(super) const OUTPUT_READY: usize = 23;
 }
 
-// ASIO message selectors are also bit positions in NOTICES and the peer protocol.
-mod asio_message {
-    pub(super) const SELECTOR_SUPPORTED: i32 = 1;
-    pub(super) const ENGINE_VERSION: i32 = 2;
-    pub(super) const RESET_REQUEST: i32 = 3;
-    pub(super) const BUFFER_SIZE_CHANGE: i32 = 4;
-    pub(super) const RESYNC_REQUEST: i32 = 5;
-    pub(super) const LATENCIES_CHANGED: i32 = 6;
-    pub(super) const SUPPORTS_TIME_INFO: i32 = 7;
-    pub(super) const SUPPORTS_TIME_CODE: i32 = 8;
+/// ASIO message selectors shared by the host and the driver. The IPC notice
+/// mask uses these same numbers as bit positions.
+pub mod asio_message {
+    pub const SELECTOR_SUPPORTED: i32 = 1;
+    pub const ENGINE_VERSION: i32 = 2;
+    pub const RESET_REQUEST: i32 = 3;
+    pub const BUFFER_SIZE_CHANGE: i32 = 4;
+    pub const RESYNC_REQUEST: i32 = 5;
+    pub const LATENCIES_CHANGED: i32 = 6;
+    pub const SUPPORTS_TIME_INFO: i32 = 7;
+    pub const SUPPORTS_TIME_CODE: i32 = 8;
 }
 
 // The OAS channel index and the UI activity bitmap each cover 64 lanes.

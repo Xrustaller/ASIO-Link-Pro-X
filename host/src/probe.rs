@@ -17,6 +17,7 @@ pub enum RecordingIo {
 const BLOCK_FRAMES: usize = 256;
 const MIN_FRAMES: usize = 32;
 const BUS_WIDTH: usize = 32;
+const ASE_NO_CLOCK: i32 = asio_link_core::null_asio::Error::NoClock as i32;
 // Each pass reads one sample from each of three 32-channel buses.
 // Passing the first index past the last bus injects silence everywhere.
 const PROBE_CHANNELS: usize = 3 * BUS_WIDTH;
@@ -45,6 +46,10 @@ unsafe extern "system" fn channels(_: Ptr, inputs: *mut i32, outputs: *mut i32) 
 }
 
 unsafe extern "system" fn latency(object: Ptr, inputs: *mut i32, outputs: *mut i32) -> i32 {
+    #[cfg(test)]
+    if FAIL_LATENCY_QUERY.take() {
+        return ASE_NO_CLOCK;
+    }
     [*inputs, *outputs] = (*object.cast::<Device>()).latency;
     0
 }
@@ -101,6 +106,8 @@ unsafe extern "system" fn sizes(
 }
 
 thread_local! {
+    #[cfg(test)]
+    static FAIL_LATENCY_QUERY: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static SIZE_QUERIES: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
@@ -289,22 +296,23 @@ impl Probe {
 
     pub fn change_latency(&mut self, values: [i32; 2]) -> i32 {
         unsafe { (*self.device.get()).latency = values }
-        self.notify(6)
+        self.notify(asio_message::LATENCIES_CHANGED)
     }
 
     pub fn notify(&mut self, selector: i32) -> i32 {
+        self.message(selector, 0)
+    }
+
+    fn message(&mut self, selector: i32, value: i32) -> i32 {
         unsafe {
             let callbacks = (*self.device.get()).callback;
-            ((*callbacks).message)(selector, 0, null_mut(), null_mut())
+            ((*callbacks).message)(selector, value, null_mut(), null_mut())
         }
     }
 
     /// Simulate a device requesting a reset, without restarting anything.
     pub fn request_reset(&mut self) -> bool {
-        unsafe {
-            let callbacks = (*self.device.get()).callback;
-            ((*callbacks).message)(3, 0, null_mut(), null_mut()) == 1
-        }
+        self.notify(asio_message::RESET_REQUEST) == 1
     }
 
     pub fn reopen(self, profile: Profile) -> Result<Self> {
@@ -330,10 +338,7 @@ impl Probe {
             return false;
         }
         self.next.1 = frames;
-        unsafe {
-            let callbacks = (*self.device.get()).callback;
-            ((*callbacks).message)(4, frames as i32, null_mut(), null_mut()) == 1
-        }
+        self.message(asio_message::BUFFER_SIZE_CHANGE, frames as i32) == 1
     }
 
     /// One block on the first stereo device, left channel. None models SYS state 0.
@@ -427,7 +432,7 @@ unsafe extern "system" fn can_rate(_: Ptr, hz: f64) -> i32 {
     if hz == 44100. || hz == 48000. {
         0
     } else {
-        -995
+        ASE_NO_CLOCK
     }
 }
 
@@ -460,6 +465,74 @@ fn check_daw_queries(stream: &Standalone) {
     let key = stream.add_realtime_daw(false, false).unwrap();
     assert_eq!(queries(), (0, 0));
     stream.remove_peer(key).unwrap();
+}
+
+#[cfg(test)]
+fn check_latency_notifications() {
+    let profile = Profile::empty();
+    let mut probe = Probe::new(profile.clone()).unwrap();
+    let stream = probe.stream();
+    let daw = stream.add_daw(0).unwrap();
+    let secondary = stream.add_peer(0).unwrap();
+    let clients = [daw, secondary]
+        .map(|key| multi::Remote::open(key, BUS_WIDTH, BLOCK_FRAMES, 48000., &profile).unwrap());
+
+    assert_eq!(probe.notify(asio_message::RESYNC_REQUEST), 1);
+    assert_eq!(probe.change_latency([13, 811]), 1);
+    assert_eq!(probe.change_latency([743, 0]), 1);
+    probe.stream().forward_latency_change();
+    for client in &clients {
+        assert_eq!(client.take_notices(), 1 << asio_message::LATENCIES_CHANGED);
+        assert_eq!(client.latency(), [743, 0]);
+    }
+    // The timer still owes the clients a resync, but no second latency notice.
+    assert!(!probe.stream().poll().unwrap().reset);
+    for client in &clients {
+        assert_eq!(client.take_notices(), 1 << asio_message::RESYNC_REQUEST);
+    }
+
+    // Model an audio callback outlasting the owner's retry budget.
+    assert_eq!(probe.change_latency([327, 408]), 1);
+    {
+        let _busy = GRAPH.lock().unwrap();
+        probe.stream().forward_latency_change();
+    }
+    for client in &clients {
+        assert_eq!(client.take_notices(), 0);
+    }
+    assert!(!probe.stream().poll().unwrap().reset);
+    for client in &clients {
+        assert_eq!(client.take_notices(), 1 << asio_message::LATENCIES_CHANGED);
+        assert_eq!(client.latency(), [327, 408]);
+    }
+    probe.stream().forward_latency_change();
+    assert!(clients.iter().all(|client| client.take_notices() == 0));
+
+    // An early query can fail while the driver finishes its update.
+    FAIL_LATENCY_QUERY.set(true);
+    assert_eq!(probe.change_latency([0, 29]), 1);
+    probe.stream().forward_latency_change();
+    assert!(clients.iter().all(|client| client.take_notices() == 0));
+    assert_eq!(probe.stream().latency(), Some([327, 408]));
+    assert!(!probe.stream().poll().unwrap().reset);
+    for client in &clients {
+        assert_eq!(client.take_notices(), 1 << asio_message::LATENCIES_CHANGED);
+        assert_eq!(client.latency(), [0, 29]);
+    }
+
+    // A buffer request wins over a simultaneous stall. Neither client may
+    // reopen the old session while the owner prepares the replacement.
+    let stalled_at = probe.stream().completed_blocks();
+    assert_eq!(probe.change_latency([16, 48]), 1);
+    assert!(probe.request_buffer_size(128));
+    let (activity, deferred) = probe.stream().poll_for_restart(Some(stalled_at)).unwrap();
+    assert_eq!(activity.reset_reason, Some(ResetReason::Buffer));
+    let deferred = deferred.unwrap();
+    assert!(clients.iter().all(|client| client.take_notices() == 0));
+    drop(deferred);
+    for client in &clients {
+        assert_eq!(client.take_notices(), 1 << asio_message::RESET_REQUEST);
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +690,7 @@ pub(crate) fn check_tool() {
     check_recording_output_count();
     mixer_tests::compare_paths();
     check_fixed_buffer_without_preference();
+    check_latency_notifications();
     check_disconnected_clients();
     check_peer_routes_after_restart();
     {
@@ -648,7 +722,10 @@ pub(crate) fn check_tool() {
             .unwrap();
             let result = Standalone::prepare(bridge, null_mut(), config);
             if hz == 96000 {
-                assert!(matches!(result, Err(Error::Driver(12, -995))));
+                assert!(matches!(
+                    result,
+                    Err(Error::Driver(asio_slot::CAN_SAMPLE_RATE, ASE_NO_CLOCK))
+                ));
                 continue;
             }
             let mut stream = result.unwrap();

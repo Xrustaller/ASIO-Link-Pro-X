@@ -76,8 +76,11 @@ unsafe fn confirm(win: HWND, msg: &str) -> bool {
 #[cfg(test)]
 thread_local! { static REDRAW_REQUESTED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == asio_link_host::Standalone::RESET_MESSAGE {
-        live::driver_reset(win, wp.0);
+    if matches!(
+        msg,
+        asio_link_host::Standalone::RESET_MESSAGE | asio_link_host::Standalone::LATENCY_MESSAGE
+    ) {
+        live::driver_notification(win, msg, wp.0);
         return LRESULT(0);
     }
     if msg == WM_TIMER && wp.0 == devices::FINISH_TIMER {

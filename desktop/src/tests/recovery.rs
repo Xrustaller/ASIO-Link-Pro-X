@@ -108,14 +108,17 @@ fn live_network_delay_undo() {
 #[inline(never)]
 pub(super) unsafe fn reset_notifications(window: HWND) {
     use asio_link_host::Standalone;
+    const RESYNC_REQUEST: i32 = 5;
     live_network_delay_undo();
-    let take = || {
-        let id = Standalone::RESET_MESSAGE;
+    let take_message = |id| {
         let mut message = MSG::default();
         PeekMessageW(&mut message, Some(window), id, id, PM_REMOVE)
             .as_bool()
             .then_some(message)
     };
+    let take_reset = || take_message(Standalone::RESET_MESSAGE);
+    let take_latency = || take_message(Standalone::LATENCY_MESSAGE);
+    let latency = || app(|mixer| mixer.live.as_ref().unwrap().stream().latency().unwrap());
     let format = || {
         app(|mixer| {
             let stream = mixer.live.as_ref().unwrap().stream();
@@ -126,19 +129,52 @@ pub(super) unsafe fn reset_notifications(window: HWND) {
         let mut live = live::Live::simulated(mixer.profile.clone());
         live.stream().watch_resets(window);
         live.mock().silence().unwrap();
-        assert_eq!(live.mock().notify(5), 1);
-        assert_eq!(live.mock().change_latency([23, 41]), 1);
+        assert_eq!(live.mock().notify(RESYNC_REQUEST), 1);
         mixer.live = Some(live);
     });
-    assert!(take().is_none());
+    assert!(take_latency().is_none());
+    app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
+        assert_eq!(live.mock().change_latency([23, 41]), 1);
+        assert_eq!(live.mock().change_latency([12, 0]), 1);
+    });
+    assert!(take_reset().is_none());
+    let change = take_latency().unwrap();
+    assert!(take_latency().is_none(), "multiple wakeups for one burst");
+    assert_eq!(latency(), [0, 0]);
+    DispatchMessageW(&change);
+    assert_eq!(latency(), [12, 0]);
+    assert_eq!(format(), (48000, 256));
+
+    // A previous subscription cannot drain a newer change. If a modal
+    // window eats the real wake while the model is borrowed, the timer wins.
+    app(|mixer| {
+        let live = mixer.live.as_mut().unwrap();
+        live.stream().watch_resets(window);
+        assert_eq!(live.mock().change_latency([0, 67]), 1);
+    });
+    DispatchMessageW(&change);
+    assert_eq!(latency(), [12, 0]);
+    let nested_latency = take_latency().unwrap();
+    STATE.with(|state| {
+        let _borrow = state.borrow();
+        DispatchMessageW(&nested_latency);
+    });
+    assert_eq!(latency(), [12, 0]);
+    proc(window, WM_TIMER, WPARAM(live::TIMER), LPARAM(0));
+    assert_eq!(latency(), [0, 67]);
+
     app(|mixer| {
         let probe = mixer.live.as_mut().unwrap().mock();
+        assert_eq!(probe.change_latency([45, 50]), 1);
         assert!(probe.request_buffer_change());
         assert!(probe.request_reset());
         assert!(probe.request_buffer_size(128));
     });
-    let first = take().unwrap();
-    assert!(take().is_none(), "multiple wakeups for one burst");
+    DispatchMessageW(&take_latency().unwrap());
+    assert_eq!(latency(), [0, 67], "the pending reset takes priority");
+    let first = take_reset().unwrap();
+    assert!(take_reset().is_none(), "multiple wakeups for one burst");
     assert_eq!(format(), (48000, 256));
     DispatchMessageW(&first);
     assert_eq!(format(), (48000, 128));
@@ -150,7 +186,7 @@ pub(super) unsafe fn reset_notifications(window: HWND) {
         live.stream().watch_resets(window);
         live.mock().request_rate(44100);
     });
-    let second = take().unwrap();
+    let second = take_reset().unwrap();
     DispatchMessageW(&first);
     assert_eq!(format(), (48000, 128));
     DispatchMessageW(&second);
@@ -164,37 +200,39 @@ pub(super) unsafe fn reset_notifications(window: HWND) {
         assert!(live.mock().request_reset());
         assert!(live.mock().request_buffer_change());
     });
-    let nested = take().unwrap();
+    let nested = take_reset().unwrap();
     STATE.with(|state| {
         let _borrow = state.borrow();
         DispatchMessageW(&nested);
     });
     assert_eq!(format(), (44100, 128));
-    assert!(take().is_none());
-    proc(window, WM_TIMER, WPARAM(71), LPARAM(0));
+    assert!(take_reset().is_none());
+    proc(window, WM_TIMER, WPARAM(live::TIMER), LPARAM(0));
     assert_eq!(format(), (44100, 512));
 
     // The ASIO panel temporarily owns Live and can run a modal message loop.
     devices::control(|live| {
         live.stream().watch_resets(window);
         live.mock().request_rate(96000);
-        DispatchMessageW(&take().unwrap());
-        assert!(take().is_none());
+        DispatchMessageW(&take_reset().unwrap());
+        assert!(take_reset().is_none());
         Ok(())
     })
     .unwrap();
     assert_eq!(format(), (44100, 512));
-    proc(window, WM_TIMER, WPARAM(71), LPARAM(0));
+    proc(window, WM_TIMER, WPARAM(live::TIMER), LPARAM(0));
     assert_eq!(format(), (96000, 512));
 
     app(|mixer| {
         let live = mixer.live.as_mut().unwrap();
         live.stream().watch_resets(window);
         Standalone::unwatch_resets(window);
+        assert_eq!(live.mock().change_latency([14, 22]), 1);
         assert!(live.mock().request_reset());
         mixer.live = None;
     });
-    assert!(take().is_none());
+    assert!(take_reset().is_none());
+    assert!(take_latency().is_none());
     DispatchMessageW(&nested);
 }
 
@@ -208,13 +246,13 @@ pub(super) unsafe fn first_block_timeout(window: HWND) {
         mixer.live = Some(live);
     });
     live::start_ready(window);
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     app(|mixer| {
         let live = mixer.live.as_ref().unwrap();
         assert!(live.started && live.waiting().is_none());
     });
     std::thread::sleep(std::time::Duration::from_millis(3050));
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     app(|mixer| {
         let live = mixer.live.as_mut().unwrap();
         assert!(
@@ -233,7 +271,7 @@ pub(super) unsafe fn first_block_timeout(window: HWND) {
     });
     for attempt in 0..6 {
         app(|mixer| mixer.live.as_mut().unwrap().simulate_missing_blocks());
-        live::tick(window, 71);
+        live::tick(window, live::TIMER);
         assert_eq!(app(|mixer| mixer.live.is_some()), attempt < 5);
     }
     app(|mixer| {
@@ -247,14 +285,14 @@ pub(super) unsafe fn unstable_restarts(window: HWND) {
     app(|mixer| mixer.live = Some(live::Live::simulated(daw::direct(32).main)));
     for _ in 0..5 {
         app(|mixer| assert!(mixer.live.as_mut().unwrap().mock().request_reset()));
-        live::tick(window, 71);
+        live::tick(window, live::TIMER);
     }
     assert!(!app(|mixer| mixer.live.as_ref().unwrap().can_recover()));
     std::thread::sleep(std::time::Duration::from_millis(1200));
     app(|mixer| {
         mixer.live.as_mut().unwrap().pulse(0);
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     app(|mixer| {
         let live = mixer.live.as_mut().unwrap();
         assert_eq!(live.activity.blocks, 1);
@@ -264,7 +302,7 @@ pub(super) unsafe fn unstable_restarts(window: HWND) {
         );
         assert!(live.mock().request_reset());
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     app(|mixer| {
         assert!(mixer.live.is_none());
         mixer.probe = None;
@@ -669,7 +707,7 @@ pub(super) unsafe fn hardware_reset(window: HWND, exe: &std::path::Path, mode: &
             assert_eq!(result[32 + 7], 0.5, "DAW output at {step}");
             assert!((result[64 + 2] - 0.5).abs() < 0.0001, "MIX 02 at {step}");
         });
-        live::tick(window, 71);
+        live::tick(window, live::TIMER);
         if step == 4 {
             break;
         }
@@ -686,7 +724,7 @@ pub(super) unsafe fn hardware_reset(window: HWND, exe: &std::path::Path, mode: &
                 }
             }
         });
-        live::tick(window, 71);
+        live::tick(window, live::TIMER);
         app(|mixer| {
             assert!(
                 mixer.live.is_some() && live::daw_running(mixer),
@@ -916,7 +954,7 @@ pub(super) unsafe fn recovery_edges(window: HWND) {
     app(|mixer| {
         assert!(mixer.live.as_mut().unwrap().mock().request_buffer_change());
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     assert_eq!(Invite::current().unwrap().frames, 512);
     // The device changes again before the DAW reads the first notification.
     // Only the latest format is valid, including the new secondary invitations.
@@ -926,7 +964,7 @@ pub(super) unsafe fn recovery_edges(window: HWND) {
         live.mock().request_rate(44100);
         assert!(live.mock().request_buffer_size(128));
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     assert_eq!(original_client.take_events(), (8, 44100, 128));
     assert!(!original_client.is_closed());
     let updated = Invite::current().unwrap();
@@ -937,7 +975,7 @@ pub(super) unsafe fn recovery_edges(window: HWND) {
         check_clients(live);
         assert!(live.mock().request_reset()); // second reset before the first block
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     assert_eq!(replacement_client.take_notices(), 8);
     assert!(original_client.is_closed());
     assert_eq!(original_client.take_notices(), 0);
@@ -949,7 +987,7 @@ pub(super) unsafe fn recovery_edges(window: HWND) {
         check_clients(live);
     });
     let starved = client();
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     app(|mixer| {
         let live = mixer.live.as_mut().unwrap();
         check_clients(live);
@@ -957,7 +995,7 @@ pub(super) unsafe fn recovery_edges(window: HWND) {
         live.simulate_missing_blocks();
         assert!(live.lost_row(1, std::time::Instant::now()));
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     assert_eq!(starved.take_notices(), 8);
     app(|mixer| {
         let live = mixer.live.as_mut().unwrap();
@@ -1000,7 +1038,7 @@ pub(super) unsafe fn recovery_edges(window: HWND) {
         assert!(live.mock().request_buffer_change());
         mixer.live = Some(live);
     });
-    live::tick(window, 71);
+    live::tick(window, live::TIMER);
     app(|mixer| {
         let live = mixer.live.as_mut().unwrap();
         assert_eq!(live.stream().frames(), 512);
@@ -1068,7 +1106,7 @@ unsafe fn check_driver_switch(window: HWND, child: &mut TestDaw) {
                 .and_then(|live| live.requested_driver())
                 .is_some()
         }) {
-            live::tick(window, 71);
+            live::tick(window, live::TIMER);
             // The final failed replacement may already have released the DAW.
             child.check_deadline("driver change");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1100,7 +1138,7 @@ unsafe fn check_driver_switch(window: HWND, child: &mut TestDaw) {
             assert_eq!(block[32 + 7], 0.5);
             assert!((block[64 + 2] - 0.5).abs() <= 1. / 32767.);
         });
-        live::tick(window, 71);
+        live::tick(window, live::TIMER);
         app(|mixer| assert_eq!(daw::saved_driver(mixer), mixer.driver));
     }
     child.finish();

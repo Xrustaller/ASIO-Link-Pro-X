@@ -336,6 +336,12 @@ impl Pipe {
         self.loop_in_offset() + LOOP_CHANNELS * self.frames
     }
 
+    fn clear_bank(&self, start: usize, samples: usize) {
+        for word in self.bank(start, samples) {
+            word.store(0, Relaxed);
+        }
+    }
+
     // Sample words are relaxed. REQUEST and FINISHED pair release/acquire
     // stores and loads so readers only consume a complete published block.
     fn send(&self, start: usize, data: &[f64]) {
@@ -353,6 +359,16 @@ impl Pipe {
                 *target = sample
             }
         }
+    }
+}
+
+// Publish the capture mask together with its samples. Older clients without
+// a mask have to be read as if they wrote every MIX channel.
+fn capture_flags(mask: u32) -> u64 {
+    if mask == 0 {
+        SILENT_CAPTURE
+    } else {
+        HAS_CAPTURE_MASK | (u64::from(mask) << CAPTURE_MASK_SHIFT)
     }
 }
 
@@ -673,9 +689,7 @@ impl Peer {
             self.speakers_silent = false;
         } else if !self.speakers_silent {
             // Only the server writes this bank. Clear once on transition to silence.
-            for i in pipe.speakers_offset()..pipe.output_offset() {
-                pipe.word(i).store(0, Relaxed)
-            }
+            pipe.clear_bank(pipe.speakers_offset(), WDM_CHANNELS * pipe.frames);
             self.speakers_silent = true;
         }
         if let Some(data) = looper.filter(|_| flags & HAS_LOOPER != 0) {
@@ -833,25 +847,16 @@ impl Drop for Peer {
     }
 }
 
+/// Client side of one shared ASIO session. Mixing storage is allocated on
+/// reservation, before the audio worker takes over.
 pub struct Remote {
     key: Key,
-    local: bool,
+    embedded: bool,
     owner: Option<ClientOwner>,
     pipe: Pipe,
-    passthrough: bool,
-    capture_mask: u32,
-    capture_initialized: bool,
-    inputs: [Matrix; 2],
-    speakers: [Matrix; 2],
-    capture: [Matrix; 2],
-    physical: Vec<f64>,
-    // Reused for SPEAKERS on input, then for MIX on return.
-    wdm_scratch: Vec<f64>,
-    scratch: Vec<f64>,
-    host_input: Vec<f64>,
-    host_output: Vec<f64>,
-    direct_output: Vec<f64>,
-    looper: Option<Loop>,
+    mix: ClientMix,
+    // An earlier owner or a planar callback may have written every output.
+    dirty_outputs: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -864,9 +869,14 @@ pub struct Block {
     pub position: u64,
 }
 
+mod audio;
+mod mix;
 mod owner;
-pub(crate) use owner::ClientOwner;
 mod remote;
+
+pub use audio::{ClientAudio, DirectInput, DirectOutput};
+use mix::ClientMix;
+pub(crate) use owner::ClientOwner;
 
 #[cfg(test)]
 mod configuration_tests;
