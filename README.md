@@ -1,13 +1,13 @@
-# ASIO Link Pro X v0.9.2
+# ASIO Link Pro X v0.9.3
 
-[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.9.2/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.9.2) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
+[**Русский**](README.ru.md) · [Download for Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.9.3/ASIO-Link-Pro-X-x64-Setup.exe) · [Release notes](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/tag/v0.9.3) · [Build](BUILD.md) · [Report a bug](https://github.com/Xrustaller/ASIO-Link-Pro-X/issues) · [Donate](https://dalink.to/xrustaller)
 
 [![Windows x64](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml/badge.svg)](https://github.com/Xrustaller/ASIO-Link-Pro-X/actions/workflows/release.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **ASIO Link Pro X** is a native audio patchbay for Windows 10 and 11 x64. Connect your ASIO interface, DAW, Windows apps and audio devices. For example, process a USB microphone in REAPER, send it to voice chat and listen to a separate mix on headphones.
 
-**v0.9.2 is a maintenance release.** The audio engine and mixer interface now share the same OAS format definitions. A new compatibility test checks how the mixer reads network settings from older profiles. File formats and mixer controls are unchanged.
+**v0.9.3 improves audio recovery.** If the connection to ASIOVADPRO drops during a session, the mixer retries without restarting the DAW. The WASAPI tab now shows what caused interruptions on each device.
 
 > [!NOTE]
 > **Beta.** Bugs are possible. New profiles start with no connections.
@@ -90,7 +90,9 @@ This sends the selected output around the shared Windows mixer. It can keep a se
 
 **Formats and synchronization.** Devices can run at different sample rates. The mixer supports 16-, 24- and 32-bit PCM and floating-point audio. Each stream follows the ASIO clock independently. If a device runs short of data, the mixer can temporarily increase its buffer. The ASIO sample rate and buffer size stay the same.
 
-**Device status.** Hover over a channel to see the device name, sample rate and estimated latency. Exclusive outputs also show **Exclusive** in the tooltip. A **↓** counter shows dropped blocks. A dash means Windows has not reported the format yet. Switching to NETWORK or LOOPER keeps the audio running. To hide WASAPI, clear all devices in the selection dialog.
+**Device status.** Hover over a channel to see the device name, sample rate and estimated latency. Exclusive outputs also show **Exclusive**. A dash means Windows has not reported the format yet. After an interruption, the tooltip lists underruns, overflows, queue trims and WASAPI gaps. The warning clears when playback or capture recovers. The counters remain available.
+
+Switching to NETWORK or LOOPER keeps the audio running. To hide WASAPI, clear all devices in the selection dialog.
 
 Editing a cable keeps the meters running. Reconnecting a device clears only its own peaks. If a device disconnects, its input goes silent or its output stops accepting audio. ASIO and the other devices keep running. The mixer reconnects automatically and discards audio left over from the previous session.
 
@@ -110,11 +112,13 @@ Save your profile. Windows device assignments, playback modes and routes are sto
 
 **Inside the DAW** uses a direct ASIO callback. A slow callback delays the block, and a driver crash can close the DAW. **Separate process** lets independent routes continue if the DAW stalls, with extra communication between processes. **Menu → ASIO driver and engine → Run engine inside DAW** takes effect after a DAW restart.
 
-The mixer skips unnecessary work on silent WDM inputs and unused MIX channels. Additional ASIO clients with no MIX routes skip the empty return buffer. When a meter changes, the mixer redraws only the rows and cables that intersect the updated area.
+The mixer skips unnecessary work on silent WDM inputs. Additional ASIO clients send only the MIX channels they use. When a meter changes, the mixer redraws only the affected rows and cables.
+
+**WDM recovery.** If ASIOVADPRO disconnects during a session, the mixer keeps your routes and delays while it retries. Virtual channels may fall silent until the connection returns. After a slow driver call, the mixer temporarily moves WDM transfers to a separate thread. Open **Tools → WDM diagnostics** to see reconnect attempts and the last error.
 
 If the saved ASIO device is still starting up when the DAW opens, X retries for a limited time. It also responds to driver resets and changes in buffer size or sample rate.
 
-The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.9.2/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. **ASIOVADPRO** provides the virtual SPEAKERS IN and MIX OUT channels. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
+The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/Xrustaller/ASIO-Link-Pro-X/releases/download/v0.9.3/ASIO-Link-Pro-X-x64.zip) supports standalone use without registration and does not include WDM drivers. **ASIOVADPRO** provides the virtual SPEAKERS IN and MIX OUT channels. The installer includes **2016 (2.4.3.1)** by default and **2017 (2.4.4.2)** as an option. Windows may block the 2017 driver with Code 52.
 
 ## Screenshots
 
@@ -135,7 +139,7 @@ The x64 installer registers the ASIO DLL. The [portable ZIP](https://github.com/
 <summary>Settings and About</summary>
 
 ![ASIO driver, engine mode, startup settings and monitoring](docs/settings.png)
-![About ASIO Link Pro X v0.9.2](docs/about.png)
+![About ASIO Link Pro X v0.9.3](docs/about.png)
 
 </details>
 
